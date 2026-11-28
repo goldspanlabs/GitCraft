@@ -248,6 +248,9 @@ final class ShortcutUITests: XCTestCase {
                       "⌘Z undoes the repository commit")
         XCTAssertFalse(try fixture.stagedFiles().isEmpty, "undo keeps the committed changes staged")
 
+        // HEAD changes before the main actor records redo. Wait for that completion too.
+        let undid = app.staticTexts.matching(NSPredicate(format: "value BEGINSWITH 'Undid Commit.'")).firstMatch
+        XCTAssertTrue(undid.waitForExistence(timeout: 20))
         app.typeKey("z", modifierFlags: [.command, .shift])
         XCTAssertTrue(waitUntil(timeout: 30) { (try? self.fixture.commitID("HEAD")) == committed },
                       "⇧⌘Z restores the exact commit")
