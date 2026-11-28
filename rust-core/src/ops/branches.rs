@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use super::ignored_paths::IgnoredPaths;
 
 use crate::{
     git_cli,
@@ -76,8 +76,16 @@ impl RepoSession {
                     format_ref_display(&oid)
                 )));
             }
-            if action == crate::DropIntegration::Merge {
-                self.refuse_ignored_tree_collisions(&oid, "merge")?;
+            if action != crate::DropIntegration::CherryPick {
+                let mut ignored = IgnoredPaths::read(&self.path)?;
+                ignored.check_tree(&self.path, &oid, command)?;
+                if action == crate::DropIntegration::Rebase && !ignored.is_empty() {
+                    let range = format!("{oid}..{}", expected.oid);
+                    let replay = git_cli::run(&self.path, &["rev-list", &range])?;
+                    for commit in replay.lines() {
+                        ignored.check_tree(&self.path, commit, "rebase")?;
+                    }
+                }
             }
             let mut args = vec![command];
             // Undo records only HEAD; never move other branch refs through user config.
@@ -102,56 +110,6 @@ impl RepoSession {
             }
             Ok(movement)
         })
-    }
-
-    /// `--no-overwrite-ignore` alone does not protect a divergent merge's strategy.
-    /// Refuse overlapping ignored data before starting either kind of merge. Collapsing
-    /// ignored directories keeps this check cheap for build trees such as node_modules.
-    pub(super) fn refuse_ignored_tree_collisions(
-        &self,
-        commit: &str,
-        operation: &str,
-    ) -> Result<(), GitCraftError> {
-        let output = git_cli::run(
-            &self.path,
-            &[
-                "ls-files",
-                "--others",
-                "--ignored",
-                "--exclude-standard",
-                "--directory",
-                "-z",
-            ],
-        )?;
-        let ignored: BTreeSet<String> = output
-            .split('\0')
-            .filter(|p| !p.is_empty())
-            .map(|p| p.trim_end_matches('/').to_owned())
-            .collect();
-        if ignored.is_empty() {
-            return Ok(());
-        }
-        let tree = git_cli::run(
-            &self.path,
-            &["ls-tree", "--full-tree", "-r", "--name-only", "-z", commit],
-        )?;
-        for path in tree.split('\0').filter(|p| !p.is_empty()) {
-            let prefix = format!("{path}/");
-            let collision = ignored.contains(path)
-                || path
-                    .match_indices('/')
-                    .any(|(at, _)| ignored.contains(&path[..at]))
-                || ignored
-                    .range(prefix.clone()..)
-                    .next()
-                    .is_some_and(|p| p.starts_with(&prefix));
-            if collision {
-                return Err(GitCraftError::warning(format!(
-                    "Ignored local files could be overwritten by this {operation}. Move them outside the repository before continuing."
-                )));
-            }
-        }
-        Ok(())
     }
 
     pub fn checkout_branch(&self, branch_name: String) -> Result<Option<HeadMove>, GitCraftError> {

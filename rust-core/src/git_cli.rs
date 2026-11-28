@@ -20,6 +20,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct CommandOutput {
     pub status: std::process::ExitStatus,
     pub stdout: String,
+    pub stdout_bytes: Vec<u8>,
     pub stderr: String,
 }
 
@@ -54,6 +55,16 @@ pub(crate) fn run_with_env(
 /// which would otherwise make our own file watcher see a change and refresh again.
 pub fn run(repo: &Path, args: &[&str]) -> Result<String, crate::GitCraftError> {
     execute(repo, args, READ_TIMEOUT, false)
+}
+
+/// Raw read-only output for NUL-delimited filesystem paths, including non-UTF-8 names.
+pub(crate) fn run_bytes(repo: &Path, args: &[&str]) -> Result<Vec<u8>, crate::GitCraftError> {
+    let output = execute_raw(repo, args, READ_TIMEOUT, false, None, &[])?;
+    if output.status.success() {
+        Ok(output.stdout_bytes)
+    } else {
+        successful_stdout(args, output).map(String::into_bytes)
+    }
 }
 
 /// Runs a git command that changes the repository (or talks to a remote).
@@ -147,6 +158,7 @@ fn execute_raw(
     Ok(CommandOutput {
         status: captured.status,
         stdout: String::from_utf8_lossy(&captured.stdout).into_owned(),
+        stdout_bytes: captured.stdout,
         stderr: String::from_utf8_lossy(&captured.stderr).into_owned(),
     })
 }

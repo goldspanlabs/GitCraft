@@ -1,3 +1,5 @@
+use super::ignored_paths::IgnoredPaths;
+
 use std::ffi::OsString;
 
 use crate::{
@@ -126,12 +128,15 @@ impl RepoSession {
         {
             return Err(refuse("Reorder only unpublished commits; the affected history is on a remote-tracking branch"));
         }
-        if let Some(base) = rows[first].get(1) {
-            self.refuse_ignored_tree_collisions(base, "reorder")?;
-        }
-        // Replay can visit intermediate trees even when the final tree looks unchanged.
-        for oid in &before[first..] {
-            self.refuse_ignored_tree_collisions(oid, "reorder")?;
+        // One worktree scan per plan, reused for the base and every replay tree.
+        let mut ignored = IgnoredPaths::read(&self.path)?;
+        if !ignored.is_empty() {
+            if let Some(base) = rows[first].get(1) {
+                ignored.check_tree(&self.path, base, "reorder")?;
+            }
+            for oid in &before[first..] {
+                ignored.check_tree(&self.path, oid, "reorder")?;
+            }
         }
         let repo = self.sync_repo.to_thread_local();
         let metadata = |oid: &String| -> Result<SquashCommit, GitCraftError> {
@@ -257,6 +262,9 @@ impl RepoSession {
                 &self.path,
                 &["-c", "core.editor=true", "rebase", "--continue"],
             )?;
+            if self.git_path("rebase-merge")?.exists() || self.git_path("rebase-apply")?.exists() {
+                return Ok(None);
+            }
             match (before, self.head_position()) {
                 (Some(before), Some(after)) if before == after => Err(GitCraftError::warning(
                     "Rebase left the branch unchanged; there is nothing to rebase.",

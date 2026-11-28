@@ -343,3 +343,115 @@ fn continuing_a_detached_rebase_still_works_and_reports_undo_position() {
     assert!(movement.after.branch.is_none());
     assert!(!session.status().unwrap().is_rebasing);
 }
+
+#[test]
+fn detached_interactive_rebase_is_not_complete_when_continue_stops_at_break() {
+    let (dir, oids) = fixture();
+    run_git(dir.path(), &["checkout", "--detach"]);
+    let todo = format!(
+        "edit {}\nbreak\npick {}\npick {}\npick {}\n",
+        oids[0], oids[1], oids[2], oids[3]
+    );
+    let result = std::process::Command::new("git")
+        .args([
+            "rebase",
+            "--interactive",
+            "--force-rebase",
+            "--root",
+            "--no-update-refs",
+        ])
+        .env(
+            "GIT_SEQUENCE_EDITOR",
+            "sh -c 'printf \"%s\" \"$TEST_REORDER_TODO\" > \"$1\"' --",
+        )
+        .env("TEST_REORDER_TODO", todo)
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let session = open(dir.path());
+    assert!(session.status().unwrap().is_rebasing);
+    assert!(
+        session.continue_rebase_with_move().unwrap().is_none(),
+        "break is a pause, not an undoable completion"
+    );
+    assert!(session.status().unwrap().is_rebasing);
+    drop(session);
+    let session = open(dir.path());
+    let movement = session.continue_rebase_with_move().unwrap().unwrap();
+    assert!(!session.status().unwrap().is_rebasing);
+    assert_eq!(movement.before.oid, oids[3]);
+    assert!(movement.after.branch.is_none());
+    session
+        .undo_head_move(movement.after, movement.before.oid, ResetMode::Keep)
+        .unwrap();
+    assert_eq!(head(dir.path()), oids[3]);
+}
+
+#[test]
+fn reordering_allows_noncolliding_siblings_in_ignored_directories() {
+    let dir = init_repo_with_commit();
+    let root = head(dir.path());
+    std::fs::create_dir(dir.path().join("cache")).unwrap();
+    let a = commit_file(dir.path(), "cache/tracked.txt", "tracked\n", "A");
+    run_git(dir.path(), &["rm", "cache/tracked.txt"]);
+    run_git(dir.path(), &["commit", "-m", "B"]);
+    let c = commit_file(dir.path(), "c.txt", "C\n", "C");
+    std::fs::create_dir_all(dir.path().join("cache")).unwrap();
+    write(dir.path(), ".git/info/exclude", "cache/\n");
+    write(dir.path(), "cache/local.txt", "keep local\n");
+    let session = open(dir.path());
+    // Moving C before A replays A's tree with cache/tracked.txt alongside cache/local.txt.
+    let preview = session.reorder_preview(c, Some(root)).unwrap();
+    assert_eq!(preview.before[0].oid_hex, a);
+    session
+        .reorder_commit(preview.moved_oid, preview.after_oid, preview.head)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("cache/local.txt")).unwrap(),
+        "keep local\n"
+    );
+}
+
+#[test]
+fn each_reorder_plan_scans_ignored_paths_once_and_skips_empty_tree_checks() {
+    let trace_dir = tempfile::tempdir().unwrap();
+    let trace_path = trace_dir.path().join("git-trace.log");
+    // Run the existing two-direction regression in an isolated child so GIT_TRACE cannot
+    // affect other tests. Each direction runs one preview and one execution plan.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "preview_and_replay_move_in_both_directions_and_undo_redo",
+        ])
+        .env("GIT_TRACE", &trace_path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let trace = std::fs::read_to_string(trace_path).unwrap();
+    assert_eq!(
+        trace
+            .lines()
+            .filter(|line| line.contains("built-in: git ls-files --others --ignored"))
+            .count(),
+        4,
+        "one ignored scan per plan"
+    );
+    assert_eq!(
+        trace
+            .lines()
+            .filter(|line| line.contains("built-in: git ls-tree"))
+            .count(),
+        0,
+        "no tree collision queries when there are no ignored paths"
+    );
+}

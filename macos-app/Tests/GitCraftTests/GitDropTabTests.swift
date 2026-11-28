@@ -274,4 +274,21 @@ final class GitDropTabTests: XCTestCase {
         XCTAssertTrue(tab.toasts.contains { $0.message.contains("unpublished") })
     }
 
+    @MainActor
+    func testContinueAtDetachedRebaseBreakDoesNotRecordUndoOrReportCompletion() async throws {
+        let oids = try git(["rev-list", "--reverse", "HEAD"], in: repo).split(separator: "\n").map(String.init)
+        let script = "#!/bin/sh\nprintf '%s' 'edit \(oids[0])\nbreak\n" + oids.dropFirst().map { "pick \($0)\n" }.joined() + "' > \"$1\"\n"
+        try script.write(to: repo.appendingPathComponent(".git/test-sequence-editor"), atomically: true, encoding: .utf8)
+        try git(["checkout", "--detach"], in: repo)
+        try git(["-c", "sequence.editor=sh .git/test-sequence-editor", "rebase", "--interactive", "--force-rebase", "--root"], in: repo)
+        let tab = try RepoTab(url: repo)
+        defer { tab.stopWatcher() }
+        tab.continueRebase()
+        try await waitFor { !tab.isBusy && tab.toasts.contains { $0.message.contains("Rebase paused") } }
+        XCTAssertTrue(tab.undoStack.isEmpty)
+        XCTAssertTrue(try tab.session.status().isRebasing)
+        XCTAssertFalse(tab.toasts.contains { $0.message == "Completed rebase." })
+        try tab.session.abortRebase()
+    }
+
 }

@@ -555,3 +555,196 @@ fn merge_drop_refuses_ignored_file_directory_collisions() {
         assert!(!session.status().unwrap().is_merging);
     }
 }
+
+#[test]
+fn merge_allows_sibling_files_inside_an_ignored_directory() {
+    let dir = init_repo_with_commit();
+    run_git(dir.path(), &["checkout", "-b", "feature"]);
+    std::fs::create_dir(dir.path().join("cache")).unwrap();
+    let source = commit_file(
+        dir.path(),
+        "cache/tracked.txt",
+        "incoming\n",
+        "incoming sibling",
+    );
+    run_git(dir.path(), &["checkout", "main"]);
+    commit_file(dir.path(), "main.txt", "main\n", "diverge");
+    std::fs::create_dir_all(dir.path().join("cache")).unwrap();
+    write(dir.path(), ".git/info/exclude", "cache/\n");
+    write(dir.path(), "cache/local.txt", "local data\n");
+    let session = open(dir.path());
+    let before = session.head_position().unwrap();
+    let movement = session
+        .integrate_drop(source, None, DropIntegration::Merge, before.clone())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("cache/local.txt")).unwrap(),
+        "local data\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("cache/tracked.txt")).unwrap(),
+        "incoming\n"
+    );
+    session
+        .undo_head_move(movement.after, before.oid, ResetMode::Keep)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("cache/local.txt")).unwrap(),
+        "local data\n"
+    );
+}
+
+#[test]
+fn ignored_collisions_obey_the_actual_checkout_volume_case_rules() {
+    for (incoming, local) in [
+        ("cache.txt", "CACHE.txt"),
+        ("cache/tracked.txt", "Cache"),
+        ("cache", "Cache/local.txt"),
+    ] {
+        let dir = init_repo_with_commit();
+        run_git(dir.path(), &["checkout", "-b", "feature"]);
+        if let Some(parent) = std::path::Path::new(incoming)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(dir.path().join(parent)).unwrap();
+        }
+        let source = commit_file(dir.path(), incoming, "incoming\n", "incoming path");
+        run_git(dir.path(), &["checkout", "main"]);
+        if let Some(parent) = std::path::Path::new(local)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(dir.path().join(parent)).unwrap();
+        }
+        write(
+            dir.path(),
+            ".git/info/exclude",
+            &format!("{}\n", local.split('/').next().unwrap()),
+        );
+        write(dir.path(), local, "valuable local data\n");
+        write(dir.path(), ".git/GitCraftCaseProbe", "probe\n");
+        let insensitive = dir.path().join(".git/gitcraftcaseprobe").exists();
+        let session = open(dir.path());
+        let before = session.head_position().unwrap();
+        let result = session.integrate_drop(source, None, DropIntegration::Merge, before.clone());
+        if insensitive {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("Ignored local files"));
+            assert_eq!(session.head_position().unwrap(), before);
+        } else {
+            assert!(result.unwrap().is_some());
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(local)).unwrap(),
+            "valuable local data\n"
+        );
+    }
+}
+
+#[test]
+fn rebase_drop_protects_ignored_files_in_target_and_intermediate_local_trees() {
+    for intermediate in [false, true] {
+        let dir = init_repo_with_commit();
+        run_git(dir.path(), &["checkout", "-b", "feature"]);
+        let source = commit_file(
+            dir.path(),
+            if intermediate {
+                "feature.txt"
+            } else {
+                "valuable.txt"
+            },
+            "incoming\n",
+            "feature",
+        );
+        run_git(dir.path(), &["checkout", "main"]);
+        if intermediate {
+            commit_file(
+                dir.path(),
+                "valuable.txt",
+                "local tracked\n",
+                "add temporary path",
+            );
+            run_git(dir.path(), &["rm", "valuable.txt"]);
+            run_git(dir.path(), &["commit", "-m", "remove temporary path"]);
+        } else {
+            commit_file(dir.path(), "main.txt", "main\n", "main");
+        }
+        write(dir.path(), ".git/info/exclude", "valuable.txt\n");
+        write(dir.path(), "valuable.txt", "keep valuable data\n");
+        let session = open(dir.path());
+        let before = session.head_position().unwrap();
+        let index = run_git(dir.path(), &["write-tree"]);
+        assert!(session
+            .integrate_drop(source, None, DropIntegration::Rebase, before.clone())
+            .unwrap_err()
+            .to_string()
+            .contains("Ignored local files"));
+        assert_eq!(session.head_position().unwrap(), before);
+        assert_eq!(run_git(dir.path(), &["write-tree"]), index);
+        assert!(!session.status().unwrap().is_rebasing);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("valuable.txt")).unwrap(),
+            "keep valuable data\n"
+        );
+    }
+}
+
+#[test]
+fn ignored_path_comparisons_follow_unicode_aliases_on_the_actual_volume() {
+    let incoming = "caf\u{e9}.txt";
+    let local = "cafe\u{301}.txt";
+    let dir = init_repo_with_commit();
+    run_git(dir.path(), &["checkout", "-b", "feature"]);
+    let source = commit_file(dir.path(), incoming, "incoming\n", "unicode path");
+    run_git(dir.path(), &["checkout", "main"]);
+    write(dir.path(), ".git/info/exclude", &format!("{local}\n"));
+    write(dir.path(), local, "valuable local\n");
+    let aliases = dir.path().join(incoming).exists();
+    let session = open(dir.path());
+    let before = session.head_position().unwrap();
+    let result = session.integrate_drop(source, None, DropIntegration::Merge, before.clone());
+    if aliases {
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("Ignored local files"));
+        assert_eq!(session.head_position().unwrap(), before);
+    } else {
+        assert!(result.unwrap().is_some());
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(local)).unwrap(),
+        "valuable local\n"
+    );
+}
+
+#[test]
+fn ignored_paths_with_non_utf8_names_are_protected() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = init_repo_with_commit();
+    let name = std::ffi::OsStr::from_bytes(b"valuable-\xff.txt");
+    run_git(dir.path(), &["checkout", "-b", "feature"]);
+    std::fs::write(dir.path().join(name), "incoming\n").unwrap();
+    run_git(dir.path(), &["add", "-A"]);
+    run_git(dir.path(), &["commit", "-m", "non UTF-8 path"]);
+    let source = head(dir.path());
+    run_git(dir.path(), &["checkout", "main"]);
+    std::fs::write(dir.path().join(".git/info/exclude"), b"valuable-\xff.txt\n").unwrap();
+    std::fs::write(dir.path().join(name), "valuable local\n").unwrap();
+    let session = open(dir.path());
+    let before = session.head_position().unwrap();
+    assert!(session
+        .integrate_drop(source, None, DropIntegration::Merge, before.clone())
+        .unwrap_err()
+        .to_string()
+        .contains("Ignored local files"));
+    assert_eq!(session.head_position().unwrap(), before);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(name)).unwrap(),
+        "valuable local\n"
+    );
+}
