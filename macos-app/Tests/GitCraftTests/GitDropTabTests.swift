@@ -231,4 +231,47 @@ final class GitDropTabTests: XCTestCase {
         XCTAssertEqual(tab.session.headPosition(), before)
     }
 
+    @MainActor
+    func testReorderPreviewConfirmAndUndo() async throws {
+        let tab = try await loadedTab()
+        defer { tab.stopWatcher() }
+        let before = try XCTUnwrap(tab.session.headPosition())
+        let source = try oid(tab, "one"), anchor = try oid(tab, "three")
+        let payload = try XCTUnwrap(tab.makeGitDrag(oids: [source], label: "one"))
+        tab.receiveGitDrop(payload, target: .reorder(after: anchor), option: false)
+        try await waitFor { !tab.isPreparingGitDrop && tab.activeSheet != nil }
+        guard case let .reorder(preview, checkout) = tab.activeSheet else { return XCTFail("reorder sheet") }
+        XCTAssertEqual(preview.before.map(\.summary), ["one", "two", "three"])
+        XCTAssertEqual(preview.after.map(\.summary), ["two", "three", "one"])
+        XCTAssertEqual(tab.session.headPosition(), before)
+        tab.activeSheet = nil
+        tab.executeReorder(preview, checkout: checkout)
+        try await waitFor { !tab.isBusy && !tab.undoStack.isEmpty }
+        XCTAssertEqual(tab.latestUndo?.actionName, "Reorder")
+        XCTAssertEqual(try git(["log", "--reverse", "--format=%s"], in: repo).split(separator: "\n").map(String.init),
+                       ["initial", "two", "three", "one"])
+        tab.undo()
+        try await waitFor { !tab.isBusy && tab.undoStack.isEmpty }
+        XCTAssertEqual(tab.session.headPosition(), before)
+    }
+
+    @MainActor
+    func testReorderRefusesFilteredHistoryAndPublishedCommits() async throws {
+        let tab = try await loadedTab()
+        defer { tab.stopWatcher() }
+        let source = try oid(tab, "one"), anchor = try oid(tab, "three")
+        let payload = try XCTUnwrap(tab.makeGitDrag(oids: [source], label: "one"))
+        tab.searchQuery = "one"
+        XCTAssertFalse(tab.gitDropResolution(payload, target: .reorder(after: anchor), option: false).isAllowed)
+        tab.searchQuery = ""
+        tab.scopeToCurrentBranch = false
+        XCTAssertFalse(tab.gitDropResolution(payload, target: .reorder(after: anchor), option: false).isAllowed)
+        tab.scopeToCurrentBranch = true
+        try git(["update-ref", "refs/remotes/origin/main", anchor], in: repo)
+        tab.receiveGitDrop(payload, target: .reorder(after: anchor), option: false)
+        try await waitFor { !tab.isPreparingGitDrop }
+        XCTAssertNil(tab.activeSheet)
+        XCTAssertTrue(tab.toasts.contains { $0.message.contains("unpublished") })
+    }
+
 }

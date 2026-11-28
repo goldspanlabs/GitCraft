@@ -24,6 +24,7 @@ extension RepoTab {
         case checkoutCommit(oid: String)
         case mergeCommit(oid: String)
         case newTag(target: String?)
+        case reorder(ReorderPreview, checkout: String)
         case gitDrop(GitDropPlan)
         case dropSquash(SquashPreview, checkout: String, fixup: Bool)
         case squash(SquashPreview)
@@ -39,6 +40,7 @@ extension RepoTab {
             case let .checkoutCommit(oid): return "checkout-commit-\(oid)"
             case let .mergeCommit(oid): return "merge-commit-\(oid)"
             case let .newTag(target): return "new-tag-\(target ?? "head")"
+            case let .reorder(preview, checkout): return "reorder-\(checkout)-\(preview.head.oid)-\(preview.movedOid)"
             case let .gitDrop(plan): return "git-drop-\(plan.id)"
             case let .dropSquash(preview, checkout, fixup): return "drop-squash-\(checkout)-\(preview.head.oid)-\(fixup)"
             case let .squash(preview):

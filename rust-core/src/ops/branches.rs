@@ -77,7 +77,7 @@ impl RepoSession {
                 )));
             }
             if action == crate::DropIntegration::Merge {
-                self.refuse_ignored_merge_collisions(&oid)?;
+                self.refuse_ignored_tree_collisions(&oid, "merge")?;
             }
             let mut args = vec![command];
             // Undo records only HEAD; never move other branch refs through user config.
@@ -107,7 +107,11 @@ impl RepoSession {
     /// `--no-overwrite-ignore` alone does not protect a divergent merge's strategy.
     /// Refuse overlapping ignored data before starting either kind of merge. Collapsing
     /// ignored directories keeps this check cheap for build trees such as node_modules.
-    fn refuse_ignored_merge_collisions(&self, commit: &str) -> Result<(), GitCraftError> {
+    pub(super) fn refuse_ignored_tree_collisions(
+        &self,
+        commit: &str,
+        operation: &str,
+    ) -> Result<(), GitCraftError> {
         let output = git_cli::run(
             &self.path,
             &[
@@ -142,9 +146,9 @@ impl RepoSession {
                     .next()
                     .is_some_and(|p| p.starts_with(&prefix));
             if collision {
-                return Err(GitCraftError::warning(
-                    "Ignored local files could be overwritten by this merge. Move them outside the repository before merging.",
-                ));
+                return Err(GitCraftError::warning(format!(
+                    "Ignored local files could be overwritten by this {operation}. Move them outside the repository before continuing."
+                )));
             }
         }
         Ok(())

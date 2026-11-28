@@ -248,6 +248,14 @@ dictionary SquashPreview {
   boolean is_pushed;
 };
 
+dictionary ReorderPreview {
+  HeadPosition head;
+  string moved_oid;
+  string? after_oid;
+  sequence<SquashCommit> before;
+  sequence<SquashCommit> after;
+};
+
 dictionary SquashResult {
   HeadMove head_move;
   string squashed_oid;
@@ -529,6 +537,15 @@ interface RepoSession {
   void abort_rebase();
   [Throws=GitCraftError]
   void continue_rebase();
+
+  [Throws=GitCraftError]
+  ReorderPreview reorder_preview(string commit, string? after_oid);
+
+  [Throws=GitCraftError]
+  HeadMove reorder_commit(string commit, string? after_oid, HeadPosition expected);
+
+  [Throws=GitCraftError]
+  HeadMove? continue_rebase_with_move();
   [Throws=GitCraftError]
   void abort_cherry_pick();
   [Throws=GitCraftError]

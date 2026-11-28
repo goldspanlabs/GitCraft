@@ -43,9 +43,11 @@ enum GitDropTarget: Equatable {
     case branches
     case tags
     case commit(String)
+    case reorder(after: String?)
 }
 
 enum GitDropAction: String, CaseIterable {
+    case reorder = "Reorder"
     case merge = "Merge"
     case rebase = "Rebase"
     case cherryPick = "Cherry-pick"
@@ -81,6 +83,10 @@ struct GitDropResolution: Equatable {
         }
         guard !branch.isEmpty else { return refuse("Check out a branch first") }
         switch target {
+        case let .reorder(after):
+            guard payload.sourceRef == nil, payload.oids.count == 1 else { return refuse("Reorder one commit at a time") }
+            guard payload.oids.first != after else { return refuse("This drop would not change commit order") }
+            return .init(action: .reorder, message: "Reorder \(payload.label) — preview the new order")
         case .branches, .tags:
             guard payload.oids.count == 1 else { return refuse("Drag one commit or branch") }
             let action: GitDropAction = target == .branches ? .createBranch : .createTag
@@ -114,4 +120,14 @@ struct GitDropPlan: Identifiable {
     let target: GitDropTarget
     let action: GitDropAction
     let message: String
+}
+
+/// Narrow edge bands reserve the row center for squash/fixup, and gaps for reordering.
+enum GitHistoryDropZone: Equatable {
+    case above, commit, below
+    static func at(fraction: Double) -> Self {
+        if fraction < 0.22 { return .above }
+        if fraction > 0.78 { return .below }
+        return .commit
+    }
 }

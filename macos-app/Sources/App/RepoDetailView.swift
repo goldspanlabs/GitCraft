@@ -258,6 +258,8 @@ private struct RepoSheets: ViewModifier {
                     MergeCommitSheet(tab: tab, oid: oid)
                 case let .newTag(target):
                     NewTagSheet(tab: tab, target: target)
+                case let .reorder(preview, checkout):
+                    ReorderSheet(tab: tab, preview: preview, checkout: checkout)
                 case let .gitDrop(plan):
                     GitDropSheet(tab: tab, plan: plan)
                 case let .dropSquash(preview, checkout, fixup):

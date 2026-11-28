@@ -352,7 +352,9 @@ extension RepoTab {
     }
 
     func continueRebase() {
-        performMutation { try $0.continueRebase() }
+        performUndoableHeadMove(actionName: "Rebase", message: "Completed rebase.", undoMode: .keep) {
+            try $0.continueRebaseWithMove()
+        }
     }
 
     func abortCherryPick() {

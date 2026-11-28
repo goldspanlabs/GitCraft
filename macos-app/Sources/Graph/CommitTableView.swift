@@ -376,30 +376,43 @@ struct CommitTableView: NSViewRepresentable {
             return pasteboard.setData(data, forType: GitDragPayload.pasteboardType)
         }
 
-        private func dropTarget(_ table: NSTableView, info: NSDraggingInfo) -> (Int, GitDropTarget)? {
-            let row = table.row(at: table.convert(info.draggingLocation, from: nil))
-            if row == 0 { return (row, .head) }
+        private func dropTarget(_ table: NSTableView, info: NSDraggingInfo) -> (Int, GitDropTarget, NSTableView.DropOperation)? {
+            let point = table.convert(info.draggingLocation, from: nil)
+            let row = table.row(at: point)
+            if row == 0 { return (row, .head, .on) }
             guard let oid = commitOid(atRow: row) else { return nil }
-            return (row, .commit(oid))
+            let rect = table.rect(ofRow: row)
+            let zone = GitHistoryDropZone.at(fraction: Double((point.y - rect.minY) / rect.height))
+            if zone != .commit {
+                let gap = zone == .above ? row : row + 1
+                let after: String?
+                if gap == table.numberOfRows { after = nil }
+                else {
+                    guard let anchor = commitOid(atRow: gap) else { return nil }
+                    after = anchor
+                }
+                return (gap, .reorder(after: after), .above)
+            }
+            return (row, .commit(oid), .on)
         }
 
         func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo,
                        proposedRow row: Int, proposedDropOperation dropOperation: NSTableView.DropOperation) -> NSDragOperation {
             guard let payload = GitDragPayload.read(from: info.draggingPasteboard),
-                  let (targetRow, target) = dropTarget(tableView, info: info) else {
+                  let (targetRow, target, placement) = dropTarget(tableView, info: info) else {
                 onEndGitDrag()
                 return []
             }
             let option = NSEvent.modifierFlags.contains(.option)
             guard onValidateGitDrop(payload, target, option) else { return [] }
-            tableView.setDropRow(targetRow, dropOperation: .on)
+            tableView.setDropRow(targetRow, dropOperation: placement)
             return .copy
         }
 
         func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo,
                        row: Int, dropOperation: NSTableView.DropOperation) -> Bool {
             guard let payload = GitDragPayload.read(from: info.draggingPasteboard),
-                  let (_, target) = dropTarget(tableView, info: info) else { return false }
+                  let (_, target, _) = dropTarget(tableView, info: info) else { return false }
             let option = NSEvent.modifierFlags.contains(.option)
             guard onValidateGitDrop(payload, target, option) else { onEndGitDrag(); return false }
             onGitDrop(payload, target, option)

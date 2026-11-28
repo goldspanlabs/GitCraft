@@ -92,4 +92,24 @@ final class GitDragTests: XCTestCase {
         XCTAssertNil(GitDragPayload.read(from: board))
         XCTAssertTrue(payload().itemProvider.hasItemConformingToTypeIdentifier(GitDragPayload.typeIdentifier))
     }
+    func testGapDropsReorderOnlyOneCommitAndRowCentersStillSquash() {
+        XCTAssertEqual(resolve(payload(), .reorder(after: older)).action, .reorder)
+        XCTAssertEqual(resolve(payload(), .reorder(after: nil)).action, .reorder)
+        XCTAssertFalse(resolve(payload(), .reorder(after: source)).isAllowed)
+        XCTAssertFalse(resolve(payload(branch: true), .reorder(after: older)).isAllowed)
+        XCTAssertFalse(resolve(payload(oids: [source, head]), .reorder(after: older)).isAllowed)
+        XCTAssertEqual(resolve(payload(), .commit(older)).action, .squash)
+        XCTAssertEqual(resolve(payload(), .commit(older), option: true).action, .fixup)
+    }
+
+    func testHistoryEdgeBandsDistinguishInsertionLinesFromSquash() {
+        XCTAssertEqual(GitHistoryDropZone.at(fraction: 0.01), .above)
+        XCTAssertEqual(GitHistoryDropZone.at(fraction: 0.21), .above)
+        XCTAssertEqual(GitHistoryDropZone.at(fraction: 0.22), .commit)
+        XCTAssertEqual(GitHistoryDropZone.at(fraction: 0.5), .commit)
+        XCTAssertEqual(GitHistoryDropZone.at(fraction: 0.78), .commit)
+        XCTAssertEqual(GitHistoryDropZone.at(fraction: 0.79), .below)
+        XCTAssertEqual(GitHistoryDropZone.at(fraction: 0.99), .below)
+    }
+
 }

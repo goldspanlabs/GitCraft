@@ -13,8 +13,8 @@ final class DragDropUITests: XCTestCase {
         if let fixture { try? FileManager.default.removeItem(at: fixture.root) }
     }
 
-    private func launch(branches: Bool = false, commits: [String] = [], dirty: Bool = false, fixupMessage: String? = nil) throws {
-        fixture = try FixtureRepository.make(twoBranches: branches, untrackedFile: dirty, extraCommits: commits)
+    private func launch(branches: Bool = false, commits: [String] = [], dirty: Bool = false, fixupMessage: String? = nil, published: Bool = false) throws {
+        fixture = try FixtureRepository.make(twoBranches: branches, bareRemote: published, untrackedFile: dirty, extraCommits: commits)
         if let fixupMessage {
             try fixture.git(["reset", "--hard", "HEAD~1"])
             let messageURL = URL(fileURLWithPath: fixture.mainPath).appendingPathComponent(".git/fixup-message")
@@ -218,4 +218,47 @@ final class DragDropUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["The branch changed. Start the drag again."].waitForExistence(timeout: 15))
         XCTAssertEqual(try fixture.commitID("HEAD"), moved)
     }
+    private func dragToGap(_ summary: String, above anchor: String) {
+        let targetRow = app.tables.rows.containing(.staticText, identifier: anchor).firstMatch
+        XCTAssertTrue(targetRow.waitForExistence(timeout: 30))
+        let source = row(summary).coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        let destination = targetRow.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.02))
+        source.click(forDuration: 0.5, thenDragTo: destination)
+    }
+
+    func testReorderGapPreviewCancelConfirmAndUndo() throws {
+        try launch(commits: ["one", "two", "three"])
+        let before = try fixture.commitID("HEAD")
+        dragToGap("one", above: "three")
+        XCTAssertTrue(app.sheets.staticTexts["Proposed order"].waitForExistence(timeout: 15))
+        XCTAssertEqual(try fixture.commitID("HEAD"), before)
+        confirm("Cancel")
+        XCTAssertEqual(try fixture.commitID("HEAD"), before)
+        dragToGap("one", above: "three")
+        confirm("Reorder")
+        XCTAssertTrue(waitUntil(timeout: 30) {
+            (try? self.fixture.git(["log", "--reverse", "--format=%s"]).split(separator: "\n").map(String.init)) == ["initial", "two", "three", "one"]
+        })
+        undo(to: before)
+    }
+
+    func testReorderTowardOlderHistory() throws {
+        try launch(commits: ["one", "two", "three"])
+        dragToGap("three", above: "one")
+        confirm("Reorder")
+        XCTAssertTrue(waitUntil(timeout: 30) {
+            (try? self.fixture.git(["log", "--reverse", "--format=%s"]).split(separator: "\n").map(String.init)) == ["initial", "one", "three", "two"]
+        })
+    }
+
+    func testPublishedHistoryGapDropIsRefused() throws {
+        try launch(commits: ["one", "two", "three"], published: true)
+        let before = try fixture.commitID("HEAD")
+        dragToGap("one", above: "three")
+        let refusal = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", "Reorder only unpublished", "Reorder only unpublished")).firstMatch
+        XCTAssertTrue(refusal.waitForExistence(timeout: 15))
+        XCTAssertFalse(app.sheets.firstMatch.exists)
+        XCTAssertEqual(try fixture.commitID("HEAD"), before)
+    }
+
 }

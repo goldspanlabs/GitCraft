@@ -408,3 +408,13 @@ pub struct FileContentPair {
     pub old_content: Option<String>,
     pub new_content: Option<String>,
 }
+
+/// A validated reorder, listing the rewritten suffix oldest first.
+#[derive(Clone, Debug)]
+pub struct ReorderPreview {
+    pub head: HeadPosition,
+    pub moved_oid: String,
+    pub after_oid: Option<String>,
+    pub before: Vec<SquashCommit>,
+    pub after: Vec<SquashCommit>,
+}
