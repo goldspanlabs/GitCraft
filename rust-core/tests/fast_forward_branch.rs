@@ -186,3 +186,56 @@ fn refuses_nonexistent_branch() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn fast_forward_undo_and_redo_preserve_checkout_and_local_changes() {
+    let (_remote, _peer, local, remote_tip) = setup_behind_branch();
+    let checkout = head(local.path());
+    write(local.path(), "README.md", "staged edit\n");
+    run_git(local.path(), &["add", "README.md"]);
+    write(local.path(), "dirty.txt", "untracked\n");
+    let status = run_git(local.path(), &["status", "--porcelain"]);
+    let session = open(local.path());
+    let moved = session.fast_forward_branch("main".into()).unwrap().unwrap();
+    let before = moved.before_oid.clone().unwrap();
+    assert_eq!(moved.after_oid.as_deref(), Some(remote_tip.as_str()));
+
+    session
+        .undo_ref_move(
+            moved.after_oid.clone(),
+            moved.full_ref.clone(),
+            moved.before_oid.clone(),
+            moved.branch_config.clone(),
+        )
+        .unwrap();
+    assert_eq!(run_git(local.path(), &["rev-parse", "main"]).trim(), before);
+    assert_eq!(head(local.path()), checkout);
+    assert_eq!(run_git(local.path(), &["status", "--porcelain"]), status);
+
+    session
+        .undo_ref_move(
+            moved.before_oid,
+            moved.full_ref,
+            moved.after_oid,
+            moved.branch_config,
+        )
+        .unwrap();
+    assert_eq!(
+        run_git(local.path(), &["rev-parse", "main"]).trim(),
+        remote_tip
+    );
+    assert_eq!(head(local.path()), checkout);
+    assert_eq!(
+        run_git(local.path(), &["symbolic-ref", "--short", "HEAD"]).trim(),
+        "feature"
+    );
+    assert_eq!(run_git(local.path(), &["status", "--porcelain"]), status);
+    assert_eq!(
+        std::fs::read_to_string(local.path().join("README.md")).unwrap(),
+        "staged edit\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(local.path().join("dirty.txt")).unwrap(),
+        "untracked\n"
+    );
+}

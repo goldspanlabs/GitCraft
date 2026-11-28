@@ -229,6 +229,31 @@ final class ShortcutUITests: XCTestCase {
         XCTAssertTrue(title.waitForNonExistence(timeout: 10), "Escape closes the details")
     }
 
+    func testCommandZAndShiftCommandZUndoAndRedoARepositoryCommit() throws {
+        try launch(fixture: FixtureRepository.make(stagedChange: true))
+        let summary = app.textFields["commit-summary"]
+        XCTAssertTrue(summary.waitForExistence(timeout: 60))
+        let before = try fixture.commitID("HEAD")
+        summary.click()
+        summary.typeText("keyboard undo commit")
+        app.buttons["commit-button"].click()
+        XCTAssertTrue(waitUntil(timeout: 30) { (try? self.fixture.commitID("HEAD")) != before })
+        let committed = try fixture.commitID("HEAD")
+        XCTAssertTrue(app.tables.staticTexts["keyboard undo commit"].firstMatch.waitForExistence(timeout: 20))
+
+        // Select the graph row to move focus out of the commit text fields.
+        app.tables.staticTexts["keyboard undo commit"].firstMatch.click()
+        app.typeKey("z", modifierFlags: .command)
+        XCTAssertTrue(waitUntil(timeout: 30) { (try? self.fixture.commitID("HEAD")) == before },
+                      "⌘Z undoes the repository commit")
+        XCTAssertFalse(try fixture.stagedFiles().isEmpty, "undo keeps the committed changes staged")
+
+        app.typeKey("z", modifierFlags: [.command, .shift])
+        XCTAssertTrue(waitUntil(timeout: 30) { (try? self.fixture.commitID("HEAD")) == committed },
+                      "⇧⌘Z restores the exact commit")
+        XCTAssertTrue(try fixture.stagedFiles().isEmpty)
+    }
+
     // MARK: Undo in text
 
     func testCommandZUndoesTypingInTheCommitDescription() throws {

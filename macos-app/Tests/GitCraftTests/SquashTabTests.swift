@@ -149,8 +149,13 @@ final class SquashTabTests: XCTestCase {
         XCTAssertEqual(toast.message, "Squashed 2 commits on \"main\".")
         XCTAssertEqual(toast.action?.title, "Undo")
 
+        let squashed = try head()
         tab.undo()
         try await waitFor("the undo") { try self.head() == before && !tab.isBusy }
+        XCTAssertNil(tab.errorMessage)
+        tab.redo()
+        try await waitFor("the squash redo") { try self.head() == squashed && !tab.isBusy }
+        XCTAssertEqual(try subjects(), ["two and three", "one", "initial"])
         XCTAssertNil(tab.errorMessage)
     }
 
