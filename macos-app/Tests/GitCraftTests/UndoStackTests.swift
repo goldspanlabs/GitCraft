@@ -187,6 +187,13 @@ final class UndoStackTests: XCTestCase {
         XCTAssertEqual(try porcelain(), [" M README.md", "?? staged.txt"])
         XCTAssertEqual(try read("README.md"), "unstaged edit\n")
         XCTAssertEqual(try read("staged.txt"), "staged\n")
+        tab.redo()
+        try await waitFor("the mixed reset to be redone") {
+            try self.rev("main") == first && !tab.isBusy
+        }
+        XCTAssertEqual(try porcelain(), [" M README.md", "?? staged.txt"])
+        XCTAssertEqual(try read("README.md"), "unstaged edit\n")
+        XCTAssertEqual(try read("staged.txt"), "staged\n")
     }
 
     @MainActor
@@ -201,10 +208,17 @@ final class UndoStackTests: XCTestCase {
         try await waitFor("the revert") { tab.latestUndo != nil && !tab.isBusy }
         XCTAssertEqual(try read("README.md"), "hello\n")
         XCTAssertEqual(tab.undoMenuTitle, "Undo Revert")
+        let reverted = try rev("main")
 
         tab.undo()
         try await waitFor("the undo") { try self.rev("main") == change && tab.undoStack.isEmpty && !tab.isBusy }
         XCTAssertEqual(try read("README.md"), "changed\n")
+        XCTAssertEqual(try porcelain(), [])
+        tab.redo()
+        try await waitFor("the revert to be redone") {
+            try self.rev("main") == reverted && !tab.isBusy
+        }
+        XCTAssertEqual(try read("README.md"), "hello\n")
         XCTAssertEqual(try porcelain(), [])
     }
 
@@ -647,12 +661,19 @@ final class UndoStackTests: XCTestCase {
         try await waitFor("the amend to be recorded") {
             tab.latestUndo?.actionName == "Amend" && !tab.isBusy
         }
-        XCTAssertNotEqual(try rev("main"), committed)
+        let amended = try rev("main")
+        XCTAssertNotEqual(amended, committed)
 
         tab.undo()
         try await waitFor("the amend to be undone") {
             try self.rev("main") == committed && !tab.isBusy
         }
+
+        tab.redo()
+        try await waitFor("the amend to be redone") {
+            try self.rev("main") == amended && !tab.isBusy
+        }
+        XCTAssertEqual(try porcelain(), [])
     }
 
     @MainActor
@@ -701,6 +722,14 @@ final class UndoStackTests: XCTestCase {
         try await waitFor("the rebase to be undone") {
             try self.rev("main") == beforeRebase && !tab.isBusy
         }
+
+        tab.redo()
+        try await waitFor("the rebase to be redone") {
+            try self.rev("main") == rebased && !tab.isBusy
+        }
+        XCTAssertEqual(try read("main.txt"), "main\n")
+        XCTAssertEqual(try read("picked.txt"), "picked\n")
+        XCTAssertEqual(try porcelain(), [])
     }
 
     @MainActor
@@ -758,6 +787,11 @@ final class UndoStackTests: XCTestCase {
             tab.session.refOid(fullRef: "refs/heads/temp-branch") == mainTip && !tab.isBusy
         }
 
+        tab.redo()
+        try await waitFor("delete branch to be redone") {
+            tab.session.refOid(fullRef: "refs/heads/temp-branch") == nil && !tab.isBusy
+        }
+
         // Create and delete a local annotated tag.
         tab.createTag(name: "v1.0", target: nil, message: "Release 1.0", pushToRemote: false)
         try await waitFor("create tag to be recorded") {
@@ -785,5 +819,41 @@ final class UndoStackTests: XCTestCase {
         try await waitFor("delete tag to be undone") {
             tab.session.refOid(fullRef: "refs/tags/v1.0") != nil && !tab.isBusy
         }
+
+        tab.redo()
+        try await waitFor("delete tag to be redone") {
+            tab.session.refOid(fullRef: "refs/tags/v1.0") == nil && !tab.isBusy
+        }
+    }
+
+    @MainActor
+    func testFastForwardCanBeUndoneAndRedoneWithoutChangingTheCheckout() async throws {
+        let before = try rev("main")
+        let upstream = try rev("other")
+        try git(["update-ref", "refs/remotes/origin/main", upstream], in: repo)
+        try git(["checkout", "-q", "other"], in: repo)
+        try write("README.md", "local edit\n")
+        let tab = try RepoTab(url: repo)
+        defer { tab.stopWatcher() }
+
+        tab.fastForwardBranch("main")
+        try await waitFor("the fast-forward") {
+            try self.rev("main") == upstream && tab.latestUndo?.actionName == "Fast-Forward" && !tab.isBusy
+        }
+        tab.undo()
+        try await waitFor("the fast-forward undo") {
+            try self.rev("main") == before && tab.canRedo && !tab.isBusy
+        }
+        XCTAssertEqual(try rev("HEAD"), upstream)
+        XCTAssertEqual(try read("README.md"), "local edit\n")
+        XCTAssertEqual(try porcelain(), [" M README.md"])
+
+        tab.redo()
+        try await waitFor("the fast-forward redo") {
+            try self.rev("main") == upstream && tab.latestUndo?.actionName == "Fast-Forward" && !tab.isBusy
+        }
+        XCTAssertEqual(try git(["symbolic-ref", "--short", "HEAD"], in: repo).trimmed, "other")
+        XCTAssertEqual(try read("README.md"), "local edit\n")
+        XCTAssertEqual(try porcelain(), [" M README.md"])
     }
 }
