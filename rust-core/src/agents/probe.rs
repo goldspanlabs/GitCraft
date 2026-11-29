@@ -1,0 +1,356 @@
+//! Looks at one agent: is it installed, what version, can it be used without signing in.
+
+use super::{
+    discovery::{find_binary, read_version, DiscoveryEnv, FindOutcome},
+    quick::run_quick,
+    status::{configured_markers, parse_status, status_args},
+    AgentAdapter, AgentAuthState, AgentProbe, EnvVar,
+};
+
+/// Probes `adapter` on this machine.
+///
+/// `secret_names` are the names of secrets saved for the selected profile. Only the names are
+/// needed, to tell that a key is configured. Their values stay in the Keychain.
+///
+/// This never fails. A problem is reported in the result, so the Agents pane can show it.
+/// "Not installed" is a result with no path and no problem.
+pub fn probe_agent(
+    adapter: AgentAdapter,
+    custom_path: Option<&str>,
+    profile_env: &[EnvVar],
+    secret_names: &[String],
+    env: &DiscoveryEnv,
+) -> AgentProbe {
+    let mut probe = AgentProbe {
+        adapter,
+        binary_path: None,
+        found_via: None,
+        version: None,
+        auth: None,
+        auth_detail: None,
+        problem: None,
+    };
+
+    let found = match find_binary(adapter, custom_path, env) {
+        FindOutcome::Found(found) => found,
+        FindOutcome::NotFound => return probe,
+        FindOutcome::BadCustomPath(message) => {
+            probe.problem = Some(message);
+            return probe;
+        }
+    };
+    probe.binary_path = Some(found.path.to_string_lossy().into_owned());
+    probe.found_via = Some(found.via);
+
+    let child_env = match env.child_env(adapter, profile_env) {
+        Ok(child_env) => child_env,
+        Err(err) => {
+            probe.problem = Some(err.to_string());
+            return probe;
+        }
+    };
+    // The checks run in an empty folder, so nothing in a repository can affect them.
+    let cwd = match tempfile::tempdir() {
+        Ok(cwd) => cwd,
+        Err(err) => {
+            probe.problem = Some(format!("Could not make a temporary folder: {err}"));
+            return probe;
+        }
+    };
+
+    match read_version(&found.path, &child_env, cwd.path(), env.version_timeout) {
+        Ok(version) => probe.version = Some(version),
+        Err(message) => {
+            probe.problem = Some(message);
+            return probe;
+        }
+    }
+
+    let markers = configured_markers(adapter, profile_env, secret_names);
+    if !markers.is_empty() {
+        probe.auth = Some(AgentAuthState::ConfiguredByProfile);
+        probe.auth_detail = Some(markers.join(", "));
+        return probe;
+    }
+
+    match run_quick(
+        &found.path,
+        status_args(adapter),
+        &child_env,
+        cwd.path(),
+        env.status_timeout,
+    ) {
+        Ok(output) => {
+            let reading = parse_status(adapter, output.code(), &output.stdout);
+            probe.auth = Some(reading.state);
+            probe.auth_detail = reading.detail;
+        }
+        Err(err) => {
+            probe.auth = Some(AgentAuthState::CannotTell);
+            probe.problem = Some(format!("Checking the sign-in status {err}."));
+        }
+    }
+    probe
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::quick::test_support::write_script;
+    use super::*;
+    use crate::agents::AgentFoundVia;
+    use std::{ffi::OsString, fs, path::Path, time::Duration};
+
+    fn var(name: &str, value: &str) -> EnvVar {
+        EnvVar {
+            name: name.into(),
+            value: value.into(),
+        }
+    }
+
+    fn machine(root: &Path) -> DiscoveryEnv {
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(root.join("bin")).unwrap();
+        DiscoveryEnv {
+            path: std::env::join_paths([root.join("bin"), "/usr/bin".into(), "/bin".into()])
+                .unwrap(),
+            home: Some(home.clone()),
+            shell: None,
+            system_dirs: vec![],
+            app_env: vec![
+                (OsString::from("HOME"), home.into_os_string()),
+                (
+                    OsString::from("GITHUB_TOKEN"),
+                    OsString::from("ghp_from_the_app"),
+                ),
+            ],
+            shell_timeout: Duration::from_secs(2),
+            version_timeout: Duration::from_secs(5),
+            status_timeout: Duration::from_secs(5),
+        }
+    }
+
+    /// A fake `claude` that answers `--version` and `auth status`.
+    fn fake_claude(root: &Path, status_json: &str, status_exit: i32) -> std::path::PathBuf {
+        write_script(
+            &root.join("bin"),
+            "claude",
+            &format!(
+                "case \"$1\" in\n  --version) echo '2.1.332 (Claude Code)' ;;\n  auth) touch \"{}\"; echo '{}'; exit {} ;;\nesac",
+                root.join("status-ran").display(),
+                status_json,
+                status_exit
+            ),
+        )
+    }
+
+    #[test]
+    fn a_signed_in_agent_is_ready_with_its_path_and_version() {
+        let root = tempfile::tempdir().unwrap();
+        let program = fake_claude(
+            root.path(),
+            r#"{"loggedIn": true, "authMethod": "claude.ai"}"#,
+            0,
+        );
+        let probe = probe_agent(
+            AgentAdapter::ClaudeCode,
+            None,
+            &[],
+            &[],
+            &machine(root.path()),
+        );
+        assert_eq!(
+            probe,
+            AgentProbe {
+                adapter: AgentAdapter::ClaudeCode,
+                binary_path: Some(program.to_string_lossy().into_owned()),
+                found_via: Some(AgentFoundVia::Path),
+                version: Some("2.1.332 (Claude Code)".into()),
+                auth: Some(AgentAuthState::Ready),
+                auth_detail: Some("claude.ai".into()),
+                problem: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_signed_out_agent_is_reported_as_signed_out() {
+        let root = tempfile::tempdir().unwrap();
+        fake_claude(root.path(), r#"{"loggedIn": false}"#, 1);
+        let probe = probe_agent(
+            AgentAdapter::ClaudeCode,
+            None,
+            &[],
+            &[],
+            &machine(root.path()),
+        );
+        assert_eq!(probe.auth, Some(AgentAuthState::SignedOut));
+        assert_eq!(probe.problem, None);
+        assert!(probe.version.is_some());
+    }
+
+    #[test]
+    fn an_agent_that_is_not_installed_has_nothing_filled_in() {
+        let root = tempfile::tempdir().unwrap();
+        let probe = probe_agent(AgentAdapter::Codex, None, &[], &[], &machine(root.path()));
+        assert_eq!(
+            probe,
+            AgentProbe {
+                adapter: AgentAdapter::Codex,
+                binary_path: None,
+                found_via: None,
+                version: None,
+                auth: None,
+                auth_detail: None,
+                problem: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_bad_chosen_path_is_a_problem_not_a_missing_agent() {
+        let root = tempfile::tempdir().unwrap();
+        fake_claude(root.path(), r#"{"loggedIn": true}"#, 0);
+        let probe = probe_agent(
+            AgentAdapter::ClaudeCode,
+            Some("/no/such/claude"),
+            &[],
+            &[],
+            &machine(root.path()),
+        );
+        assert_eq!(probe.binary_path, None);
+        assert!(probe.problem.unwrap().contains("/no/such/claude"));
+    }
+
+    #[test]
+    fn a_configured_endpoint_or_key_skips_the_sign_in_check() {
+        let root = tempfile::tempdir().unwrap();
+        fake_claude(root.path(), r#"{"loggedIn": false}"#, 1);
+        let env = machine(root.path());
+
+        let by_endpoint = probe_agent(
+            AgentAdapter::ClaudeCode,
+            None,
+            &[var("ANTHROPIC_BASE_URL", "https://gateway.example")],
+            &[],
+            &env,
+        );
+        assert_eq!(by_endpoint.auth, Some(AgentAuthState::ConfiguredByProfile));
+        assert_eq!(
+            by_endpoint.auth_detail.as_deref(),
+            Some("ANTHROPIC_BASE_URL")
+        );
+
+        let by_secret = probe_agent(
+            AgentAdapter::ClaudeCode,
+            None,
+            &[],
+            &["ANTHROPIC_API_KEY".to_owned()],
+            &env,
+        );
+        assert_eq!(by_secret.auth, Some(AgentAuthState::ConfiguredByProfile));
+
+        // The status command was never run for either.
+        assert!(!root.path().join("status-ran").exists());
+
+        // An empty value is not a configuration, so the real check runs.
+        let empty = probe_agent(
+            AgentAdapter::ClaudeCode,
+            None,
+            &[var("ANTHROPIC_BASE_URL", " ")],
+            &[],
+            &env,
+        );
+        assert_eq!(empty.auth, Some(AgentAuthState::SignedOut));
+        assert!(root.path().join("status-ran").exists());
+    }
+
+    #[test]
+    fn an_invalid_profile_is_reported_as_a_problem_naming_the_variable() {
+        let root = tempfile::tempdir().unwrap();
+        fake_claude(root.path(), r#"{"loggedIn": true}"#, 0);
+        let probe = probe_agent(
+            AgentAdapter::ClaudeCode,
+            None,
+            &[var("GITHUB_TOKEN", "ghp_secret_value")],
+            &[],
+            &machine(root.path()),
+        );
+        let problem = probe.problem.unwrap();
+        assert!(problem.contains("GITHUB_TOKEN"));
+        assert!(!problem.contains("ghp_secret_value"));
+        assert_eq!(probe.auth, None);
+        assert!(probe.binary_path.is_some());
+    }
+
+    #[test]
+    fn a_program_that_will_not_report_a_version_is_a_problem() {
+        let root = tempfile::tempdir().unwrap();
+        write_script(&root.path().join("bin"), "claude", "exit 1");
+        let probe = probe_agent(
+            AgentAdapter::ClaudeCode,
+            None,
+            &[],
+            &[],
+            &machine(root.path()),
+        );
+        assert!(probe.binary_path.is_some());
+        assert_eq!(probe.version, None);
+        assert_eq!(probe.auth, None);
+        assert!(probe.problem.is_some());
+    }
+
+    #[test]
+    fn a_status_command_that_hangs_leaves_the_state_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        write_script(
+            &root.path().join("bin"),
+            "claude",
+            "case \"$1\" in --version) echo 1.0 ;; *) sleep 30 ;; esac",
+        );
+        let mut env = machine(root.path());
+        env.status_timeout = Duration::from_millis(300);
+        let probe = probe_agent(AgentAdapter::ClaudeCode, None, &[], &[], &env);
+        assert_eq!(probe.version.as_deref(), Some("1.0"));
+        assert_eq!(probe.auth, Some(AgentAuthState::CannotTell));
+        assert!(probe.problem.unwrap().contains("did not finish in time"));
+    }
+
+    #[test]
+    fn the_agent_is_asked_with_a_clean_environment_in_an_empty_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let dump = root.path().join("dump");
+        write_script(
+            &root.path().join("bin"),
+            "codex",
+            &format!(
+                "case \"$1\" in --version) echo 'codex 1.0' ;; *) env > \"{0}\"; pwd -P >> \"{0}\"; echo 'Logged in' ;; esac",
+                dump.display()
+            ),
+        );
+        let probe = probe_agent(AgentAdapter::Codex, None, &[], &[], &machine(root.path()));
+        assert_eq!(probe.auth, Some(AgentAuthState::Ready));
+        assert_eq!(probe.auth_detail.as_deref(), Some("Logged in"));
+        let printed = fs::read_to_string(&dump).unwrap();
+        assert!(printed.contains("HOME="));
+        assert!(!printed.contains("GITHUB_TOKEN"), "the app's token leaked");
+        let last = printed.lines().last().unwrap();
+        assert!(
+            !Path::new(last).starts_with(root.path()),
+            "ran inside the machine folder instead of an empty one: {last}"
+        );
+    }
+
+    #[test]
+    fn codex_uses_its_own_status_command() {
+        let root = tempfile::tempdir().unwrap();
+        write_script(
+            &root.path().join("bin"),
+            "codex",
+            "case \"$1 $2\" in\n  '--version ') echo 'codex-cli 0.1' ;;\n  'login status') echo 'Not logged in'; exit 1 ;;\n  *) exit 9 ;;\nesac",
+        );
+        let probe = probe_agent(AgentAdapter::Codex, None, &[], &[], &machine(root.path()));
+        assert_eq!(probe.version.as_deref(), Some("codex-cli 0.1"));
+        assert_eq!(probe.auth, Some(AgentAuthState::SignedOut));
+    }
+}

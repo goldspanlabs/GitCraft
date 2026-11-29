@@ -31,7 +31,7 @@ The foundation must still meet the Conductor requirements in the design doc (sta
 | D1 | **Run events are polled, not pushed.** The core keeps a numbered event log per run, and Swift polls it with a cursor. | The app already works this way: `RepoTab` polls `take_dirty()`, `take_graph_dirty()`, and `take_worktrees_dirty()` from the core. The UDL has no callback interfaces today, and this avoids introducing the first one. |
 | D2 | **The core is stateless about configuration.** Swift reads and writes the agent settings file and the Keychain, and passes what a run needs in each request. | Keeps files, Keychain, and secrets out of the core, and keeps the core testable on Linux. |
 | D3 | **Agent settings are JSON** in `Application Support/GitCraft/agents.json`, versioned. Simple switches (such as "AI features enabled") stay in `UserDefaults` like the app's other preferences. | JSON needs no TOML dependency, `Codable` handles it, and the core already needs a JSON parser (D4). The TOML in the design doc was illustrative. |
-| D4 | **Add `serde` and `serde_json` to `rust-core`, in the milestone that first parses JSON (M4).** No async runtime. | `Cargo.toml` has no JSON support today, and agent output is JSON. Supervision uses threads, like `git_cli.rs`. `scripts/generate_licenses.py` reads the resolved dependencies from `cargo metadata`, so it needs no change, but run it when the dependencies are added to confirm. M1 adds no dependency because it parses no JSON. |
+| D4 | **Add `serde_json` to `rust-core`, in the milestone that first parses JSON (M2, for `claude auth status`).** No async runtime. | `Cargo.toml` had no direct JSON dependency, and agent output is JSON. `serde` and `serde_json` are already in `Cargo.lock` through other dependencies, so adding `serde_json` directly adds no new package to the license bundle. Supervision uses threads, like `git_cli.rs`. M1 adds no dependency because it parses no JSON. |
 | D5 | **Agents are app-level, not per repository.** A new UDL interface `AgentSupervisor` is created once by Swift, separate from `RepoSession`. | Runs must survive switching tabs and repositories, and the Conductor needs one place to look. |
 | D6 | **Adapters are Rust code, not configuration.** Each adapter owns its argument lists, status check, output parsing, and prompt delivery. | Fewer ways to launch the wrong thing, easy to test, and easy to update when a CLI changes. |
 | D7 | **Commit-message runs use an empty temporary directory as their working directory**, and the diff goes in on standard input. | Repository-level agent configuration cannot load, there is no argument-length limit, and the diff does not appear in the process list. |
@@ -44,8 +44,10 @@ src/agents/
   mod.rs            public re-exports, AgentSupervisor
   types.rs          shared types (adapter ids, states, requests, events)
   env.rs            building the child environment, deny list, redaction
+  quick.rs          short commands with a time limit, in their own process group
   discovery.rs      finding the binary, version, login-shell lookup
-  status.rs         per-adapter sign-in status checks
+  status.rs         per-adapter sign-in status checks and key/endpoint detection
+  probe.rs          probe_agent: find, version, sign-in state
   supervisor.rs     queue, concurrency cap, run table, polling API
   runner.rs         spawning, process groups, readers, timeouts, kill escalation
   adapters/
@@ -57,11 +59,11 @@ src/agents/
     commit_message.rs   prompt, output schema, result parsing
 src/commit_message.rs   RepoSession::commit_message_input (needs repository access)
 tests/
-  agents_discovery.rs
-  agents_supervisor.rs
-  agents_adapters.rs
-  commit_message_input.rs
-  common/fake_agent.rs   helper that writes fake agent scripts
+  commit_message_input.rs   (needs the repository helpers in tests/common)
+
+Unit tests for the agent modules sit next to the code they test, because those modules are not
+part of the crate's public API until the interface is exposed in M5. `quick.rs` has a
+`test_support` module that writes fake agent scripts and checks whether a process has ended.
 ```
 
 `RepoSession::commit_message_input` lives with the other repository operations because it needs the session's path and Git access. Everything else in `agents/` has no dependency on a repository.
@@ -142,7 +144,10 @@ interface AgentSupervisor {
 };
 
 namespace gitcraft_core {
-  AgentProbe probe_agent(AgentAdapter adapter, string? custom_path, sequence<EnvVar> profile_env);
+  // secret_names: the names of secrets saved for the profile (not their values), so the core can
+  // tell that a key is configured without the Keychain values.
+  AgentProbe probe_agent(AgentAdapter adapter, string? custom_path,
+                         sequence<EnvVar> profile_env, sequence<string> secret_names);
 
   // Commit message task helpers (no repository needed):
   RunRequest build_commit_message_request(
@@ -416,9 +421,9 @@ Small pull requests, each leaving the project building and the existing tests pa
 |---|---|---|---|
 | M0 | Spike | Section 12. Fixtures and findings recorded. | The answers are written into this document. |
 | M1 | Types and environment | `agents/types.rs`, `env.rs`, `error.rs`, request validation, and redaction. **Done** (no new dependencies). | Rust tests: environment, redaction, and validation (24 tests). fmt and clippy clean. |
-| M2 | Discovery and status | `discovery.rs`, `status.rs`, the shared `augmented_path`. | Rust tests: discovery and status. |
+| M2 | Discovery and status | `quick.rs` (short commands with a time limit, in their own process group), `discovery.rs`, `status.rs`, `probe.rs`, the shared `augmented_path`, and the `serde_json` dependency. **Done.** Caching of probe results and the UDL wrapper `probe_agent` (which uses `DiscoveryEnv::from_process()`) come in M5 and M6. | Rust tests: discovery, status, probe, and quick commands (42 tests). |
 | M3 | Supervisor | `runner.rs`, `supervisor.rs`, `common/fake_agent.rs`. | Rust tests: supervisor, including the process-group and cap tests. |
-| M4 | Adapters and commit message core | `serde` and `serde_json` added (and the license generation script run to confirm it picks them up), Claude adapter, Codex adapter (or marked experimental), `commit_message_input`, prompt, parsing. | Rust tests: adapters with fixtures, input building, parsing. |
+| M4 | Adapters and commit message core | Claude adapter, Codex adapter (or marked experimental), `commit_message_input`, prompt, parsing. | Rust tests: adapters with fixtures, input building, parsing. |
 | M5 | UDL and bindings | The interface from section 4, `make bindings`. | Rust tests still pass. `make test-swift` on macOS. |
 | M6 | Swift state | `AgentSettings`, `AgentKeychain`, `AgentModel`, `SettingsView` tabs. | Swift unit tests on macOS. |
 | M7 | Agents pane | `AgentsSettingsView` and its states. | Manual check on macOS and UI tests under the label. |
