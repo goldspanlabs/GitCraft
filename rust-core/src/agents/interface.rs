@@ -28,6 +28,12 @@ pub fn probe_agent(
     )
 }
 
+/// Stops any agent check (a version or sign-in command) that is running. The app calls this when
+/// it quits, so a check does not outlive it. The checks that were stopped report a problem.
+pub fn stop_agent_probes() {
+    super::quick::stop_active_commands();
+}
+
 /// The name shown to the user.
 pub fn agent_display_name(adapter: AgentAdapter) -> String {
     adapter.display_name().to_owned()

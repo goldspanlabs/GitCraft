@@ -11,7 +11,7 @@ use std::{
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -58,6 +58,8 @@ pub enum QuickError {
     /// The program could not be started. Carries the system's message.
     Spawn(String),
     TimedOut,
+    /// Stopped from outside, because the app is quitting.
+    Stopped,
 }
 
 impl std::fmt::Display for QuickError {
@@ -65,6 +67,7 @@ impl std::fmt::Display for QuickError {
         match self {
             QuickError::Spawn(message) => write!(f, "could not be started ({message})"),
             QuickError::TimedOut => write!(f, "did not finish in time"),
+            QuickError::Stopped => write!(f, "was stopped"),
         }
     }
 }
@@ -244,12 +247,94 @@ fn stop_command(child: &mut Child, leader: u32) {
     let _ = child.wait();
 }
 
+/// The short commands running now, and whether new ones are refused. The app stops these when it
+/// quits, so a check that is still running does not outlive it.
+///
+/// A command is started and listed while this is locked, and a stop is made while it is locked,
+/// so a command is never started after the stop looked, and never missed between starting and
+/// being listed.
+struct Registry {
+    /// Set by a stop for good: no command starts after it.
+    refusing: bool,
+    /// The leader of each command's process group, and a flag that asks that command to stop.
+    active: Vec<(u32, Arc<AtomicBool>)>,
+}
+
+static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
+    refusing: false,
+    active: Vec::new(),
+});
+
+fn lock(registry: &Mutex<Registry>) -> std::sync::MutexGuard<'_, Registry> {
+    registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Takes a command off the list when it ends, however it ends.
+struct Listed<'a> {
+    registry: &'a Mutex<Registry>,
+    leader: u32,
+}
+
+impl Drop for Listed<'_> {
+    fn drop(&mut self) {
+        lock(self.registry)
+            .active
+            .retain(|(leader, _)| *leader != self.leader);
+    }
+}
+
+/// Stops the listed commands whose group leader `which` accepts, and everything they started.
+/// Each returns `QuickError::Stopped` to its caller. With `refuse`, no command starts after this.
+fn stop_in(registry: &Mutex<Registry>, which: impl Fn(u32) -> bool, refuse: bool) {
+    let mut state = lock(registry);
+    if refuse {
+        state.refusing = true;
+    }
+    for (leader, cancel) in state.active.iter().filter(|(leader, _)| which(*leader)) {
+        cancel.store(true, Ordering::Release);
+        kill_group(*leader);
+    }
+}
+
+/// Waits until no command is listed, or `limit` has passed. A listed command is removed only
+/// once its own cleanup is done (the command and its group ended, its readers joined).
+fn wait_until_idle(registry: &Mutex<Registry>, limit: Duration) {
+    let until = Instant::now() + limit;
+    while Instant::now() < until && !lock(registry).active.is_empty() {
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn stop_all_in(registry: &Mutex<Registry>, limit: Duration) {
+    stop_in(registry, |_| true, true);
+    wait_until_idle(registry, limit);
+}
+
+/// Stops every short command running now (the agent checks), refuses new ones, and waits for
+/// them to be cleaned up. Used when the app quits.
+pub fn stop_active_commands() {
+    stop_all_in(&REGISTRY, Duration::from_secs(3));
+}
+
 /// Runs `program` with `args` in `cwd`, with exactly the environment `env` and no standard
 /// input, and waits at most `timeout`.
 ///
 /// When this returns, the command and everything in its process group are stopped and the
 /// reader threads have ended.
 pub fn run_quick(
+    program: &Path,
+    args: &[&str],
+    env: &ChildEnv,
+    cwd: &Path,
+    timeout: Duration,
+) -> Result<QuickOutput, QuickError> {
+    run_quick_in(&REGISTRY, program, args, env, cwd, timeout)
+}
+
+fn run_quick_in(
+    registry: &Mutex<Registry>,
     program: &Path,
     args: &[&str],
     env: &ChildEnv,
@@ -266,9 +351,20 @@ pub fn run_quick(
         .process_group(0);
     env.apply(&mut command);
 
-    let mut child =
-        spawn_retrying(&mut command).map_err(|err| QuickError::Spawn(err.to_string()))?;
-    let leader = child.id();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (mut child, leader) = {
+        // Started and listed under one lock hold, so a stop sees it or refuses it.
+        let mut state = lock(registry);
+        if state.refusing {
+            return Err(QuickError::Stopped);
+        }
+        let child =
+            spawn_retrying(&mut command).map_err(|err| QuickError::Spawn(err.to_string()))?;
+        let leader = child.id();
+        state.active.push((leader, Arc::clone(&cancel)));
+        (child, leader)
+    };
+    let _listed = Listed { registry, leader };
     let stop = Arc::new(AtomicBool::new(false));
     let readers = [
         child
@@ -293,6 +389,11 @@ pub fn run_quick(
                 return Err(QuickError::Spawn(err.to_string()));
             }
         }
+        if cancel.load(Ordering::Acquire) {
+            stop_command(&mut child, leader);
+            finish_readers(&stop, readers, Duration::from_millis(250));
+            return Err(QuickError::Stopped);
+        }
         if Instant::now() >= deadline {
             stop_command(&mut child, leader);
             finish_readers(&stop, readers, Duration::from_millis(250));
@@ -302,6 +403,13 @@ pub fn run_quick(
             (started.elapsed() / 8).clamp(Duration::from_micros(500), Duration::from_millis(15)),
         );
     };
+    // Being stopped from outside kills the command, which also makes it look finished. It is
+    // reported as stopped, not as having produced an answer.
+    if cancel.load(Ordering::Acquire) {
+        kill_group(leader);
+        finish_readers(&stop, readers, Duration::from_millis(250));
+        return Err(QuickError::Stopped);
+    }
     // Stop anything the command left running in its group. That closes the pipes, so the
     // readers normally reach the end at once. If something escaped the group and still holds
     // a pipe, they are stopped after a short wait and the rest of its output is dropped.
@@ -712,6 +820,89 @@ mod tests {
             "waited {:?} for a command that had left its group",
             started.elapsed()
         );
+    }
+
+    fn new_registry() -> Mutex<Registry> {
+        Mutex::new(Registry {
+            refusing: false,
+            active: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn a_running_command_is_stopped_with_its_helpers_and_nothing_starts_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let helper_file = dir.path().join("helper");
+        // A helper in the command's group as well, which must go too.
+        let script = write_script(
+            dir.path(),
+            "slow",
+            &format!(
+                "sleep 60 &\necho $! > {}\necho $$ > {}\nwait",
+                helper_file.display(),
+                pid_file.display()
+            ),
+        );
+        // A registry of its own, so this does not touch other tests' commands.
+        let registry = Arc::new(new_registry());
+        let env = env_with(&[]);
+        let (script_for_run, cwd, registry_for_run) = (
+            script.clone(),
+            dir.path().to_path_buf(),
+            Arc::clone(&registry),
+        );
+        let runner = std::thread::spawn(move || {
+            let started = Instant::now();
+            let result = run_quick_in(
+                &registry_for_run,
+                &script_for_run,
+                &[],
+                &env,
+                &cwd,
+                Duration::from_secs(60),
+            );
+            (result, started.elapsed())
+        });
+        let read = |path: &std::path::Path| -> u32 {
+            for _ in 0..200 {
+                if let Ok(text) = fs::read_to_string(path) {
+                    if let Ok(pid) = text.trim().parse() {
+                        return pid;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            panic!("no pid in {}", path.display());
+        };
+        let leader = read(&pid_file);
+        let helper = read(&helper_file);
+
+        stop_all_in(&registry, Duration::from_secs(5));
+        // When the stop returns, the command's own cleanup is done: it is off the list.
+        assert!(
+            lock(&registry).active.is_empty(),
+            "still listed after the stop"
+        );
+        let (result, took) = runner.join().unwrap();
+        assert_eq!(result.unwrap_err(), QuickError::Stopped);
+        assert!(took < Duration::from_secs(10), "took {took:?}");
+        assert!(wait_until_gone(leader, 5), "the command is still running");
+        assert!(wait_until_gone(helper, 5), "its helper is still running");
+
+        // Nothing starts after a stop, such as a retry by a lookup that was stopped.
+        let marker = dir.path().join("started");
+        let again = write_script(dir.path(), "again", &format!("touch {}", marker.display()));
+        let result = run_quick_in(
+            &registry,
+            &again,
+            &[],
+            &env_with(&[]),
+            dir.path(),
+            Duration::from_secs(5),
+        );
+        assert_eq!(result.unwrap_err(), QuickError::Stopped);
+        assert!(!marker.exists(), "a command started after the stop");
     }
 
     #[test]

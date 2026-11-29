@@ -56,6 +56,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_: NSApplication) -> NSApplication.TerminateReply {
         WorkspaceState.isTerminating = true
+        // Agents the app started must not outlive it. This stops them and waits for that.
+        AgentModel.shutdownIfStarted()
         return .terminateNow
     }
 }

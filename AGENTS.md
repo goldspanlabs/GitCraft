@@ -58,6 +58,8 @@ These only run after you enable them with `git config core.hooksPath .githooks`.
 
 ## Things to be careful about
 
+- **Secrets and the agent features.** Never put a real credential in the code, tests, fixtures, docs, or logs. Test secrets must be obvious fakes. Secrets reach the core only per run (`RunRequest.secret_env`, read from the Keychain by `AgentModel`) and are never stored by the core. Agent profile files (`agents.json`) hold no secret values. Service tokens (GitHub and the like) are never given to an agent. Where the Swift code needs a secret store in tests, use `InMemoryAgentSecretStore`.
+
 - Don't edit `Sources/Generated/` by hand. Change the UDL or the Rust code and regenerate.
 - Destructive Git operations (discard, hard reset, force push, amend on pushed commits) need explicit user confirmation and a clear test. Check the flow end to end, including staged and untracked state.
 - macOS-only tooling (Xcode, `codesign`, `actool`, `xcodegen`) isn't available on Linux. Don't assume a Swift build or UI test passed unless you ran it on macOS.

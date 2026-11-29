@@ -21,6 +21,7 @@ namespace gitcraft_core {
       string? custom_path,
       sequence<EnvVar> profile_env,
       sequence<string> secret_names);
+  void stop_agent_probes();
   string agent_display_name(AgentAdapter adapter);
   string agent_binary_name(AgentAdapter adapter);
   string agent_sign_in_command(AgentAdapter adapter);
