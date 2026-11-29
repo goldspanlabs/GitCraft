@@ -3,7 +3,7 @@
 use super::{
     discovery::{find_binary, read_version, DiscoveryEnv, FindOutcome},
     quick::run_quick,
-    status::{configured_markers, parse_status, status_args},
+    status::{configured_markers, maybe_markers, parse_status, set_among, status_args},
     AgentAdapter, AgentAuthState, AgentProbe, EnvVar, Redactor,
 };
 
@@ -103,7 +103,12 @@ pub fn probe_agent(
                 &output.stdout
             };
             let text = redactor.redact(text);
-            let reading = parse_status(adapter, output.code(), &text);
+            let mut reading = parse_status(adapter, output.code(), &text);
+            let maybe = set_among(maybe_markers(adapter), profile_env, secret_names);
+            if reading.state == AgentAuthState::SignedOut && !maybe.is_empty() {
+                reading.state = AgentAuthState::CannotTell;
+                reading.detail = Some(maybe.join(", "));
+            }
             probe.auth = Some(reading.state);
             // Removed again from the decoded text: JSON can write a character in several ways
             // (`\"` or `\u0022`), so a secret can reappear once the output is decoded.
@@ -136,6 +141,8 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(root.join("bin")).unwrap();
         DiscoveryEnv {
+            search_path: std::env::join_paths([root.join("bin"), "/usr/bin".into(), "/bin".into()])
+                .unwrap(),
             path: std::env::join_paths([root.join("bin"), "/usr/bin".into(), "/bin".into()])
                 .unwrap(),
             home: Some(home.clone()),
@@ -585,5 +592,24 @@ mod tests {
         let probe = probe_agent(AgentAdapter::Codex, None, &[], &[], &machine(root.path()));
         assert_eq!(probe.version.as_deref(), Some("codex-cli 0.1"));
         assert_eq!(probe.auth, Some(AgentAuthState::SignedOut));
+    }
+
+    #[test]
+    fn a_signed_out_codex_with_only_an_openai_key_cannot_be_judged() {
+        let root = tempfile::tempdir().unwrap();
+        let env = machine(root.path());
+        write_script(
+            &root.path().join("bin"),
+            "codex",
+            "case \"$1\" in\n  --version) echo 'codex-cli 0.171.0' ;;\n  login) echo 'Not logged in' >&2; exit 1 ;;\nesac",
+        );
+        let plain = probe_agent(AgentAdapter::Codex, None, &[], &[], &env);
+        assert_eq!(plain.auth, Some(AgentAuthState::SignedOut));
+        // A custom provider in Codex's own configuration may read this key, so Test agent
+        // decides.
+        let secret = ["OPENAI_API_KEY".to_owned()];
+        let keyed = probe_agent(AgentAdapter::Codex, None, &[], &secret, &env);
+        assert_eq!(keyed.auth, Some(AgentAuthState::CannotTell));
+        assert_eq!(keyed.auth_detail.as_deref(), Some("OPENAI_API_KEY"));
     }
 }

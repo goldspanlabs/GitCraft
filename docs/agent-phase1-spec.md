@@ -1,6 +1,6 @@
 # Phase 1 implementation spec: agent foundation and AI commit messages
 
-Status: draft for discussion. Nothing here is implemented yet.
+Status: implemented (M0 to M9). See "Status" at the end for what is still open.
 
 This is the build spec for phase 1 of [`agent-review-design.md`](agent-review-design.md). Read that document for the reasons behind the design. This one says what to build, in what order, and how to know it works.
 
@@ -193,7 +193,7 @@ Notes:
 Names: `claude` and `codex`. In order, stop at the first hit:
 
 1. **Custom path** from settings, if set. It must be an existing executable file. Report a clear problem if not.
-2. **`PATH`** as the app sees it (using the existing `augmented_path()` idea, which adds Homebrew and `/usr/local` locations). Make that function reachable from `agents/` (it is private to `git_cli.rs` today) and move it to a shared module.
+2. The app's own **`PATH`**, without the folders `augmented_path()` adds. Searching those here would let an old Homebrew install win over one under the user's home when the app is opened from the Dock (found on a real machine, where a broken `/opt/homebrew/bin/codex` hid the working one in `~/.local/bin`). The added folders are covered by step 3, and the augmented path is still what an agent runs with.
 3. **Known locations:** `~/.local/bin`, `~/.claude/local`, `/opt/homebrew/bin`, `/usr/local/bin`, and npm and version-manager bins found by listing: `~/.npm-global/bin`, `~/.volta/bin`, `~/.nvm/versions/node/*/bin` (newest), `~/.asdf/shims`, `~/.local/share/mise/shims`. Each is checked for an executable of the right name. Do not execute anything while searching.
 4. **Login shell**, last, because it is slow and sometimes noisy. Run `$SHELL -l -c 'printf "__GITCRAFT__%s\n" "$(command -v NAME)"'` with a 5-second timeout, no stdin, `TERM=dumb`, and read the last line starting with the marker. If that finds nothing, retry once with `-i -l -c`, because many people export `PATH` in `.zshrc`, which a non-interactive login shell does not read. Ignore all other output, since profile scripts may print anything. Never run it with a terminal attached.
 
@@ -213,10 +213,10 @@ Run in the same empty directory with the same environment. Per adapter:
 
 | Adapter | Command | Reading the result |
 |---|---|---|
-| Claude Code | `claude auth status` | Exit 0 and JSON with `"loggedIn": true` means *Ready*. `authMethod` and `apiProvider` become `auth_detail`. Exit non-zero, or `"loggedIn": false`, means *SignedOut*. Unparseable output means *CannotTell*. |
-| Codex | `codex login status` | Exit 0 means *Ready*. A non-zero exit means *SignedOut*. The logged-out output format and exit code are not documented, so this mapping is a **to-verify** item (see section 12). |
+| Claude Code | `claude auth status` | JSON with `"loggedIn": true` means *Ready*, `false` means *SignedOut* (it then exits 1). `authMethod` and `apiProvider` become `auth_detail`. Unparseable output means *CannotTell*. |
+| Codex | `codex login status` | Exit 0 means *Ready*. A non-zero exit that says "Not logged in" means *SignedOut*. Any other failure (such as a configuration that cannot be loaded) means *CannotTell*. If the profile sets `OPENAI_API_KEY`, "Not logged in" also means *CannotTell*. Verified, see section 12. |
 
-If the selected profile sets a key or custom endpoint (for example `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, or a Codex provider), skip the login check and report *ConfiguredByProfile*. Test agent is the real check for those.
+If the selected profile sets a key or custom endpoint (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, or `CODEX_API_KEY`), skip the login check and report *ConfiguredByProfile*. Test agent is the real check for those.
 
 Checked on this machine (Claude Code 2.1.332, a Linux sandbox that is already signed in): `claude --version` prints `2.1.332 (Claude Code)`, and `claude auth status` prints JSON with `loggedIn`, `authMethod`, `apiProvider`, `configDirectory`, `loginExpiresAt`, and exit code 0. The signed-out output was not checked.
 
@@ -309,26 +309,28 @@ trait Adapter {
 Command, in the empty working directory:
 
 ```
-claude -p "<prompt>" --output-format json --json-schema '<schema>' --tools "" --no-session-persistence [--model M] [--effort E]
+claude -p "<prompt>" --output-format json --json-schema '<schema>' --tools "" --strict-mcp-config --safe-mode --no-session-persistence [--model M] [--effort E]
 ```
 
-with the diff and context on standard input. Verified on this machine from `claude --help` (version 2.1.332): all of these flags exist, `--tools ""` means "none", `--no-session-persistence` and `--json-schema` work only with `--print`, and `--effort` accepts `low`, `medium`, `high`, `xhigh`, `max`. The Claude docs show standard input feeding `claude -p`. Not yet verified, because it needs a real model call: the exact JSON that `--output-format json` returns with `--json-schema`. The docs say a `structured_output` field holds the result. The adapter should use `structured_output` when present, otherwise try to parse the `result` text as JSON, otherwise treat `result` as plain text. Capture real outputs in the spike (section 12) and keep them as test fixtures.
+with the diff and context on standard input. The adapter uses `structured_output` when present, otherwise `result`. Verified against Claude Code 2.1.330 (section 12).
 
-Not used: `--bare`, because the Claude docs say it never reads subscription credentials, so it would break sign-in for subscription users. The empty working directory covers project configuration. User-level configuration (the user's own hooks and settings in `~/.claude`) still applies, since it belongs to the user and is trusted.
+`--tools ""` removes only the built-in tools, so `--strict-mcp-config` (with no `--mcp-config`) keeps the user's MCP servers and connectors out of the run. `--safe-mode` keeps out their hooks, plugins, skills, and instructions.
+
+Not used: `--bare`, because the Claude docs say it never reads subscription credentials, so it would break sign-in for subscription users. The empty working directory covers project configuration, and `--safe-mode` covers the user's customizations. Their sign-in, model, and settings-file variables still apply, as do admin-managed settings.
 
 ### Codex, commit message
 
-Intended command, in the empty working directory, with the schema and output file in that directory:
+Command, in the empty working directory, with the schema and output file in that directory:
 
 ```
-codex exec --sandbox read-only --json --output-schema schema.json -o result.json --ephemeral [-m M] [-c model_reasoning_effort="E"] -
+codex exec --sandbox read-only --json --output-schema schema.json -o result.json --ephemeral --skip-git-repo-check --ignore-rules -c <no-tools settings> [-m M] [-c model_reasoning_effort="E"] -
 ```
 
-All flags except the last two come from the Codex docs. These are **unverified** and listed in section 12: whether `codex exec` requires a Git repository and so needs a flag to skip that check in an empty directory, whether `-` reads the prompt from standard input for `exec`, and whether `-c model_reasoning_effort=…` works on `exec`. Until those are checked on a machine with Codex installed, the Codex adapter ships behind a clear "experimental" label in the Agents pane, or only the Claude adapter ships first. The result is read from the `-o` file.
+The result is read from the `-o` file. The "no-tools settings" (`NO_TOOLS` in `adapters/codex.rs`) switch off the shell, code mode, apps, plugins, hooks, web search and the rest, and `--ignore-rules` stops the user's rules from letting commands out of the sandbox. Section 12 explains why. Verified against codex-cli 0.171.0.
 
 ### What `finish` returns
 
-`result_text` (the JSON or text of the answer), `model_used` and token counts when the output has them (Claude's JSON output reports the model in `modelUsage`), and a message when the run failed. Failures carry the agent's own message when there is one, such as "not signed in".
+`result_text` (the JSON or text of the answer), `model_used` and token counts when the output has them (Claude's JSON output reports models in `modelUsage`, and the one with the most output tokens is named; Codex's events do not name the model), and a message when the run failed. Failures carry the agent's own message when there is one, such as "not signed in".
 
 ## 10. Commit message task
 
@@ -355,9 +357,8 @@ Tests for each rule use real temporary repositories from `tests/common`. They in
 ### What was built, and what is not verified
 
 - `commit_message_input` follows the rules above. Differences and additions: a file such as `.env.example`, `.env.sample`, `.env.template`, or `.env.dist` is **not** treated as a secret, because it is meant to be committed. `composer.lock` and `bun.lockb` are also lock files. Files are chosen smallest first by lines changed, each whole or not at all, and a file that does not fit is listed as `<path> (over the size limit)`. If the output cannot be matched to files (it should always match), the batch is kept as one piece. A name that is not valid text cannot be passed back to git, so it is left out and listed. The totals (`files_changed`, insertions, deletions) count everything staged, including the files left out.
-- The **Claude Code adapter** runs `claude -p <prompt> --output-format json --json-schema <schema> --tools "" --no-session-persistence [--model M] [--effort E]` with the data on standard input. Every flag was confirmed to exist in `claude --help`. **Not verified:** the exact JSON that is printed with `--json-schema`. The adapter reads `structured_output` (or the text of `result`), `is_error`, `modelUsage` (first key as the model), and `usage.input_tokens` and `usage.output_tokens`. These names come from the documentation and are assumptions until a real run is captured.
-- The **Codex adapter** runs `codex exec --sandbox read-only --json --output-schema schema.json -o result.json --ephemeral --skip-git-repo-check [-m M] [-c model_reasoning_effort="E"] -` with the instruction and the data together on standard input, and reads the answer from `result.json`. **Not verified:** that `--skip-git-repo-check` exists and is needed in an empty folder, that `-` reads the prompt from standard input, that `-c model_reasoning_effort=...` works on `exec`, and the shape of the JSON events (only used to find an error message).
-- The tests for both adapters use fixtures written from the documentation, and the end-to-end tests use shell scripts that print what the real programs are assumed to print. They check that the pieces fit together. They cannot show that the real programs behave this way. The spike (section 12) replaces the assumptions with captured output.
+- Both adapters have since been checked against the real programs. See section 12. The fixtures in `rust-core/tests/fixtures/agents/` are captured output.
+- Four tests marked `#[ignore]` run the real programs and shells: `real_claude_writes_a_commit_message`, `real_codex_writes_a_commit_message`, `real_claude_uses_the_base_url_and_key_of_a_profile` (needs `GITCRAFT_TEST_GATEWAY`), and `real_shells_find_a_program_exported_by_their_profile`.
 
 ### Prompt
 
@@ -384,7 +385,7 @@ New and changed files:
 | File | What it does |
 |---|---|
 | `State/AgentSettings.swift` | `Codable` model for `agents.json` (version, agents, profiles, defaults per task, prompt presets). Load, save atomically, migrate by `version`. Seeds defaults on first run. No secrets. |
-| `State/AgentKeychain.swift` | Store, read, and delete secret values in the macOS Keychain (service `GitCraft.Agents`, account `<profile id>/<variable name>`). Used only by the app, never by tests that run in CI. |
+| `Agents/AgentKeychain.swift` | Store, read, and delete secret values in the macOS Keychain (service `GitCraft.agent-secrets`, account `<profile id>/<variable name>`). One test uses a real Keychain under a service of its own, and is skipped where none can be written. |
 | `State/AgentModel.swift` | App-level `ObservableObject` that owns the `AgentSupervisor` and the discovery results. Polls events while a run is active (about every 250 ms) and stops when none are. Publishes `agentStates` and run state. |
 | `Settings/AgentsSettingsView.swift` | The Agents pane, described below. |
 | `Settings/SettingsView.swift` | Currently one `Form`. Wrap it in a `TabView` with **General** and **Agents** tabs, so the new pane does not make the form very long. |
@@ -415,7 +416,9 @@ New and changed files:
 
 ## 12. Spike: verify before building (milestone 0)
 
-Do this first, on a macOS machine with Claude Code and Codex installed and signed in. Each item changes the code if the answer is different, so do them before the adapters.
+The plan was to do this first. It was done after M1 to M9 were written, and the findings below changed the code.
+
+### Questions
 
 1. Capture the **real output** of `claude -p … --output-format json --json-schema …` (and with `--tools ""` and an empty directory) for a tiny staged diff. Save it as a test fixture. Confirm where `structured_output`, the model name, and token counts appear.
 2. Capture `claude auth status` when **signed out** (exit code and output), and with `ANTHROPIC_API_KEY` set to a dummy value.
@@ -425,7 +428,54 @@ Do this first, on a macOS machine with Claude Code and Codex installed and signe
 6. Keychain behavior with the ad-hoc signed build across two builds (does it re-prompt?).
 7. Whether a user-level Claude hook in `~/.claude/settings.json` runs during `claude -p` (it should, and that is acceptable, but note it).
 
-Record the answers in this document, then continue.
+### Findings (macOS 27.2.1, Claude Code 2.1.330, codex-cli 0.171.0, git 2.54)
+
+Every command was run with the environment the app builds (empty, plus the base of section 7). "Signed out" was produced with an empty `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, without touching the real sign-in.
+
+**Status commands**
+
+| Case | Result |
+|---|---|
+| `claude auth status`, signed in | Exit 0, JSON. `loggedIn: true`, `authMethod: "claude.ai"`, `apiProvider: "firstParty"`. It also prints the account's `email`, `orgId` and `orgName`; GitCraft reads none of them. |
+| signed out | Exit 1, JSON with `loggedIn: false`, `authMethod: "none"`. As assumed. |
+| with a dummy `ANTHROPIC_API_KEY` | Exit 0, `loggedIn: true`, `authMethod: "api_key"`, whether or not the key works. The probe skips this check for a profile with a key. |
+| with only `ANTHROPIC_BASE_URL`, signed out | `loggedIn: false`. The probe skips this check too. |
+| `codex login status`, signed in / out | Exit 0 / 1, `Logged in using ChatGPT` / `Not logged in`, both on **standard error** with nothing on standard output. |
+| `CODEX_HOME` that does not exist | Exit 1 with a configuration error. **Fixed:** this was read as *SignedOut*. |
+| signed out with a dummy `OPENAI_API_KEY` | `Not logged in`. |
+
+**Keys and endpoints.** `codex exec` uses `CODEX_API_KEY`. It does **not** use `OPENAI_API_KEY` or `OPENAI_BASE_URL` from the environment (a provider in `~/.codex/config.toml` may name its own variable). **Fixed:** `OPENAI_API_KEY` alone no longer shows *Using key or endpoint*. A signed-out Codex with that variable shows *Can't tell*. A Claude profile with `ANTHROPIC_BASE_URL` and a key works through the supervisor: a stand-in gateway received the profile's key and the answer came back. `HTTP_PROXY` and `HTTPS_PROXY` are not in the base environment, so someone behind a proxy must set them in the profile.
+
+**Claude run.** All flags exist and work. The JSON has `structured_output` (and the same JSON as text in `result`), `is_error`, `modelUsage`, and `usage`. Notes:
+
+- `usage.input_tokens` was 2 while `cache_creation_input_tokens` was 48,926. **Fixed:** the three input counts are added.
+- A failed run still says `subtype: "success"`; `is_error: true` is what counts. The exit code is 1 and `result` holds the message (`Not logged in · Please run /login`, `Invalid API key · Fix external API key`, a model or connection error). `/login` only exists interactively, so that message is replaced with the `claude auth login` command.
+- An unknown `--effort` is ignored with a warning on standard error. An unknown model fails the run.
+- **Fixed:** `--tools ""` left MCP servers loading, including the account's mail and calendar connectors. `--strict-mcp-config` was added, after which the run lists only the `StructuredOutput` tool.
+- Item 7: without `--safe-mode`, the user's hooks and plugin `SessionStart` hooks run during `claude -p`, and plugin skills are loaded. **Changed:** `--safe-mode` was added. With it, a user hook and plugin hooks did not run, a hook's output was absent from the request, no plugin skills were listed (30 before), and a small run used about 3,700 input tokens instead of 5,800.
+- Sign-in under `--safe-mode`: the claude.ai sign-in, and against a stand-in gateway `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, an `apiKeyHelper`, and variables or a model set in the settings file all worked. Signed out gives the same message. Not checked: Bedrock, Vertex, and admin-managed settings (which the CLI's help says still apply).
+- A version of Claude Code without `--safe-mode` or `--strict-mcp-config` refuses the unknown option, so every run fails. The message suggests `claude update`. Which version added them was not checked.
+
+**Codex run.** `--skip-git-repo-check` exists and is needed (without it: "Not inside a trusted directory"). `-` reads the prompt from standard input. `-c model_reasoning_effort="low"` works. The schema is accepted with `additionalProperties: false`, and refused without it. `result.json` holds exactly the JSON answer, and is left empty when a run fails. The events are `thread.started`, `turn.started`, `item.completed` (an `agent_message`, or an `error` item that is only a warning), then `turn.completed` with `usage` (its `input_tokens` includes cached input) or `error` and `turn.failed` with `error.message`. API errors arrive as JSON text inside the message. A bad key is retried for about ten seconds first. **Fixed:** token counts are read, the nested message is unwrapped, and a 401 says how to sign in.
+
+**Codex could act, not just answer (fixed).** With the original flags, a run could use the shell (a test prompt read a file outside the working folder), ChatGPT app connectors, and image generation. A user's `~/.codex/rules` that allow commands such as `git push` apply to it. The staged diff is untrusted text, so this was open to prompt injection. The adapter now passes `--ignore-rules` and switches the features off. With `features.code_mode_host=false` a prompt that asked the model to read a file or call a test MCP server got nothing: current models reach every tool through code mode. **Limits:** MCP servers in `config.toml` are still started (their tools were not callable), and a custom provider model that calls tools directly, not through code mode, might still reach an MCP tool. `--ignore-user-config` would close that but also drops the user's model and provider settings. Re-check this when Codex is updated.
+
+**Models and effort.** `--model haiku` resolved to `claude-haiku-5-5`; `sonnet` and `opus` are listed aliases. Codex model names depend on the account (`codex debug models` lists them, but it is a debug command), so no presets are offered. The listed Codex models accept `low` to `max`, so `xhigh` and `max` were added. Some also accept `ultra`, which is not offered.
+
+**Discovery in the app.** Opened with a Dock-like `PATH`, the app found a broken Homebrew install of Codex before the working one in `~/.local/bin`. **Fixed** (see section 5).
+
+**Login shell (item 5).** zsh (`.zprofile` and `.zshrc`) and bash (`.bash_profile` and `.profile`) were found with a profile that prints and takes 1 s. A profile that takes longer than the 5 s limit reports not found after one or two attempts (5 to 10 s). fish is not installed here and was **not checked**.
+
+**Keychain (item 6).** Tested with a small program built twice from `AgentKeychain.swift`, ad-hoc signed, under a test service name, with Keychain prompts disabled (a call that would prompt fails instead):
+
+- Save, read, replace, `hasSecret`, delete and removing a profile work.
+- The items go to the file-based login Keychain, which **ignores** `kSecAttrAccessible`. The attribute `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` was removed. The newer data protection Keychain needs an entitlement that an ad-hoc signed app cannot have.
+- After the program is replaced by a new build at the same path: `hasSecret` is still true without a prompt, reading needs the person's permission, and deleting works. **So each app update asks once per saved secret on first use.** If access is refused the run stops with an error naming the variable, and the agent is not started.
+- **Fixed:** saving again with an update kept the old permission list, so the new build still could not read what it had just saved. Saving now adds the new item under the same account in a pending service (`GitCraft.agent-secrets.pending`, so no variable name can collide with it), deletes the old one, and renames the new one into place, so a save that fails keeps the old value.
+- Deleting an item from a copy of the program at a **different path** failed with `errSecInvalidOwnerEdit` ("Invalid attempt to change the owner of this item"). GitCraft then keeps the variable and shows the error. If this happens after moving the app, the item can be removed in Keychain Access (service `GitCraft.agent-secrets`).
+- Not checked: the wording of the real permission prompt, and the delete case with prompts allowed.
+
+The layout (generic password, service `GitCraft.agent-secrets`, account `<profile id>/<variable>`) is suitable. A stable signing identity would remove the prompt after updates.
 
 ## 13. Tests
 
@@ -458,9 +508,9 @@ Small pull requests, each leaving the project building and the existing tests pa
 | M3 | Supervisor | `adapters/mod.rs` (the `Adapter` trait and registry), `runner.rs`, `supervisor.rs`, `supervisor_tests.rs`, and two follow-ups from review of M2: an unfinished last line is dropped when a reader is stopped before its pipe closes, and a Codex status printed to standard error is read. **Done.** | Rust tests: supervisor (40 tests), including process groups, timeouts, SIGTERM-ignoring agents, cancel at every point, the cap, output limits, redaction, and shutdown. |
 | M4 | Adapters and commit message core | `adapters/claude.rs`, `adapters/codex.rs` (both **unverified against the real programs**, see below), `tasks/commit_message.rs` (prompt presets, request, parsing), `src/commit_message.rs` (`RepoSession::commit_message_input`). **Done.** | Rust tests: adapters, the task, input building on real temporary repositories (16 tests), and end-to-end runs through the supervisor with scripts standing in for the programs. |
 | M5 | UDL and bindings | The interface from section 4 in `gitcraft_core.udl`, with the functions the app calls in `agents/interface.rs`, and `RepoSession.commit_message_input`. Also exposed for the app's use: `agent_display_name`, `agent_binary_name`, `agent_sign_in_command`, `agent_install_hint`, `agent_model_presets`, `agent_effort_levels`, and `commit_message_presets`. **Done.** `AgentSupervisor.start_run` reports a refused request with `GitCraftError`. The generated Swift (checked by running `uniffi-bindgen` on Linux, not compiled) is `AgentSupervisor(maxConcurrent:)`, `startRun(request:)`, `pollEvents(runId:afterSeq:)`, `snapshot(runId:)`, `listRuns()`, `cancel(runId:)`, `shutdown()`, `probeAgent(adapter:customPath:profileEnv:secretNames:)`, `buildCommitMessageRequest(...)`, `parseCommitMessageResult(resultText:)`, and `RepoSession.commitMessageInput(options:)`. | `cargo build` runs the scaffolding generation, `uniffi-bindgen` generates Swift, and the Rust tests pass. `make test-swift` needs a Mac. |
-| M6 | Swift state | `AgentSettings`, `AgentKeychain`, `AgentModel`, `SettingsView` tabs. **Written, not compiled** (no Swift toolchain on the Linux machine it was written on). | Swift unit tests on macOS (`AgentSettingsTests`). |
-| M7 | Agents pane | `AgentsSettingsView` and its states. **Written, not compiled.** | Manual check on macOS and UI tests under the label. |
-| M8 | Generate button | `RepoTab+CommitMessage`, the composer button, presets, privacy notice. **Written, not compiled.** | UI tests and a manual run with a real agent. |
+| M6 | Swift state | `AgentSettings`, `AgentKeychain`, `AgentModel`, `SettingsView` tabs. **Done.** | Swift unit tests on macOS (`AgentSettingsTests`). |
+| M7 | Agents pane | `AgentsSettingsView` and its states. **Done.** | Manual check on macOS and UI tests under the label. |
+| M8 | Generate button | `RepoTab+CommitMessage`, the composer button, presets, privacy notice. **Done.** | UI tests and a manual run with a real agent. |
 | M9 | Wrap-up | A note in `AGENTS.md` about secrets and fixtures, a secret-scanning step in `.githooks/pre-commit`, the README feature note. **Done.** | The hooks run, CI is green. |
 
 ## 15. Acceptance criteria for phase 1
@@ -476,17 +526,27 @@ Small pull requests, each leaving the project building and the existing tests pa
 
 ## 16. Open items specific to phase 1
 
-- Everything in section 12 is unknown until the spike runs.
-- Whether Codex ships in phase 1 or one release later depends on spike items 3 and 4.
+- The limits listed under "Codex could act" in section 12.
 - `claude` also supports `--input-format stream-json` ("realtime streaming input", from its `--help`). That may be a way to send messages to a running agent, which matters for the review conversation in a later phase. It is not used in phase 1 and was not tested.
 - Phase 2 will reuse the supervisor, so keep `RunRequest` and `RunSnapshot` general (the `task` field and optional fields exist for that).
 
-## Status after the implementation pass
+## Status
 
-All of M1 to M9 are written. Rust (M1 to M5) is tested on Linux. The Swift in M6 to M8 (`macos-app/Sources/Agents/`, `State/RepoTab+CommitMessage.swift`, the composer button, `SettingsView` tabs) has **never been compiled or run**, so expect compile fixes on the first `make test-swift`. Still to do on a Mac, in this order:
+The Rust and Swift code builds and its tests pass on macOS. The spike and the Keychain check are recorded in section 12. The Swift written without a toolchain needed no further compile fixes at this point.
 
-1. The spike (M0): run real Claude Code and Codex, and compare their output with what `adapters/claude.rs` and `adapters/codex.rs` assume (flags, the JSON shape, status commands). Record the findings in section 12.
-2. `make bindings` and `make test-swift`, then fix compile errors.
-3. Check the Keychain behavior of `AgentKeychain` (access prompts, `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`).
-4. Run the Settings ▸ Agents pane and the Generate button by hand with a real agent, then add UI tests for the accessibility ids `generate-commit-message`, `commit-message-preset`, `agents-settings`, `agent-row-claude`, `agent-row-codex`, `agent-recheck`, and `agent-test`.
-5. The Settings window is now a tab view, so any existing UI test that opens Settings may need the General tab selected.
+**Checked by hand** in a copy of the app with its own settings folder, against Claude Code and Codex: discovery and the *Ready* badge with path and version; Re-check; a missing custom path (*Can't use*); the privacy notice; Test agent for both; Generate from staged changes; the question before replacing typed text; the note naming a staged `.env`, a lockfile and an oversized file; Cancel; turning AI features off during a run (Cancel stays); quitting during a run and a sign-in check (no processes left).
+
+**Checked by unit tests only** (`CommitMessageGenerationTests`, with a script standing in for the agent): a draft not applied after typing or after the staged content changed, closing a tab and switching worktree during a run, an unreadable secret, and a profile with a plain variable and a Keychain secret (against the real Claude Code and a stand-in gateway).
+
+**Found and fixed on a Mac**, beyond section 12: Cancel left the composer stuck on the spinner; the badge said *Checking…* when nothing was being checked, and the install command showed before a check had finished; the default style was Conventional Commits instead of the imperative one; the privacy notice did not name the agent; the two agents were checked one after the other.
+
+**Still open:**
+
+- UI tests for the accessibility ids `generate-commit-message`, `commit-message-preset`, `agents-settings`, `agent-row-claude`, `agent-row-codex`, `agent-recheck` and `agent-test`, and any existing UI test that opens Settings now needing the General tab. Being done separately.
+- Section 11 says Generate is shown disabled with a tooltip when AI features are off or nothing is staged. It is hidden when AI features are off, and with nothing staged it shows a note when pressed.
+- Section 11 says the existing undo still applies to a generated draft. Replacing the text clears the description field's undo history. The app asks before replacing typed text. Restoring it would need undo that covers both fields.
+- Return in the custom path field could not be checked by hand (the test drove the app in the background). Re-check works.
+- The profile editor's own controls (add a variable, mark it secret, Save, delete) were not clicked through.
+- The Test agent result stays on screen after the path or profile changes.
+- The limits listed under "Codex could act" in section 12.
+- fish in the login-shell lookup, and the real Keychain permission prompt after an update.

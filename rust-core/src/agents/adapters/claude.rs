@@ -1,9 +1,8 @@
 //! Claude Code, run as `claude -p` with a JSON answer.
 //!
-//! Written from Anthropic's documentation and `claude --help` (the flags were checked to
-//! exist). The shape of the JSON that `--output-format json` prints with `--json-schema` has
-//! **not** been checked against a real run yet. It is read leniently, and the fixtures in the
-//! tests are assumptions to be replaced with captured output.
+//! Checked against Claude Code 2.1.330. The captured output is in `tests/fixtures/agents/`,
+//! and what was found is in section 12 of `docs/agent-phase1-spec.md`. The JSON is still read
+//! leniently, since a later version may change it.
 
 use std::{ffi::OsString, path::Path};
 
@@ -34,8 +33,14 @@ impl Adapter for ClaudeCodeAdapter {
             "--json-schema".into(),
             output_schema(request.task).into(),
             // No tools: the answer comes from the text it is given, and it can read nothing else.
+            // `--tools` covers only the built-in ones, so MCP servers from the user's own
+            // configuration (which may reach mail, files, or other services) are shut out too.
             "--tools".into(),
             "".into(),
+            "--strict-mcp-config".into(),
+            // The user's hooks, plugins, skills, and instructions stay out of the run, so
+            // nothing but the request shapes the message. Sign-in and model settings still apply.
+            "--safe-mode".into(),
             "--no-session-persistence".into(),
         ];
         if let Some(model) = &request.model {
@@ -62,7 +67,8 @@ impl Adapter for ClaudeCodeAdapter {
             return Err(if exit_code == Some(0) {
                 "Claude Code's answer could not be read.".to_owned()
             } else {
-                "Claude Code stopped with an error.".to_owned()
+                "Claude Code stopped with an error. If it is an old version, run `claude update`."
+                    .to_owned()
             });
         };
         let said = value
@@ -75,6 +81,14 @@ impl Adapter for ClaudeCodeAdapter {
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
         if is_error || exit_code != Some(0) {
+            // Claude's own message points at `/login`, which exists only in its interactive mode.
+            if said.is_some_and(|said| said.starts_with("Not logged in") && said.contains("/login"))
+            {
+                return Err(
+                    "Claude Code is not signed in. Run `claude auth login` in a terminal."
+                        .to_owned(),
+                );
+            }
             return Err(said.map_or_else(
                 || "Claude Code stopped with an error.".to_owned(),
                 str::to_owned,
@@ -91,13 +105,30 @@ impl Adapter for ClaudeCodeAdapter {
                 .try_fold(&value, |value, key| value.get(*key))
                 .and_then(serde_json::Value::as_u64)
         };
+        // `input_tokens` counts only what was neither read from nor written to the cache,
+        // which is often almost nothing.
+        let input_tokens = number(&["usage", "input_tokens"]).map(|fresh| {
+            ["cache_creation_input_tokens", "cache_read_input_tokens"]
+                .iter()
+                .filter_map(|key| number(&["usage", key]))
+                .fold(fresh, u64::saturating_add)
+        });
+        // A run may also use a small model on the side. The one that wrote the most is named.
+        let model_used = value
+            .get("modelUsage")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|models| {
+                models
+                    .iter()
+                    .max_by_key(|(_, used)| {
+                        used.get("outputTokens").and_then(serde_json::Value::as_u64)
+                    })
+                    .map(|(name, _)| name.clone())
+            });
         Ok(Finished {
             result_text,
-            model_used: value
-                .get("modelUsage")
-                .and_then(serde_json::Value::as_object)
-                .and_then(|models| models.keys().next().cloned()),
-            input_tokens: number(&["usage", "input_tokens"]),
+            model_used,
+            input_tokens,
             output_tokens: number(&["usage", "output_tokens"]),
         })
     }
@@ -152,7 +183,16 @@ mod tests {
             ]
         );
         assert!(args[5].contains("\"required\":[\"summary\",\"description\"]"));
-        assert_eq!(args[6..], ["--tools", "", "--no-session-persistence"]);
+        assert_eq!(
+            args[6..],
+            [
+                "--tools",
+                "",
+                "--strict-mcp-config",
+                "--safe-mode",
+                "--no-session-persistence"
+            ]
+        );
         assert_eq!(spec.stdin, b"the staged patch");
         assert!(spec.files.is_empty());
     }
@@ -202,7 +242,71 @@ mod tests {
             .contains("not found"));
     }
 
-    // The shapes below are assumptions from the documentation, not captured output.
+    // Captured from Claude Code 2.1.330, with ids, paths, and account details replaced.
+    #[test]
+    fn a_captured_run_gives_the_structured_answer_the_model_and_all_input_tokens() {
+        let finished = finish(
+            0,
+            include_str!("../../../tests/fixtures/agents/claude-run-ok.json"),
+        )
+        .unwrap();
+        let answer: serde_json::Value = serde_json::from_str(&finished.result_text).unwrap();
+        assert_eq!(answer["summary"], "Add greeting.txt with hello");
+        assert_eq!(finished.model_used.as_deref(), Some("claude-haiku-5-5"));
+        // `input_tokens` alone was 2. Most of the input was written to the cache.
+        assert_eq!(finished.input_tokens, Some(2 + 48926));
+        assert_eq!(finished.output_tokens, Some(250));
+    }
+
+    #[test]
+    fn captured_failures_give_a_message_that_says_what_to_do() {
+        let signed_out = finish(
+            1,
+            include_str!("../../../tests/fixtures/agents/claude-run-signed-out.json"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            signed_out,
+            "Claude Code is not signed in. Run `claude auth login` in a terminal."
+        );
+        for (fixture, expected) in [
+            (
+                include_str!("../../../tests/fixtures/agents/claude-run-bad-key.json"),
+                "Invalid API key",
+            ),
+            (
+                include_str!("../../../tests/fixtures/agents/claude-run-bad-model.json"),
+                "no-such-model-xyz",
+            ),
+            (
+                include_str!("../../../tests/fixtures/agents/claude-run-unreachable.json"),
+                "Connection refused",
+            ),
+        ] {
+            let message = finish(1, fixture).unwrap_err();
+            assert!(message.contains(expected), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_failure_that_printed_no_answer_suggests_updating_an_old_version() {
+        // An older version refuses a flag it does not know, and prints only to standard error.
+        assert_eq!(
+            finish(1, "").unwrap_err(),
+            "Claude Code stopped with an error. If it is an old version, run `claude update`."
+        );
+    }
+
+    #[test]
+    fn the_model_that_wrote_the_most_is_the_one_reported() {
+        let out = r#"{"result":"x","modelUsage":{"a-helper":{"outputTokens":3},"b-writer":{"outputTokens":90}}}"#;
+        assert_eq!(
+            finish(0, out).unwrap().model_used.as_deref(),
+            Some("b-writer")
+        );
+    }
+
+    // Smaller shapes, for the lenient reading.
     #[test]
     fn a_structured_answer_is_returned_as_json_text_with_the_model_and_tokens() {
         let out = r#"{"type":"result","is_error":false,"result":"","structured_output":{"summary":"Add a thing","description":""},"modelUsage":{"claude-sonnet-5-5":{"inputTokens":1}},"usage":{"input_tokens":120,"output_tokens":15}}"#;

@@ -39,11 +39,22 @@ pub fn profile_markers(adapter: AgentAdapter) -> &'static [&'static str] {
             "ANTHROPIC_AUTH_TOKEN",
             "ANTHROPIC_BASE_URL",
         ],
-        AgentAdapter::Codex => &["OPENAI_API_KEY", "CODEX_API_KEY"],
+        // `codex exec` reads CODEX_API_KEY. It does not read OPENAI_API_KEY unless the user's
+        // own configuration names it for a provider (see `maybe_markers`).
+        AgentAdapter::Codex => &["CODEX_API_KEY"],
     }
 }
 
-/// The names of the profile's key and endpoint variables that are set to something.
+/// Variables that may or may not give the agent a key, depending on its own configuration.
+/// They do not replace the sign-in check, but "signed out" is not certain when one is set.
+pub fn maybe_markers(adapter: AgentAdapter) -> &'static [&'static str] {
+    match adapter {
+        AgentAdapter::ClaudeCode => &[],
+        AgentAdapter::Codex => &["OPENAI_API_KEY"],
+    }
+}
+
+/// The names of the profile's variables among `names` that are set to something.
 ///
 /// This follows how the child environment is built: a later entry replaces an earlier one with
 /// the same name, and secrets replace profile entries. So a variable counts when a secret has
@@ -54,7 +65,12 @@ pub fn configured_markers(
     profile_env: &[EnvVar],
     secret_names: &[String],
 ) -> Vec<String> {
-    profile_markers(adapter)
+    set_among(profile_markers(adapter), profile_env, secret_names)
+}
+
+/// Which of `names` the profile or its secrets set to something.
+pub fn set_among(names: &[&str], profile_env: &[EnvVar], secret_names: &[String]) -> Vec<String> {
+    names
         .iter()
         .filter(|marker| {
             secret_names.iter().any(|name| name == *marker)
@@ -67,7 +83,6 @@ pub fn configured_markers(
         .map(|marker| (*marker).to_owned())
         .collect()
 }
-
 /// Reads `claude auth status`. Its output is JSON with a `loggedIn` flag, and it exits 0 when
 /// signed in and 1 when not. The flag decides. Output that is not JSON, or has no flag, is
 /// not guessed at, whatever the exit code.
@@ -115,22 +130,33 @@ pub(crate) fn parse_json_object(text: &str) -> Option<serde_json::Value> {
         .filter(serde_json::Value::is_object)
 }
 
-/// Reads `codex login status`, which exits 0 when signed in and prints the sign-in mode.
-/// What it prints and which code it exits with when signed out are not documented. This
-/// treats any non-zero exit as signed out, and must be checked against the real program.
-pub fn parse_codex_status(exit_code: Option<i32>, stdout: &str) -> StatusReading {
+/// Reads `codex login status`. It exits 0 and says how it is signed in, or exits 1 and says
+/// "Not logged in". Both are printed to standard error. Any other failure (such as a
+/// configuration it cannot load) is not a sign-out.
+pub fn parse_codex_status(exit_code: Option<i32>, output: &str) -> StatusReading {
+    let lines = || {
+        output
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+    };
+    let shortened = |line: &str| line.chars().take(100).collect::<String>();
     match exit_code {
         Some(0) => StatusReading {
             state: AgentAuthState::Ready,
-            detail: stdout
-                .lines()
-                .map(str::trim)
-                .find(|line| !line.is_empty())
-                .map(|line| line.chars().take(100).collect()),
+            // Warnings may be printed first.
+            detail: lines()
+                .find(|line| line.starts_with("Logged in"))
+                .or_else(|| lines().next())
+                .map(shortened),
         },
-        Some(_) => StatusReading {
+        Some(_) if lines().any(|line| line.contains("Not logged in")) => StatusReading {
             state: AgentAuthState::SignedOut,
             detail: None,
+        },
+        Some(_) => StatusReading {
+            state: AgentAuthState::CannotTell,
+            detail: lines().next_back().map(shortened),
         },
         None => StatusReading::cannot_tell(),
     }
@@ -255,6 +281,53 @@ mod tests {
     }
 
     #[test]
+    fn captured_status_outputs_are_read() {
+        let claude = |text| parse_claude_status(text);
+        let signed_in = claude(include_str!(
+            "../../tests/fixtures/agents/claude-status-signed-in.json"
+        ));
+        assert_eq!(signed_in.state, AgentAuthState::Ready);
+        assert_eq!(
+            signed_in.detail.as_deref(),
+            Some("claude.ai via firstParty")
+        );
+        let signed_out = claude(include_str!(
+            "../../tests/fixtures/agents/claude-status-signed-out.json"
+        ));
+        assert_eq!(signed_out.state, AgentAuthState::SignedOut);
+        let key = claude(include_str!(
+            "../../tests/fixtures/agents/claude-status-api-key.json"
+        ));
+        assert_eq!(key.detail.as_deref(), Some("api_key via firstParty"));
+
+        let codex_in = parse_codex_status(
+            Some(0),
+            include_str!("../../tests/fixtures/agents/codex-status-signed-in.stderr"),
+        );
+        assert_eq!(codex_in.state, AgentAuthState::Ready);
+        assert_eq!(codex_in.detail.as_deref(), Some("Logged in using ChatGPT"));
+        let codex_out = parse_codex_status(
+            Some(1),
+            include_str!("../../tests/fixtures/agents/codex-status-signed-out.stderr"),
+        );
+        assert_eq!(codex_out.state, AgentAuthState::SignedOut);
+    }
+
+    #[test]
+    fn a_codex_warning_does_not_hide_the_sign_in_line_and_other_errors_are_not_signed_out() {
+        let warned = "WARNING: proceeding, even though we could not create PATH aliases\nLogged in using ChatGPT\n";
+        assert_eq!(
+            parse_codex_status(Some(0), warned).detail.as_deref(),
+            Some("Logged in using ChatGPT")
+        );
+        let broken =
+            "Error loading configuration: CODEX_HOME points to a folder that does not exist";
+        let reading = parse_codex_status(Some(1), broken);
+        assert_eq!(reading.state, AgentAuthState::CannotTell);
+        assert_eq!(reading.detail.as_deref(), Some(broken));
+    }
+
+    #[test]
     fn each_adapter_has_its_own_status_command() {
         assert_eq!(status_args(AgentAdapter::ClaudeCode), ["auth", "status"]);
         assert_eq!(status_args(AgentAdapter::Codex), ["login", "status"]);
@@ -310,8 +383,12 @@ mod tests {
         // Another agent's variables do not count for this one.
         assert!(configured_markers(AgentAdapter::Codex, &profile, &secrets).is_empty());
         assert_eq!(
-            configured_markers(AgentAdapter::Codex, &[var("OPENAI_API_KEY", "x")], &[]),
-            ["OPENAI_API_KEY"]
+            configured_markers(AgentAdapter::Codex, &[var("CODEX_API_KEY", "x")], &[]),
+            ["CODEX_API_KEY"]
+        );
+        // `codex exec` does not read OPENAI_API_KEY by itself.
+        assert!(
+            configured_markers(AgentAdapter::Codex, &[var("OPENAI_API_KEY", "x")], &[]).is_empty()
         );
     }
 }
