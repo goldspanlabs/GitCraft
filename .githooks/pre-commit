@@ -16,8 +16,11 @@ secret_pattern='(-----BEGIN [A-Z ]*PRIVATE KEY-----|sk-ant-[A-Za-z0-9_-]{20,}|sk
 export secret_pattern
 flagged=$(git diff --cached --name-only --no-renames -z \
     | GIT_LITERAL_PATHSPECS=1 xargs -0 -r -n1 sh -c '
+        # Only lines after a hunk header are file content. Header lines also start with "+++",
+        # but so can a real added line such as "++counter", which must still be scanned.
         if git diff --cached --no-renames --no-color --unified=0 -- "$1" \
-            | grep -E "^\+" | grep -vE "^\+\+\+" | grep -v "gitcraft-allow-secret" \
+            | awk "/^diff --git /{h=1; next} /^@@/{h=0; next} !h && /^\+/{print substr(\$0, 2)}" \
+            | grep -v "gitcraft-allow-secret" \
             | grep -qE -e "$secret_pattern"; then
             printf "%s\n" "$1"
         fi' _)

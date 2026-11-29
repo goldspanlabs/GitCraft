@@ -371,8 +371,10 @@ private struct ProfileEditor: View {
 
     private func saveSecret(_ variableName: String) {
         guard let value = secretDrafts[variableName], !value.isEmpty else { return }
-        model.setSecret(value, profileID: profileID, name: variableName)
-        secretDrafts[variableName] = nil
+        // The typed value is kept if the Keychain refused it, so it can be tried again.
+        if model.setSecret(value, profileID: profileID, name: variableName) {
+            secretDrafts[variableName] = nil
+        }
     }
 
     private func valueBinding(_ variableName: String) -> Binding<String> {

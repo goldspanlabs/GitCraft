@@ -41,6 +41,9 @@ extension RepoTab {
         // What the composer held when this started. The draft is only put in if it still does.
         let startingSummary = commitSummary
         let startingBody = commitBody
+        // The staged files the draft is written from. A different set later means the draft
+        // describes something else.
+        let startingStaged = stagedFiles.map { "\($0.status) \($0.path)" }
 
         generation.phase = .reading
         generation.task = Task { [weak self] in
@@ -78,11 +81,26 @@ extension RepoTab {
                 guard let self, isCurrent(), !Task.isCancelled else { return }
                 self.applyCommitMessage(
                     snapshot, adapter: adapter, startingSummary: startingSummary,
-                    startingBody: startingBody)
+                    startingBody: startingBody, startingStaged: startingStaged,
+                    excluded: input.excludedPaths, truncated: input.truncated)
             } catch {
                 if isCurrent() { self?.showError(error) }
             }
         }
+    }
+
+    /// What was not sent to the agent, so a draft written from partial changes is not taken for
+    /// one written from all of them. Nil when everything was sent.
+    static func omissionNotice(excluded: [String], truncated: Bool) -> String? {
+        guard !excluded.isEmpty || truncated else { return nil }
+        var parts: [String] = []
+        if !excluded.isEmpty {
+            let shown = excluded.prefix(3).joined(separator: "; ")
+            let more = excluded.count > 3 ? " and \(excluded.count - 3) more" : ""
+            parts.append("Left out of what the agent saw: \(shown)\(more).")
+        }
+        if truncated { parts.append("Large changes were cut to the size limit.") }
+        return parts.joined(separator: " ")
     }
 
     /// Stops a draft that is being made. A run already started is cancelled in the core.
@@ -91,7 +109,8 @@ extension RepoTab {
     }
 
     private func applyCommitMessage(
-        _ snapshot: RunSnapshot?, adapter: AgentAdapter, startingSummary: String, startingBody: String
+        _ snapshot: RunSnapshot?, adapter: AgentAdapter, startingSummary: String, startingBody: String,
+        startingStaged: [String], excluded: [String], truncated: Bool
     ) {
         guard let snapshot else {
             errorMessage = "The agent run was lost."
@@ -108,8 +127,15 @@ extension RepoTab {
                     showToast("The message changed while it was being written, so the draft was not used.")
                     return
                 }
+                guard stagedFiles.map({ "\($0.status) \($0.path)" }) == startingStaged else {
+                    showToast("The staged files changed while the message was being written, so the draft was not used.")
+                    return
+                }
                 commitSummary = draft.summary.joinedOntoOneLine
                 commitBody = draft.description
+                if let notice = Self.omissionNotice(excluded: excluded, truncated: truncated) {
+                    showToast(notice)
+                }
             } catch {
                 errorMessage = "\(name) answered, but the message could not be read. \(error.displayMessage)"
             }

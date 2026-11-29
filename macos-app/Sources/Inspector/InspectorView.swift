@@ -391,7 +391,8 @@ private struct GenerateCommitMessageControls: View {
     }
 
     var body: some View {
-        if model.isEnabled {
+        // A draft already being made keeps its Cancel button even if AI features are turned off.
+        if model.isEnabled || generation.isActive {
             HStack(spacing: 2) {
                 if generation.isActive {
                     ProgressView().controlSize(.small)
