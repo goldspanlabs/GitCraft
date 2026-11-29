@@ -7,15 +7,23 @@ use std::{
     path::{Path, PathBuf},
 };
 
-type FileId = (u64, u64);
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum EntryId {
+    Inode(u64, u64),
+    #[cfg(target_os = "macos")]
+    Link(u64, u64),
+    #[cfg(not(target_os = "macos"))]
+    Name(u64, u64, std::ffi::OsString),
+}
 
 /// A single ignored-leaf scan shared across a complete integration/replay plan.
-/// Identity lookups delegate case and Unicode equivalence to the actual checkout filesystem,
-/// rather than trusting core.ignoreCase or approximating a volume with lowercase strings.
+/// Identity lookups delegate case and Unicode equivalence to the actual checkout filesystem.
+/// Multiply linked files use a directory-entry identity, not their shared inode, so an
+/// ignored backup hard link does not collide with an unrelated tracked name.
 pub(super) struct IgnoredPaths {
-    leaves: HashSet<FileId>,
-    ancestors: HashSet<FileId>,
-    identities: HashMap<PathBuf, Option<FileId>>,
+    leaves: HashSet<EntryId>,
+    ancestors: HashSet<EntryId>,
+    identities: HashMap<PathBuf, Option<EntryId>>,
 }
 
 impl IgnoredPaths {
@@ -59,13 +67,16 @@ impl IgnoredPaths {
         self.leaves.is_empty()
     }
 
-    fn identity(&mut self, repo: &Path, relative: &Path) -> Result<Option<FileId>, GitCraftError> {
+    fn identity(&mut self, repo: &Path, relative: &Path) -> Result<Option<EntryId>, GitCraftError> {
         if let Some(id) = self.identities.get(relative) {
-            return Ok(*id);
+            return Ok(id.clone());
         }
         // Keep the final symlink's identity; following it could hide a file/directory clash.
         let id = match fs::symlink_metadata(repo.join(relative)) {
-            Ok(meta) => Some((meta.dev(), meta.ino())),
+            Ok(meta) if meta.is_dir() || meta.nlink() <= 1 => {
+                Some(EntryId::Inode(meta.dev(), meta.ino()))
+            }
+            Ok(meta) => Some(hard_link_entry_id(&repo.join(relative), &meta)?),
             Err(error)
                 if matches!(
                     error.kind(),
@@ -76,7 +87,7 @@ impl IgnoredPaths {
             }
             Err(error) => return Err(error.into()),
         };
-        self.identities.insert(relative.to_owned(), id);
+        self.identities.insert(relative.to_owned(), id.clone());
         Ok(id)
     }
 
@@ -120,4 +131,63 @@ impl IgnoredPaths {
         }
         Ok(())
     }
+}
+
+// On case-sensitive Unix filesystems, a parent directory and byte-exact basename identify
+// a directory entry independently of its inode. Resolving only the parent preserves the
+// final symlink rather than following it.
+#[cfg(not(target_os = "macos"))]
+fn hard_link_entry_id(path: &Path, _meta: &fs::Metadata) -> io::Result<EntryId> {
+    let parent = fs::metadata(
+        path.parent()
+            .ok_or_else(|| io::Error::other("Missing parent directory"))?,
+    )?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("Missing filename"))?;
+    Ok(EntryId::Name(parent.dev(), parent.ino(), name.to_owned()))
+}
+
+// APFS/HFS+ link IDs distinguish hard-link entries while preserving the volume's actual
+// case/Unicode aliases. ATTR_CMN_NAME and realpath cannot reliably identify hard links.
+#[cfg(target_os = "macos")]
+fn hard_link_entry_id(path: &Path, meta: &fs::Metadata) -> io::Result<EntryId> {
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let mut attrs = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_RETURNED_ATTRS,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: libc::ATTR_CMNEXT_LINKID,
+    };
+    // Kernel layout: u32 length, five u32 returned-attribute bitmaps, then u64 link ID.
+    // Reading bytes avoids Rust struct padding and unaligned field references.
+    let mut buffer = [0u8; 32];
+    // SAFETY: path is NUL terminated; attrs and buffer are valid writable allocations
+    // for the call, with sizes matching the documented getattrlist packed layout.
+    let result = unsafe {
+        libc::getattrlist(
+            path.as_ptr(),
+            (&mut attrs as *mut libc::attrlist).cast(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            libc::FSOPT_ATTR_CMN_EXTENDED | libc::FSOPT_NOFOLLOW,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let length = u32::from_ne_bytes(buffer[0..4].try_into().unwrap());
+    let returned = u32::from_ne_bytes(buffer[20..24].try_into().unwrap());
+    if length != 32 || returned & libc::ATTR_CMNEXT_LINKID == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "The filesystem cannot distinguish hard-link entries safely",
+        ));
+    }
+    let link = u64::from_ne_bytes(buffer[24..32].try_into().unwrap());
+    Ok(EntryId::Link(meta.dev(), link))
 }

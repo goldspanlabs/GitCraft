@@ -748,3 +748,118 @@ fn ignored_paths_with_non_utf8_names_are_protected() {
         "valuable local\n"
     );
 }
+
+#[test]
+fn ignored_hard_link_backup_does_not_block_unrelated_merge_or_rebase() {
+    for action in [DropIntegration::Merge, DropIntegration::Rebase] {
+        for nested_backup in [false, true] {
+            let (dir, source) = fixture();
+            commit_file(dir.path(), "main.txt", "main\n", "unrelated main change");
+            if nested_backup {
+                std::fs::create_dir(dir.path().join("backups")).unwrap();
+            }
+            let backup = if nested_backup {
+                "backups/backup.txt"
+            } else {
+                "backup.txt"
+            };
+            write(dir.path(), ".git/info/exclude", &format!("{backup}\n"));
+            std::fs::hard_link(dir.path().join("a.txt"), dir.path().join(backup)).unwrap();
+            let original = std::fs::read(dir.path().join(backup)).unwrap();
+            let session = open(dir.path());
+            let before = session.head_position().unwrap();
+            let movement = session
+                .integrate_drop(source.clone(), None, action, before.clone())
+                .unwrap()
+                .unwrap();
+            assert_eq!(std::fs::read(dir.path().join(backup)).unwrap(), original);
+            assert!(dir.path().join("feature.txt").exists());
+            session
+                .undo_head_move(movement.after, before.oid, ResetMode::Keep)
+                .unwrap();
+            assert_eq!(std::fs::read(dir.path().join(backup)).unwrap(), original);
+            assert_eq!(std::fs::read(dir.path().join("a.txt")).unwrap(), original);
+        }
+    }
+}
+
+#[test]
+fn incoming_ignored_hard_link_name_is_still_a_collision() {
+    let (dir, source) = fixture();
+    write(dir.path(), ".git/info/exclude", "feature.txt\n");
+    std::fs::hard_link(dir.path().join("a.txt"), dir.path().join("feature.txt")).unwrap();
+    let session = open(dir.path());
+    let before = session.head_position().unwrap();
+    assert!(session
+        .integrate_drop(source, None, DropIntegration::Merge, before.clone())
+        .unwrap_err()
+        .to_string()
+        .contains("Ignored local files"));
+    assert_eq!(session.head_position().unwrap(), before);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("feature.txt")).unwrap(),
+        "alpha\n"
+    );
+}
+
+#[test]
+fn case_alias_of_ignored_hard_link_remains_protected_on_insensitive_volumes() {
+    let (dir, source) = fixture();
+    write(dir.path(), ".git/info/exclude", "FEATURE.txt\n");
+    std::fs::hard_link(dir.path().join("a.txt"), dir.path().join("FEATURE.txt")).unwrap();
+    let aliases = dir.path().join("feature.txt").exists();
+    let session = open(dir.path());
+    let before = session.head_position().unwrap();
+    let result = session.integrate_drop(source, None, DropIntegration::Merge, before.clone());
+    if aliases {
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("Ignored local files"));
+        assert_eq!(session.head_position().unwrap(), before);
+    } else {
+        assert!(result.unwrap().is_some());
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("FEATURE.txt")).unwrap(),
+        "alpha\n"
+    );
+}
+
+#[test]
+fn updating_a_tracked_hard_link_entry_preserves_the_ignored_backup() {
+    for action in [DropIntegration::Merge, DropIntegration::Rebase] {
+        let dir = init_repo_with_commit();
+        run_git(dir.path(), &["checkout", "-b", "feature"]);
+        let source = commit_file(
+            dir.path(),
+            "a.txt",
+            "incoming update\n",
+            "update tracked entry",
+        );
+        run_git(dir.path(), &["checkout", "main"]);
+        commit_file(dir.path(), "main.txt", "main\n", "main");
+        write(dir.path(), ".git/info/exclude", "backup.txt\n");
+        std::fs::hard_link(dir.path().join("a.txt"), dir.path().join("backup.txt")).unwrap();
+        let session = open(dir.path());
+        let movement = session
+            .integrate_drop(source, None, action, session.head_position().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "incoming update\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("backup.txt")).unwrap(),
+            "alpha\n"
+        );
+        session
+            .undo_head_move(movement.after, movement.before.oid, ResetMode::Keep)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("backup.txt")).unwrap(),
+            "alpha\n"
+        );
+    }
+}

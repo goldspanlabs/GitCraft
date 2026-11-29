@@ -455,3 +455,30 @@ fn each_reorder_plan_scans_ignored_paths_once_and_skips_empty_tree_checks() {
         "no tree collision queries when there are no ignored paths"
     );
 }
+
+#[test]
+fn ignored_hard_link_backup_does_not_block_unrelated_reorder() {
+    let (dir, oids) = fixture();
+    write(dir.path(), ".git/info/exclude", "backup.txt\n");
+    std::fs::hard_link(dir.path().join("a.txt"), dir.path().join("backup.txt")).unwrap();
+    let session = open(dir.path());
+    let preview = session
+        .reorder_preview(oids[1].clone(), Some(oids[3].clone()))
+        .unwrap();
+    let movement = session
+        .reorder_commit(preview.moved_oid, preview.after_oid, preview.head)
+        .unwrap();
+    assert_eq!(subjects(dir.path()), ["initial", "B", "C", "A"]);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("backup.txt")).unwrap(),
+        "alpha\n"
+    );
+    session
+        .undo_head_move(movement.after, movement.before.oid, ResetMode::Keep)
+        .unwrap();
+    assert_eq!(head(dir.path()), oids[3]);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("backup.txt")).unwrap(),
+        "alpha\n"
+    );
+}
