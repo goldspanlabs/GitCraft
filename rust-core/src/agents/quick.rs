@@ -124,6 +124,9 @@ pub(crate) fn read_pipe<R: Read + AsRawFd>(
         }
         // Something is readable, or the other end closed, which reads as zero bytes.
         match pipe.read(&mut chunk) {
+            // A close seen after the stop flag was set may only be the agent being ended in
+            // the middle of a line, so it is reported as a stop and the line is not trusted.
+            Ok(0) | Err(_) if stop.load(Ordering::Acquire) => return PipeEnd::Stopped,
             Ok(0) | Err(_) => return PipeEnd::Closed,
             Ok(n) => on_chunk(&chunk[..n]),
         }

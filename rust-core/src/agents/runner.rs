@@ -494,7 +494,13 @@ pub(crate) fn run_agent(
     };
     match &result {
         Ok(_) => kill_group(leader), // whatever the agent left running
-        Err(_) => terminate(&mut child, leader, limits.term_grace),
+        Err(_) => {
+            // Readers are told first. Ending the agent can close its pipes, and a reader that
+            // then sees the end of the pipe must not take a line cut off by the kill for a
+            // finished one.
+            flags.stop.store(true, Ordering::Release);
+            terminate(&mut child, leader, limits.term_grace);
+        }
     }
     let ([stdout_bytes, stderr_bytes], reader_failed) =
         finish_readers(&flags.stop, readers, limits.reader_grace);

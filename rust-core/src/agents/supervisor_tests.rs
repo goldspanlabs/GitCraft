@@ -921,6 +921,55 @@ fn the_start_of_a_secret_cut_off_from_standard_error_is_not_returned() {
 }
 
 #[test]
+fn a_line_cut_off_by_a_timeout_or_cancel_is_never_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    // The start of a secret, unfinished, then nothing more. Ending the agent must not make the
+    // unfinished line look like a finished one.
+    let script = write_script(
+        dir.path(),
+        "agent",
+        "printf 'ACTIVITY: ok\\nACTIVITY: sk-secret-va'\nprintf 'sk-secret-va' >&2\nsleep 60",
+    );
+    for cancel in [false, true] {
+        for _ in 0..5 {
+            let supervisor = supervisor(1);
+            let mut r = request(&script, "go");
+            r.secret_env = vec![var("ANTHROPIC_API_KEY", "sk-secret-value-1")];
+            r.timeout_secs = if cancel { 30 } else { 1 };
+            let id = supervisor.start_run(r).unwrap();
+            if cancel {
+                let until = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < until
+                    && !supervisor
+                        .poll_events(&id, 0)
+                        .iter()
+                        .any(|e| e.text == "ok")
+                {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                supervisor.cancel(&id);
+            }
+            let snapshot = wait_finished(&supervisor, &id);
+            assert_eq!(
+                snapshot.state,
+                if cancel {
+                    RunState::Cancelled
+                } else {
+                    RunState::TimedOut
+                }
+            );
+            let events = supervisor.poll_events(&id, 0);
+            assert!(
+                events.iter().all(|e| !e.text.contains("sk-secret-va")),
+                "{events:?}"
+            );
+            let shown = snapshot.stderr_tail.unwrap_or_default();
+            assert!(!shown.contains("sk-secret-va"), "{shown:?}");
+        }
+    }
+}
+
+#[test]
 fn a_bug_in_the_adapter_while_reading_output_fails_the_run_and_stops_the_agent() {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("agent.pid");
