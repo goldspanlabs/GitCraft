@@ -141,11 +141,24 @@ A review needs only a head branch and a base. The default base is the branch's u
 
 The reviewer agent runs in a worktree at the head commit, so it can read the surrounding code itself. GitCraft supplies the starting context and the agent explores from there.
 
+### Context input
+
+Where the user starts a review (the branch review sheet or the review's detail pane), there is an optional **Context** text area. The user can paste ticket text, acceptance criteria, design notes, links, or anything else that helps the reviewer, and it is sent with the run as user-supplied context.
+
+- **Reuse the existing expanding editor pattern.** The commit description field in the inspector is a compact inline editor with an expand button that opens `ExpandedDescriptionSheet`, a larger `TextEditor` in a sheet that edits the same binding. The Context field follows the same pattern: a compact field with a placeholder ("Paste ticket text, links, or notes to help the review (optional)…") and an expand button.
+- **Generalize the sheet instead of copying it.** `ExpandedDescriptionSheet` currently hard-codes its title ("Extended description"). Give it a title parameter and use it for both. The sheet lives in `Inspector/InspectorView.swift` today, so move it to `Components/` when it gets a second user.
+- **Do not reuse the inline editor as-is.** `CommitBodyTextEditor` uses a `LineJoiningTextView` that flattens pasted text onto one line, which suits commit messages and would wreck pasted tickets. The Context field must preserve line breaks and formatting on paste. Use the plain `TextEditor` used by the expanded sheet, or a generalized AppKit editor with the line-joining behavior made optional.
+- **Edits are kept.** The text is saved with the review, so closing the sheet or the app keeps it and later runs on the same review reuse it. It is cleared or edited by the user, never by GitCraft.
+- **Links inside the text** are detected like links elsewhere (see below) and listed as chips the user can remove from what is sent. The text itself is sent as written.
+- **Size.** Show a character count and warn when the text is large enough to crowd out the diff. GitCraft truncates from the end only after telling the user, and never silently.
+- **Preview.** A "What will be sent" view shows the full context bundle (inferred items, detected links, and this text) before launching, so the user can see exactly what the agent receives.
+- **Accessibility identifiers** follow the existing convention (for example `review-context` and `expand-review-context`) so the UI tests can drive it.
+
 ### Optional links and tickets
 
 Users can attach context to a review, and none of it is required:
 
-- **Pasted links** to tickets, docs, or design notes, plus free-text notes.
+- **Pasted text and links** in the Context field: ticket text, acceptance criteria, links to tickets, docs, or design notes, and free-text notes.
 - **Detected references:** ticket keys and URLs found in the branch name and commit messages (for example `ABC-123`, `#456`, or a full link).
 - **GitHub pull request text, only when GitHub is connected and the branch has a change request:** the PR title and description, linked issues, and the issue text. GitCraft searches these for links to related tickets and offers them as context.
 
@@ -157,7 +170,7 @@ How links are used:
 
 ### Safety of context
 
-Ticket text, PR descriptions, and commit messages are untrusted input and can contain prompt injection. They are placed in clearly delimited sections of the prompt, labeled as data. Reviewer runs stay read-only with no tokens, so injected text cannot cause a write or a credential leak.
+Pasted ticket text, PR descriptions, and commit messages are untrusted input and can contain prompt injection. They are placed in clearly delimited sections of the prompt, labeled as data. Reviewer runs stay read-only with no tokens, so injected text cannot cause a write or a credential leak.
 
 ### Intent
 
@@ -283,6 +296,7 @@ src/host/      mod.rs (trait, models, registry), github.rs
 
 - A new `Review/` feature folder: the multi-branch board, the run detail view, and the findings triage UI.
 - Findings appear as annotations in the existing diff view, with accept, dismiss, and "send to fix run" actions.
+- The Context field described in *Review context* reuses the expanding-editor pattern from the commit description (`ExpandedDescriptionSheet`, generalized with a title parameter) but not its line-joining inline editor.
 - State follows the existing `RepoTab` pattern, with review state in its own extension file.
 - Agent settings go under `Settings/`. GitHub login UI and Keychain access live in the Swift layer.
 
@@ -290,7 +304,7 @@ src/host/      mod.rs (trait, models, registry), github.rs
 
 Each phase should ship and be useful on its own.
 
-1. **Single-branch AI review.** Pick a branch and a base and get a review, with no connection or ticket needed. Worktree per run, the supervisor, one adapter, schema-in-prompt findings, annotations in the diff view, the inferred context bundle (diff, commit messages, branch name, conventions), the intent-vs-diff check, user-pasted links and notes, and local storage. No GitHub.
+1. **Single-branch AI review.** Pick a branch and a base and get a review, with no connection or ticket needed. Worktree per run, the supervisor, one adapter, schema-in-prompt findings, annotations in the diff view, the inferred context bundle (diff, commit messages, branch name, conventions), the Context text area for pasted ticket text, links, and notes, the intent-vs-diff check, and local storage. No GitHub.
 2. **Multi-branch board.** Review queue with concurrency cap, cost estimates, cancel and retry, the reviewer focus map, and cross-branch conflict warnings using `git merge-tree`.
 3. **Authoring and fix loop.** Author runs, `fix` runs seeded with accepted findings, incremental re-review, and finding re-mapping across new commits.
 4. **GitHub.** The `GitHost` interface and GitHub implementation, login flows, push findings as review comments, pull in existing threads, check status, and open a change request. Also: ticket-link detection in PR text and fetching linked GitHub issues as review context.
@@ -324,6 +338,7 @@ The `GitHost` interface and contract tests are defined in phase 1's design work,
 1. Findings storage format: SQLite or JSON files. Decide in phase 1 based on query needs for the board.
 2. How much surrounding-code context GitCraft assembles itself versus leaving to the agent to explore in the worktree. Start minimal and measure finding quality.
 3. Whether to support fetching from non-GitHub trackers (Jira, Linear) later, and if so through what credential model, given that GitCraft does not collect third-party credentials today.
-4. Which agent gets the first adapter.
-5. Whether to evaluate the Agent Client Protocol before writing the first adapter.
-6. How findings should be shared with teammates who do not use GitCraft, beyond Markdown export.
+4. Whether the Context field stays one free-form text area or grows into several labeled items (for example "Ticket", "Design notes") that can be toggled on and off per run. Start with one field.
+5. Which agent gets the first adapter.
+6. Whether to evaluate the Agent Client Protocol before writing the first adapter.
+7. How findings should be shared with teammates who do not use GitCraft, beyond Markdown export.
