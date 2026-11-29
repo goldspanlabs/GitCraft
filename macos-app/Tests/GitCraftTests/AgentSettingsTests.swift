@@ -1,3 +1,4 @@
+import Security
 import XCTest
 @testable import GitCraft
 
@@ -126,6 +127,49 @@ final class AgentSettingsTests: XCTestCase {
         XCTAssertFalse(keychain.hasSecret(profileID: "p1", name: "KEY"))
         XCTAssertNil(try keychain.secret(profileID: "p1", name: "KEY"))
         XCTAssertTrue(keychain.hasSecret(profileID: "p10", name: "KEY"))
+    }
+
+    func testASaveThatFailsKeepsTheSecretThatWasThere() throws {
+        var keychain = AgentKeychain(service: "GitCraft.tests.\(UUID().uuidString)")
+        do {
+            try keychain.setSecret("sk-test-value", profileID: "p1", name: "KEY")
+        } catch {
+            throw XCTSkip("No Keychain to write to: \(error.localizedDescription)")
+        }
+        let working = keychain
+        defer { try? working.removeSecrets(profileID: "p1") }
+
+        keychain.addItem = { _ in errSecNotAvailable }
+        XCTAssertThrowsError(try keychain.setSecret("sk-test-other", profileID: "p1", name: "KEY"))
+
+        XCTAssertTrue(working.hasSecret(profileID: "p1", name: "KEY"))
+        XCTAssertEqual(try working.secret(profileID: "p1", name: "KEY"), "sk-test-value")
+    }
+
+    func testASaveThatCannotMoveTheNewItemIntoPlaceStillKeepsIt() throws {
+        var keychain = AgentKeychain(service: "GitCraft.tests.\(UUID().uuidString)")
+        do {
+            try keychain.setSecret("sk-test-value", profileID: "p1", name: "KEY")
+        } catch {
+            throw XCTSkip("No Keychain to write to: \(error.localizedDescription)")
+        }
+        let working = keychain
+        defer { try? working.removeSecrets(profileID: "p1") }
+
+        keychain.updateItem = { _, _ in errSecNotAvailable }
+        try keychain.setSecret("sk-test-other", profileID: "p1", name: "KEY")
+        XCTAssertTrue(working.hasSecret(profileID: "p1", name: "KEY"))
+        XCTAssertEqual(try working.secret(profileID: "p1", name: "KEY"), "sk-test-other")
+
+        // The value left pending survives a further save that fails.
+        keychain = working
+        keychain.addItem = { _ in errSecNotAvailable }
+        XCTAssertThrowsError(try keychain.setSecret("sk-test-third", profileID: "p1", name: "KEY"))
+        XCTAssertEqual(try working.secret(profileID: "p1", name: "KEY"), "sk-test-other")
+
+        // And removing the secret leaves nothing behind.
+        try working.setSecret("", profileID: "p1", name: "KEY")
+        XCTAssertFalse(working.hasSecret(profileID: "p1", name: "KEY"))
     }
 
     func testAskingWhetherASecretIsSavedDoesNotNeedItsValue() throws {

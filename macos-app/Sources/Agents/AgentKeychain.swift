@@ -29,8 +29,16 @@ struct AgentKeychainError: Error, LocalizedError {
 /// to that list, so after an update the first read asks the person for permission.
 struct AgentKeychain: AgentSecretStore {
     var service = "GitCraft.agent-secrets"
+    /// How an item is added. Replaced by tests, to make a save fail.
+    var addItem: (CFDictionary) -> OSStatus = { SecItemAdd($0, nil) }
+    /// How an item's attributes are changed. Replaced by tests in the same way.
+    var updateItem: (CFDictionary, CFDictionary) -> OSStatus = { SecItemUpdate($0, $1) }
 
     private func account(_ profileID: String, _ name: String) -> String { "\(profileID)/\(name)" }
+
+    /// Where a new value waits while it replaces an old one. `#` cannot be part of a variable
+    /// name, so no variable has this account.
+    private func pendingAccount(_ account: String) -> String { account + "#new" }
 
     private func query(_ account: String) -> [String: Any] {
         [
@@ -41,7 +49,12 @@ struct AgentKeychain: AgentSecretStore {
     }
 
     func secret(profileID: String, name: String) throws -> String? {
-        var request = query(account(profileID, name))
+        let account = account(profileID, name)
+        return try read(account) ?? read(pendingAccount(account))
+    }
+
+    private func read(_ account: String) throws -> String? {
+        var request = query(account)
         request[kSecReturnData as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
@@ -53,25 +66,60 @@ struct AgentKeychain: AgentSecretStore {
     }
 
     func hasSecret(profileID: String, name: String) -> Bool {
+        let account = account(profileID, name)
+        return exists(account) || exists(pendingAccount(account))
+    }
+
+    private func exists(_ account: String) -> Bool {
         // Attributes only, no data: this finds the item without reading the secret.
-        var request = query(account(profileID, name))
+        var request = query(account)
         request[kSecReturnAttributes as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
         return SecItemCopyMatching(request as CFDictionary, nil) == errSecSuccess
     }
 
-    /// Saving replaces the item rather than updating it. An update keeps the old list of apps
-    /// that may read the item, so a key saved again after an app update would still not be
+    /// Saving replaces the item rather than updating its value. An update keeps the old list of
+    /// apps that may read the item, so a key saved again after an app update would still not be
     /// readable without asking.
+    ///
+    /// The new item is added under a pending account before the old one is deleted, so a save
+    /// that fails leaves the old value, and there is no moment with neither.
     func setSecret(_ value: String?, profileID: String, name: String) throws {
-        let base = query(account(profileID, name))
-        let deleted = SecItemDelete(base as CFDictionary)
-        if deleted != errSecSuccess && deleted != errSecItemNotFound { throw AgentKeychainError(status: deleted) }
-        guard let value, !value.isEmpty else { return }
-        var add = base
+        let account = account(profileID, name)
+        let pending = pendingAccount(account)
+        guard let value, !value.isEmpty else {
+            try delete(pending)
+            try delete(account)
+            return
+        }
+        // A pending item beside the real one was left by a save that did not finish. On its
+        // own it is the saved value, and is moved into place before it is replaced.
+        if exists(pending) {
+            if exists(account) { try delete(pending) } else { try rename(pending, to: account) }
+        }
+        var add = query(pending)
         add[kSecValueData as String] = Data(value.utf8)
-        let added = SecItemAdd(add as CFDictionary, nil)
+        let added = addItem(add as CFDictionary)
         if added != errSecSuccess { throw AgentKeychainError(status: added) }
+        do {
+            try delete(account)
+        } catch {
+            try? delete(pending)
+            throw error
+        }
+        // If this fails the new value stays under the pending account, where it is still read.
+        try? rename(pending, to: account)
+    }
+
+    private func delete(_ account: String) throws {
+        let status = SecItemDelete(query(account) as CFDictionary)
+        if status != errSecSuccess && status != errSecItemNotFound { throw AgentKeychainError(status: status) }
+    }
+
+    private func rename(_ account: String, to newAccount: String) throws {
+        let change = [kSecAttrAccount as String: newAccount]
+        let status = updateItem(query(account) as CFDictionary, change as CFDictionary)
+        if status != errSecSuccess { throw AgentKeychainError(status: status) }
     }
 
     func removeSecrets(profileID: String) throws {
@@ -92,8 +140,7 @@ struct AgentKeychain: AgentSecretStore {
             guard let account = row[kSecAttrAccount as String] as? String,
                   account.hasPrefix(profileID + "/")
             else { continue }
-            let status = SecItemDelete(query(account) as CFDictionary)
-            if status != errSecSuccess && status != errSecItemNotFound { throw AgentKeychainError(status: status) }
+            try delete(account)
         }
     }
 }

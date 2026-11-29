@@ -469,7 +469,7 @@ Every command was run with the environment the app builds (empty, plus the base 
 - Save, read, replace, `hasSecret`, delete and removing a profile work.
 - The items go to the file-based login Keychain, which **ignores** `kSecAttrAccessible`. The attribute `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` was removed. The newer data protection Keychain needs an entitlement that an ad-hoc signed app cannot have.
 - After the program is replaced by a new build at the same path: `hasSecret` is still true without a prompt, reading needs the person's permission, and deleting works. **So each app update asks once per saved secret on first use.** If access is refused the run stops with an error naming the variable, and the agent is not started.
-- **Fixed:** saving again with an update kept the old permission list, so the new build still could not read what it had just saved. Saving now deletes and adds.
+- **Fixed:** saving again with an update kept the old permission list, so the new build still could not read what it had just saved. Saving now adds the new item under a pending account (`<profile id>/<variable>#new`), deletes the old one, and renames the new one into place, so a save that fails keeps the old value.
 - Deleting an item from a copy of the program at a **different path** failed with `errSecInvalidOwnerEdit` ("Invalid attempt to change the owner of this item"). GitCraft then keeps the variable and shows the error. If this happens after moving the app, the item can be removed in Keychain Access (service `GitCraft.agent-secrets`).
 - Not checked: the wording of the real permission prompt, and the delete case with prompts allowed.
 
