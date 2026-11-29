@@ -743,13 +743,13 @@ fn an_invalid_request_is_refused_at_once_and_leaves_nothing_behind() {
     let mut empty = request(&script, "go");
     empty.prompt = " ".into();
     assert_eq!(
-        supervisor.start_run(empty).unwrap_err(),
+        supervisor.start_checked(empty).unwrap_err(),
         AgentError::EmptyPrompt
     );
     let mut bad_env = request(&script, "go");
     bad_env.profile_env = vec![var("GITHUB_TOKEN", "x")];
     assert!(matches!(
-        supervisor.start_run(bad_env).unwrap_err(),
+        supervisor.start_checked(bad_env).unwrap_err(),
         AgentError::EnvVarNotAllowed(_)
     ));
     assert!(supervisor.list_runs().is_empty());
@@ -830,7 +830,9 @@ fn shutdown_stops_every_run_and_refuses_new_ones() {
     );
     assert!(wait_until_gone(helper, 3), "the helper was left running");
     assert_eq!(
-        supervisor.start_run(request(&script, "go")).unwrap_err(),
+        supervisor
+            .start_checked(request(&script, "go"))
+            .unwrap_err(),
         AgentError::ShuttingDown
     );
     // A second shutdown is harmless.

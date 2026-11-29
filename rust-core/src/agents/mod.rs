@@ -15,6 +15,7 @@ pub mod adapters;
 mod discovery;
 mod env;
 mod error;
+pub mod interface;
 mod probe;
 mod quick;
 mod runner;

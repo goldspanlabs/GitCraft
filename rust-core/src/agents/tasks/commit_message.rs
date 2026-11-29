@@ -67,34 +67,47 @@ pub struct CommitMessageDraft {
 }
 
 /// A way of asking for the message. Custom prompts are kept by the app, not here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitMessagePreset {
-    pub id: &'static str,
-    pub title: &'static str,
-    pub instruction: &'static str,
+    pub id: String,
+    pub title: String,
+    pub instruction: String,
 }
 
-pub const PRESETS: [CommitMessagePreset; 3] = [
-    CommitMessagePreset {
-        id: "imperative",
-        title: "Short imperative subject",
-        instruction: "Write a Git commit message for the staged changes provided on standard input. Reply with JSON matching the schema: `summary` is a single line in the imperative mood with no trailing period, at most 72 characters. `description` is an optional explanation of why the change was made, wrapped at 72 characters, or an empty string if the summary is enough. Follow the style of the repository's recent commit subjects.",
-    },
-    CommitMessagePreset {
-        id: "conventional",
-        title: "Conventional Commits",
-        instruction: "Write a Git commit message for the staged changes provided on standard input, following the Conventional Commits format. Reply with JSON matching the schema: `summary` is a single line of the form `type(scope): description` (the scope is optional), in the imperative mood with no trailing period, at most 72 characters. `description` is an optional explanation of why the change was made, wrapped at 72 characters, or an empty string if the summary is enough.",
-    },
-    CommitMessagePreset {
-        id: "detailed",
-        title: "Subject and a longer explanation",
-        instruction: "Write a Git commit message for the staged changes provided on standard input. Reply with JSON matching the schema: `summary` is a single line in the imperative mood with no trailing period, at most 72 characters. `description` explains what changed and why, in short paragraphs wrapped at 72 characters. Follow the style of the repository's recent commit subjects.",
-    },
+/// (id, title, instruction) of each built-in preset.
+const PRESET_DEFS: [(&str, &str, &str); 3] = [
+    (
+        "imperative",
+        "Short imperative subject",
+        "Write a Git commit message for the staged changes provided on standard input. Reply with JSON matching the schema: `summary` is a single line in the imperative mood with no trailing period, at most 72 characters. `description` is an optional explanation of why the change was made, wrapped at 72 characters, or an empty string if the summary is enough. Follow the style of the repository's recent commit subjects.",
+    ),
+    (
+        "conventional",
+        "Conventional Commits",
+        "Write a Git commit message for the staged changes provided on standard input, following the Conventional Commits format. Reply with JSON matching the schema: `summary` is a single line of the form `type(scope): description` (the scope is optional), in the imperative mood with no trailing period, at most 72 characters. `description` is an optional explanation of why the change was made, wrapped at 72 characters, or an empty string if the summary is enough.",
+    ),
+    (
+        "detailed",
+        "Subject and a longer explanation",
+        "Write a Git commit message for the staged changes provided on standard input. Reply with JSON matching the schema: `summary` is a single line in the imperative mood with no trailing period, at most 72 characters. `description` explains what changed and why, in short paragraphs wrapped at 72 characters. Follow the style of the repository's recent commit subjects.",
+    ),
 ];
+
+/// The built-in presets, in the order they are offered.
+pub fn presets() -> Vec<CommitMessagePreset> {
+    PRESET_DEFS
+        .iter()
+        .map(|(id, title, instruction)| CommitMessagePreset {
+            id: (*id).to_owned(),
+            title: (*title).to_owned(),
+            instruction: (*instruction).to_owned(),
+        })
+        .collect()
+}
 
 /// The preset with this id.
 pub fn preset(id: &str) -> Option<CommitMessagePreset> {
-    PRESETS.iter().copied().find(|preset| preset.id == id)
+    presets().into_iter().find(|preset| preset.id == id)
 }
 
 /// Said after every instruction, whatever the preset or a custom prompt.
@@ -304,7 +317,7 @@ mod tests {
             AgentAdapter::ClaudeCode,
             Some("/usr/bin/claude".into()),
             &input(),
-            PRESETS[0].instruction,
+            &presets()[0].instruction,
             Some("sonnet".into()),
             None,
             vec![],
@@ -382,7 +395,7 @@ mod tests {
             .contains("Conventional Commits"));
         assert!(preset("detailed").is_some());
         assert!(preset("nope").is_none());
-        let ids: Vec<&str> = PRESETS.iter().map(|p| p.id).collect();
+        let ids: Vec<String> = presets().into_iter().map(|p| p.id).collect();
         assert_eq!(ids, ["imperative", "conventional", "detailed"]);
     }
 
