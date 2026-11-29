@@ -1,6 +1,8 @@
 mod common;
 
-use common::{commit_file, head, init_repo_with_commit, open, rev, run_git, write};
+use common::{
+    commit_file, head, init_repo_with_commit, open, rev, run_git, stage_index_only, write,
+};
 use gitcraft_core::{DropIntegration, ResetMode};
 
 fn fixture() -> (tempfile::TempDir, String) {
@@ -697,29 +699,51 @@ fn rebase_drop_protects_ignored_files_in_target_and_intermediate_local_trees() {
 fn ignored_path_comparisons_follow_unicode_aliases_on_the_actual_volume() {
     let incoming = "caf\u{e9}.txt";
     let local = "cafe\u{301}.txt";
-    let dir = init_repo_with_commit();
-    run_git(dir.path(), &["checkout", "-b", "feature"]);
-    let source = commit_file(dir.path(), incoming, "incoming\n", "unicode path");
-    run_git(dir.path(), &["checkout", "main"]);
-    write(dir.path(), ".git/info/exclude", &format!("{local}\n"));
-    write(dir.path(), local, "valuable local\n");
-    let aliases = dir.path().join(incoming).exists();
-    let session = open(dir.path());
-    let before = session.head_position().unwrap();
-    let result = session.integrate_drop(source, None, DropIntegration::Merge, before.clone());
-    if aliases {
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("Ignored local files"));
-        assert_eq!(session.head_position().unwrap(), before);
-    } else {
-        assert!(result.unwrap().is_some());
+    // On macOS, `true` (what `git init` sets) makes Git report the local file's composed
+    // name, and `false` its decomposed name on disk. Other platforms ignore the setting.
+    for precompose in ["true", "false"] {
+        let dir = init_repo_with_commit();
+        run_git(
+            dir.path(),
+            &["config", "core.precomposeunicode", precompose],
+        );
+        run_git(dir.path(), &["checkout", "-b", "feature"]);
+        let source = commit_file(dir.path(), incoming, "incoming\n", "unicode path");
+        run_git(dir.path(), &["checkout", "main"]);
+        // Both spellings, so Git treats the local file as ignored under either setting.
+        write(
+            dir.path(),
+            ".git/info/exclude",
+            &format!("{incoming}\n{local}\n"),
+        );
+        write(dir.path(), local, "valuable local\n");
+        // The file must be ignored, not merely untracked: untracked files are refused
+        // earlier, without reaching the ignored-path check this test is about.
+        assert_eq!(
+            run_git(
+                dir.path(),
+                &["status", "--porcelain", "--untracked-files=all"]
+            ),
+            ""
+        );
+        let aliases = dir.path().join(incoming).exists();
+        let session = open(dir.path());
+        let before = session.head_position().unwrap();
+        let result = session.integrate_drop(source, None, DropIntegration::Merge, before.clone());
+        if aliases {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("Ignored local files"));
+            assert_eq!(session.head_position().unwrap(), before);
+        } else {
+            assert!(result.unwrap().is_some());
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(local)).unwrap(),
+            "valuable local\n"
+        );
     }
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join(local)).unwrap(),
-        "valuable local\n"
-    );
 }
 
 #[test]
@@ -727,8 +751,13 @@ fn ignored_paths_with_non_utf8_names_are_protected() {
     use std::os::unix::ffi::OsStrExt;
     let dir = init_repo_with_commit();
     let name = std::ffi::OsStr::from_bytes(b"valuable-\xff.txt");
+    // APFS rejects names that are not UTF-8 (EILSEQ), so no such local file can exist
+    // there. `incoming_non_utf8_paths_do_not_bypass_ignored_protection` covers macOS.
+    match std::fs::write(dir.path().join(name), "incoming\n") {
+        Err(error) if cfg!(target_os = "macos") && error.raw_os_error() == Some(92) => return,
+        result => result.unwrap(),
+    }
     run_git(dir.path(), &["checkout", "-b", "feature"]);
-    std::fs::write(dir.path().join(name), "incoming\n").unwrap();
     run_git(dir.path(), &["add", "-A"]);
     run_git(dir.path(), &["commit", "-m", "non UTF-8 path"]);
     let source = head(dir.path());
@@ -747,6 +776,39 @@ fn ignored_paths_with_non_utf8_names_are_protected() {
         std::fs::read_to_string(dir.path().join(name)).unwrap(),
         "valuable local\n"
     );
+}
+
+#[test]
+fn incoming_non_utf8_paths_do_not_bypass_ignored_protection() {
+    for action in [
+        DropIntegration::Merge,
+        DropIntegration::Rebase,
+        DropIntegration::CherryPick,
+    ] {
+        let dir = init_repo_with_commit();
+        run_git(dir.path(), &["checkout", "-b", "feature"]);
+        // Built in the index, so this also runs where the filesystem rejects the name.
+        stage_index_only(dir.path(), b"cache/valuable-\xff.txt", "incoming\n");
+        run_git(dir.path(), &["commit", "-m", "non UTF-8 path"]);
+        let source = head(dir.path());
+        run_git(dir.path(), &["checkout", "-f", "main"]);
+        commit_file(dir.path(), "main.txt", "main\n", "diverge");
+        // An ignored file where the incoming tree needs a directory.
+        write(dir.path(), ".git/info/exclude", "cache\n");
+        write(dir.path(), "cache", "valuable local\n");
+        let session = open(dir.path());
+        let before = session.head_position().unwrap();
+        assert!(session
+            .integrate_drop(source, None, action, before.clone())
+            .unwrap_err()
+            .to_string()
+            .contains("Ignored local files"));
+        assert_eq!(session.head_position().unwrap(), before);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("cache")).unwrap(),
+            "valuable local\n"
+        );
+    }
 }
 
 #[test]
