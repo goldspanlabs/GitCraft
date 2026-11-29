@@ -67,7 +67,7 @@ final class DiscardAllTests: XCTestCase {
         try discardItem(tab).action()
 
         let confirmation = try XCTUnwrap(tab.pendingConfirmation)
-        guard case .discardAll(fileCount: 2) = confirmation else { return XCTFail("got \(confirmation)") }
+        guard case .discardAll(fileCount: 2, folderCount: 0) = confirmation else { return XCTFail("got \(confirmation)") }
         XCTAssertEqual(confirmation.title, "Discard all changes?")
         XCTAssertEqual(confirmation.confirmLabel, "Discard All")
         XCTAssertEqual(
@@ -78,9 +78,33 @@ final class DiscardAllTests: XCTestCase {
         XCTAssertTrue(exists("notes.txt"))
     }
 
+    /// Git lists an untracked folder as one entry however much it holds, so it isn't "a file".
+    func testDialogDoesNotCountAnUntrackedFolderAsOneFile() async throws {
+        try makeTestRepository(at: repo)
+        try write("edited\n", to: "README.md")
+        try write("one\n", to: "folder/one.txt")
+        try write("two\n", to: "folder/deep/two.txt")
+        let tab = try await openTab(changes: 2)
+        defer { tab.stopWatcher() }
+
+        try discardItem(tab).action()
+
+        XCTAssertEqual(
+            try XCTUnwrap(tab.pendingConfirmation).message,
+            "This discards all staged and unstaged changes and deletes untracked files. Affected: 1 file and 1 untracked folder with everything in it. Ignored files are kept. Discarded changes can't be recovered from GitCraft."
+        )
+    }
+
+    func testDialogMessageNamesOnlyFoldersWhenNoFilesChanged() {
+        XCTAssertTrue(
+            RepoTab.DestructiveAction.discardAll(fileCount: 0, folderCount: 2).message
+                .contains("Affected: 2 untracked folders with everything in them. ")
+        )
+    }
+
     func testDialogMessageUsesTheSingularForOneFile() {
         XCTAssertTrue(
-            RepoTab.DestructiveAction.discardAll(fileCount: 1).message
+            RepoTab.DestructiveAction.discardAll(fileCount: 1, folderCount: 0).message
                 .hasPrefix("This discards all staged and unstaged changes in 1 file ")
         )
     }

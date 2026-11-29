@@ -73,7 +73,11 @@ extension RepoTab {
         workingTreeCompareMenu + [
             .separator,
             .item("Discard All Changes…", enabled: canDiscardAll) { [self] in
-                pendingConfirmation = .discardAll(fileCount: totalChangesCount)
+                // Git lists an untracked folder as a single path ending in "/".
+                let folders = Set(unstagedFiles.map(\.path).filter { $0.hasSuffix("/") }).count
+                pendingConfirmation = .discardAll(
+                    fileCount: totalChangesCount - folders, folderCount: folders
+                )
             },
         ]
     }

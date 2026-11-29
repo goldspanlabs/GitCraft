@@ -56,7 +56,7 @@ extension RepoTab {
 
     enum DestructiveAction: Identifiable {
         case discardFile(path: String)
-        case discardAll(fileCount: Int)
+        case discardAll(fileCount: Int, folderCount: Int)
         case deleteBranch(name: String, force: Bool)
         case forceDeleteBranch(name: String)
         case deleteRemoteBranch(name: String)
@@ -119,9 +119,17 @@ extension RepoTab {
             switch self {
             case .discardFile:
                 return "This will permanently revert your uncommitted changes to this file."
-            case let .discardAll(fileCount):
+            case let .discardAll(fileCount, folderCount):
                 let files = fileCount == 1 ? "1 file" : "\(fileCount) files"
-                return "This discards all staged and unstaged changes in \(files) and deletes untracked files. Ignored files are kept. Discarded changes can't be recovered from GitCraft."
+                let kept = "Ignored files are kept. Discarded changes can't be recovered from GitCraft."
+                guard folderCount > 0 else {
+                    return "This discards all staged and unstaged changes in \(files) and deletes untracked files. \(kept)"
+                }
+                let folders = folderCount == 1
+                    ? "1 untracked folder with everything in it"
+                    : "\(folderCount) untracked folders with everything in them"
+                let affected = fileCount == 0 ? folders : "\(files) and \(folders)"
+                return "This discards all staged and unstaged changes and deletes untracked files. Affected: \(affected). \(kept)"
             case .deleteBranch:
                 return "This will delete the local branch reference."
             case .forceDeleteBranch:
