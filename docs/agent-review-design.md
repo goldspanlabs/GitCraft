@@ -666,6 +666,67 @@ Credential rules:
 
 ## Architecture
 
+### Layers
+
+There are two stacks, the Rust core and the Swift app, joined by the UniFFI interface. Each layer calls only the layers beneath it.
+
+```
+┌───────────────────────────────────────────────────────────────────────┐
+│ 8  UI                                                                 │
+│    Agents pane · Generate button · Review tab · Conductor · menus     │
+├───────────────────────────────────────────────────────────────────────┤
+│ 7  App state (Swift)                                                  │
+│    AgentModel (app-level) · RepoTab+CommitMessage · review store      │
+├───────────────────────────────────────────────────────────────────────┤
+│ 6  Platform services (Swift)                                          │
+│    Keychain · agents.json · UserDefaults · notifications              │
+╞═══════════════════════════ UniFFI (UDL) ══════════════════════════════╡
+│ 5  Git host (GitHub)            phase 6    ← only posts/syncs reviews │
+├───────────────────────────────────────────────────────────────────────┤
+│ 4  Review domain                phase 2+                              │
+│    reviews · comments · conversation · lifecycle · storage · summaries│
+├───────────────────────────────────────────────────────────────────────┤
+│ 3  Tasks                                                              │
+│    commit_message (phase 1) · review (phase 2)                        │
+├──────────────────────────────┬────────────────────────────────────────┤
+│ 2  Agent runtime             │ 1  Git layer (exists today)            │
+│    adapters · discovery ·    │    RepoSession · graph · diff · ops ·  │
+│    status · supervisor ·     │    worktrees · watcher                 │
+│    runner · env              │                                        │
+├──────────────────────────────┴────────────────────────────────────────┤
+│ 0  Foundation: process helpers (git_cli), validation, errors, paths   │
+└───────────────────────────────────────────────────────────────────────┘
+```
+
+| Layer | Owns | Depends on | Must not know about |
+|---|---|---|---|
+| **0 Foundation** | Spawning and timeouts for processes, input validation, the error type, the shared `PATH` helper | Standard library | Everything above |
+| **1 Git** | Repository access: history, diffs, branches, worktrees, status, file watching | 0 | Agents, reviews, hosts |
+| **2 Agent runtime** | Finding agent CLIs, checking sign-in, building the child environment, the queue, process groups, timeouts, the event log, per-agent adapters | 0 | Repositories, tasks, UI |
+| **3 Tasks** | What a run is for: how to build its input, its prompt and output schema, how to parse its result | 1 (to read the repository), 2 (to run it) | UI, storage, hosts |
+| **4 Review domain** | Reviews, comments, the conversation, lifecycle rules, diff snapshots, summary queries | 3, and 1 (worktrees, diff snapshots) | Any specific agent, any specific host |
+| **5 Git host** | Posting and syncing comments with GitHub | The data types of 4 | Agents, tasks |
+| **6 Platform services** | Keychain secrets, the settings file, preferences, macOS notifications | The operating system only | Core internals |
+| **7 App state** | Observable state, polling the core for run events, wiring user actions to calls | 6, the UniFFI interface | Process details, adapters |
+| **8 UI** | Views and menus | 7 | The core directly |
+
+**Rules that follow from this:**
+
+- **The agent runtime is repository-free.** It knows nothing about Git or repositories, only "run this agent with this request". That is why runs survive switching tabs and why the Conductor can list every run from one place.
+- **Tasks are the only place repositories and agents meet.** Task code reads staged or branch changes from layer 1, builds a run request, hands it to layer 2, and parses the result.
+- **Agents never reach the host layer.** Posting to GitHub happens in layer 5, driven by the user. This is how "the agent never posts anything" is enforced by structure and not only by policy.
+- **Secrets cross the boundary in one direction.** Swift (layer 6) reads them from the Keychain and passes them in each request. The core uses them for one run and never stores them.
+- **Swift never runs git or agents itself.** Everything goes through the core, as `AGENTS.md` requires.
+- **Only layers 6 to 8 need macOS.** Layers 0 to 5 are Rust and testable on Linux, with fake agent scripts standing in for layer 2's real agents.
+
+**Example, pressing Generate for a commit message:** the button (8) calls `RepoTab.generateCommitMessage()` (7), which reads the selected profile from `AgentModel` and its secrets from the Keychain (6). The core builds the filtered staged patch (1), the task layer turns it into a run request (3), and the supervisor queues and runs it in its own process group (2). Swift polls the event log (7) until the run ends, the task layer parses the result into a summary and description (3), and the composer fields are filled after asking about existing text (8).
+
+**How later phases add layers:**
+
+- **Phase 2** adds layer 4 and the `review` task in layer 3. Layers 1 and 2 are reused unchanged, and run worktrees reuse existing layer 1 code.
+- **Phase 4 (Conductor)** is a new view in layer 8 over layer 4's summary queries and layer 2's run list, which is why earlier phases carry the Conductor requirements.
+- **Phase 6 (GitHub)** adds layer 5. Nothing below it changes.
+
 ### Rust core (`rust-core/`)
 
 New modules, alongside the existing `ops/` and `graph/`:
