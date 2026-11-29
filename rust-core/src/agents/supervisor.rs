@@ -218,7 +218,14 @@ fn run_thread(shared: Arc<Shared>, id: String) {
     };
 
     if cancel.load(Ordering::Acquire) {
-        finish(&shared, &id, &redactor, Outcome::Cancelled, String::new());
+        finish(
+            &shared,
+            &id,
+            &redactor,
+            &cancel,
+            Outcome::Cancelled,
+            String::new(),
+        );
         return;
     }
     let sink: Arc<dyn RunSink> = Arc::new(RunHandle {
@@ -245,27 +252,35 @@ fn run_thread(shared: Arc<Shared>, id: String) {
                 Ok(ended) => {
                     let mut ended = ended;
                     let stderr = std::mem::take(&mut ended.stderr_tail);
-                    // A cancel that came in while the run was ending is honoured: the user
-                    // asked for no result, so none is reported.
-                    let outcome = match ended.outcome {
-                        Outcome::Succeeded(_) if cancel.load(Ordering::Acquire) => {
-                            Outcome::Cancelled
-                        }
-                        other => other,
-                    };
-                    finish(&shared, &id, &redactor, outcome, stderr);
+                    finish(&shared, &id, &redactor, &cancel, ended.outcome, stderr);
                     return;
                 }
                 Err(_) => Outcome::Failed("An internal error stopped the run.".to_owned()),
             }
         }
     };
-    finish(&shared, &id, &redactor, ended, String::new());
+    finish(&shared, &id, &redactor, &cancel, ended, String::new());
 }
 
 /// Records how a run ended, and starts the next queued run.
-fn finish(shared: &Arc<Shared>, id: &str, redactor: &Redactor, outcome: Outcome, stderr: String) {
+///
+/// A cancel that came in while the run was ending is honoured: the user asked for no result,
+/// so none is reported. The flag is read while the state lock is held. A cancel sets it under
+/// the same lock, so it either arrives before this point and is seen here, or after the run
+/// has been recorded as finished and then does nothing.
+fn finish(
+    shared: &Arc<Shared>,
+    id: &str,
+    redactor: &Redactor,
+    cancel: &AtomicBool,
+    outcome: Outcome,
+    stderr: String,
+) {
     let mut state = shared.lock();
+    let outcome = match outcome {
+        Outcome::Succeeded(_) if cancel.load(Ordering::Acquire) => Outcome::Cancelled,
+        other => other,
+    };
     let limits = &shared.limits;
     if let Some(run) = state.runs.get_mut(id) {
         run.snapshot.finished_at_ms = Some(now_ms());
