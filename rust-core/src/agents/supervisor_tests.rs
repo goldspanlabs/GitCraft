@@ -28,6 +28,9 @@ impl Adapter for FakeAdapter {
         if request.prompt == "BUILD-ERROR" {
             return Err("The command could not be built.".to_owned());
         }
+        if request.prompt == "SLOW-BUILD" {
+            thread::sleep(Duration::from_millis(500));
+        }
         Ok(CommandSpec {
             program: PathBuf::from(request.binary_path.clone().unwrap()),
             args: vec![OsString::from(&request.prompt)],
@@ -37,6 +40,9 @@ impl Adapter for FakeAdapter {
     }
 
     fn parse_line(&self, line: &str) -> Vec<LineEvent> {
+        if line.starts_with("PANIC-LINE") {
+            panic!("a bug in the adapter while reading a line");
+        }
         if let Some(text) = line.strip_prefix("ACTIVITY: ") {
             return vec![LineEvent::Activity(text.to_owned())];
         }
@@ -853,4 +859,215 @@ fn debug_output_shows_counts_and_never_the_runs() {
     assert!(!printed.contains("sk-secret-value-2"));
     assert!(!printed.contains("private diff"));
     assert!(!printed.contains("ghp_from_the_app"), "{printed}");
+}
+
+#[test]
+fn output_over_the_limit_never_passes_a_cut_line_to_the_adapter() {
+    let dir = tempfile::tempdir().unwrap();
+    // One whole line and the start of another, then a burst that goes over the limit. The
+    // start of the second line must not be treated as a line when the output is cut off.
+    let script = write_script(
+        dir.path(),
+        "agent",
+        "printf 'ACTIVITY: ok\\nACTIVITY: sk-secret-va'\nsleep 0.3\nhead -c 5000 /dev/zero | tr '\\0' x\necho\nsleep 30",
+    );
+    let supervisor = supervisor_with(
+        1,
+        SupervisorLimits {
+            stdout_cap: 200,
+            ..fast_limits()
+        },
+    );
+    let mut r = request(&script, "go");
+    r.secret_env = vec![var("ANTHROPIC_API_KEY", "sk-secret-value-1")];
+    let id = supervisor.start_run(r).unwrap();
+    let snapshot = wait_finished(&supervisor, &id);
+    assert_eq!(snapshot.state, RunState::Failed);
+    assert!(snapshot.error.unwrap().contains("too much output"));
+    let events = supervisor.poll_events(&id, 0);
+    assert!(events
+        .iter()
+        .any(|e| e.kind == RunEventKind::Activity && e.text == "ok"));
+    assert!(
+        events.iter().all(|e| !e.text.contains("sk-secret-va")),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn the_start_of_a_secret_cut_off_from_standard_error_is_not_returned() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = "sk-0123456789abcdefghijklmnopqrst";
+    assert_eq!(secret.len(), 33);
+    // Followed by enough spaces that the end of standard error keeps only part of the secret,
+    // and trimming the spaces afterwards would leave that part looking like ordinary text.
+    let script = write_script(
+        dir.path(),
+        "agent",
+        &format!("printf '%s' '{secret}' >&2\nhead -c 65510 /dev/zero | tr '\\0' ' ' >&2\nexit 1"),
+    );
+    let supervisor = supervisor(1);
+    let mut r = request(&script, "go");
+    r.secret_env = vec![var("ANTHROPIC_API_KEY", secret)];
+    let id = supervisor.start_run(r).unwrap();
+    let snapshot = wait_finished(&supervisor, &id);
+    assert_eq!(snapshot.state, RunState::Failed);
+    let shown = snapshot.stderr_tail.unwrap_or_default();
+    assert!(!shown.contains(&secret[15..]), "{shown:?}");
+    assert!(!shown.contains("0123456789"), "{shown:?}");
+}
+
+#[test]
+fn a_bug_in_the_adapter_while_reading_output_fails_the_run_and_stops_the_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("agent.pid");
+    let script = write_script(
+        dir.path(),
+        "agent",
+        &format!(
+            "echo $$ > {}\necho 'PANIC-LINE'\nsleep 30",
+            pid_file.display()
+        ),
+    );
+    let supervisor = supervisor(1);
+    let started = Instant::now();
+    let id = supervisor.start_run(request(&script, "go")).unwrap();
+    let snapshot = wait_finished(&supervisor, &id);
+    assert_eq!(snapshot.state, RunState::Failed);
+    assert!(snapshot.error.unwrap().contains("internal error"));
+    assert!(started.elapsed() < Duration::from_secs(8));
+    assert!(wait_until_gone(read_pid(&pid_file), 3));
+
+    // An agent that finishes at once with an answer must not be reported as a success either.
+    let quick = write_script(dir.path(), "quick", "echo 'PANIC-LINE'\necho 'RESULT: ok'");
+    let id = supervisor.start_run(request(&quick, "go")).unwrap();
+    let snapshot = wait_finished(&supervisor, &id);
+    assert_eq!(snapshot.state, RunState::Failed);
+    assert_eq!(snapshot.result_text, None);
+
+    // And the supervisor still works.
+    let fine = write_script(dir.path(), "fine", "echo 'RESULT: fine'");
+    let id = supervisor.start_run(request(&fine, "go")).unwrap();
+    assert_eq!(wait_finished(&supervisor, &id).state, RunState::Succeeded);
+}
+
+#[test]
+fn something_left_holding_the_agents_input_cannot_hang_the_run() {
+    if std::process::Command::new("perl")
+        .arg("-e")
+        .arg("1")
+        .status()
+        .is_err()
+    {
+        return; // needs perl to leave a helper in another process group
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("helper.pid");
+    // The agent hands its input to a helper that leaves the agent's process group and never
+    // reads it, waits long enough for the helper to have left, then finishes without reading
+    // the input either. The input is larger than a pipe
+    // holds, so writing it can only finish if the writer can be stopped.
+    let script = write_script(
+        dir.path(),
+        "agent",
+        &format!(
+            "exec 3<&0\nperl -MPOSIX -e 'POSIX::setsid(); exec \"sleep\", \"30\"' <&3 >/dev/null 2>&1 &\necho $! > {}\nsleep 0.5\necho 'RESULT: done'",
+            pid_file.display()
+        ),
+    );
+    let supervisor = supervisor(1);
+    let mut r = request(&script, "go");
+    r.stdin_text = "x".repeat(1_900_000);
+    let started = Instant::now();
+    let id = supervisor.start_run(r).unwrap();
+    let snapshot = wait_finished(&supervisor, &id);
+    let elapsed = started.elapsed();
+    // Clean up the helper this test deliberately left running.
+    let helper = read_pid(&pid_file);
+    unsafe {
+        libc::kill(helper as libc::pid_t, libc::SIGKILL);
+    }
+    assert_eq!(snapshot.state, RunState::Succeeded);
+    assert!(elapsed < Duration::from_secs(10), "took {elapsed:?}");
+
+    // Shutting down does not hang on it either.
+    let started = Instant::now();
+    supervisor.shutdown();
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn output_over_the_limit_fails_the_run_even_when_the_agent_exits_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(
+        dir.path(),
+        "agent",
+        "head -c 300000 /dev/zero | tr '\\0' x\necho\necho 'RESULT: ok'",
+    );
+    let supervisor = supervisor_with(
+        2,
+        SupervisorLimits {
+            stdout_cap: 100_000,
+            ..fast_limits()
+        },
+    );
+    for _ in 0..10 {
+        let id = supervisor.start_run(request(&script, "go")).unwrap();
+        let snapshot = wait_finished(&supervisor, &id);
+        assert_eq!(snapshot.state, RunState::Failed, "{snapshot:?}");
+        assert!(snapshot.error.unwrap().contains("too much output"));
+        assert_eq!(snapshot.result_text, None);
+    }
+}
+
+#[test]
+fn a_cancel_while_the_command_is_being_prepared_does_not_start_the_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("started");
+    let script = write_script(
+        dir.path(),
+        "agent",
+        &format!("touch {}\necho 'RESULT: ok'", marker.display()),
+    );
+    let supervisor = supervisor(1);
+    let id = supervisor
+        .start_run(request(&script, "SLOW-BUILD"))
+        .unwrap();
+    // The run is marked as running while its command is still being built.
+    wait_running(&supervisor, &id);
+    supervisor.cancel(&id);
+    let snapshot = wait_finished(&supervisor, &id);
+    assert_eq!(snapshot.state, RunState::Cancelled);
+    // The agent was never started, not started and stopped at once.
+    let events = supervisor.poll_events(&id, 0);
+    assert!(
+        events.iter().all(|e| e.text != "Started the agent"),
+        "{events:?}"
+    );
+    thread::sleep(Duration::from_millis(300));
+    assert!(!marker.exists(), "the agent was started after the cancel");
+}
+
+#[test]
+fn runs_cancelled_while_queued_count_toward_the_retention_limit_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let long = write_script(dir.path(), "long", "sleep 60");
+    let supervisor = supervisor_with(
+        1,
+        SupervisorLimits {
+            max_retained_runs: 3,
+            ..fast_limits()
+        },
+    );
+    let running = supervisor.start_run(request(&long, "go")).unwrap();
+    wait_running(&supervisor, &running);
+    // With the only place taken, nothing finishes to trigger a clean-up by itself.
+    for _ in 0..12 {
+        let id = supervisor.start_run(request(&long, "go")).unwrap();
+        supervisor.cancel(&id);
+    }
+    let kept = supervisor.list_runs();
+    assert!(kept.len() <= 4, "{} runs kept", kept.len());
+    assert!(kept.iter().any(|s| s.run_id == running));
+    supervisor.cancel(&running);
 }

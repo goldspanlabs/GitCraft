@@ -294,13 +294,18 @@ fn finish(shared: &Arc<Shared>, id: &str, redactor: &Redactor, outcome: Outcome,
         state.finished.push_back(id.to_owned());
     }
     state.running = state.running.saturating_sub(1);
+    prune_finished(&mut state, limits);
+    dispatch(shared, &mut state);
+}
+
+/// Drops the oldest finished runs beyond the limit on how many are kept.
+fn prune_finished(state: &mut State, limits: &SupervisorLimits) {
     while state.finished.len() > limits.max_retained_runs {
         if let Some(old) = state.finished.pop_front() {
             state.runs.remove(&old);
             state.order.retain(|known| *known != old);
         }
     }
-    dispatch(shared, &mut state);
 }
 
 /// Runs agents for the app: a queue with a limit on how many run at once, a log of events for
@@ -470,6 +475,8 @@ fn cancel_in(shared: &Arc<Shared>, state: &mut State, run_id: &str) {
             push_event(run, RunEventKind::State, "Cancelled", &shared.limits);
         }
         state.finished.push_back(run_id.to_owned());
+        // Cancelled runs count toward the limit at once, whatever else is running.
+        prune_finished(state, &shared.limits);
         return;
     }
     // A run that has left the queue but not yet been marked as running is also asked to stop.

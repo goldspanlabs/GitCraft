@@ -3,10 +3,11 @@
 
 use std::{
     ffi::OsString,
-    io::Write,
-    os::unix::process::CommandExt,
+    io::{self, Write},
+    os::{fd::AsRawFd, unix::process::CommandExt},
+    panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -19,7 +20,10 @@ use super::{
     adapters::{Adapter, Finished, LineEvent},
     build_child_env,
     discovery::path_with_program_dir,
-    quick::{drop_unfinished_line, kill_group, read_pipe, signal_group, spawn_retrying, PipeEnd},
+    quick::{
+        drop_leading_partial_line, drop_unfinished_line, kill_group, read_pipe, signal_group,
+        spawn_retrying, PipeEnd,
+    },
     RunEventKind, RunRequest,
 };
 
@@ -123,8 +127,12 @@ enum Stop {
     Cancelled,
     TimedOut,
     TooMuchOutput,
+    /// A thread that reads or writes the agent's pipes failed, so the run cannot be trusted.
+    Internal,
     WaitFailed(String),
 }
+
+const INTERNAL_ERROR: &str = "An internal error stopped the run.";
 
 /// Stops a signal from ending the whole app when this thread writes to a pipe that has been
 /// closed. The write reports an error instead. Only this thread is affected.
@@ -139,10 +147,20 @@ fn block_sigpipe_in_this_thread() {
     }
 }
 
+/// What the threads that read and write an agent's pipes tell the runner.
+#[derive(Clone)]
+struct IoFlags {
+    /// Set to end the threads. They end within about a tenth of a second.
+    stop: Arc<AtomicBool>,
+    /// The agent printed more than the limit.
+    too_much: Arc<AtomicBool>,
+    /// A thread failed, for example because the adapter panicked while reading a line.
+    failed: Arc<AtomicBool>,
+}
+
 fn spawn_stdout_reader(
     mut pipe: std::process::ChildStdout,
-    stop: Arc<AtomicBool>,
-    too_much: Arc<AtomicBool>,
+    flags: IoFlags,
     cap: usize,
     adapter: Arc<dyn Adapter>,
     sink: Arc<dyn RunSink>,
@@ -150,9 +168,21 @@ fn spawn_stdout_reader(
     thread::spawn(move || {
         let mut all: Vec<u8> = Vec::new();
         let mut line: Vec<u8> = Vec::new();
+        // Once the limit is passed, output is read and thrown away. The line that was being
+        // collected is dropped, since its end is missing and what is left could hold the start
+        // of a secret, and nothing after the gap is joined onto it.
+        let mut overflowed = false;
         let handle_line = |bytes: &[u8]| {
             let text = String::from_utf8_lossy(bytes);
-            for event in adapter.parse_line(text.trim_end_matches('\r')) {
+            let read = catch_unwind(AssertUnwindSafe(|| {
+                adapter.parse_line(text.trim_end_matches('\r'))
+            }));
+            // A bug in the adapter ends the run. It is not shown as an empty answer.
+            let Ok(events) = read else {
+                flags.failed.store(true, Ordering::Release);
+                return;
+            };
+            for event in events {
                 match event {
                     LineEvent::Activity(text) => sink.event(RunEventKind::Activity, text),
                     LineEvent::Usage {
@@ -163,9 +193,15 @@ fn spawn_stdout_reader(
                 }
             }
         };
-        let end = read_pipe(&mut pipe, &stop, |chunk| {
+        let end = read_pipe(&mut pipe, &flags.stop, |chunk| {
+            if overflowed {
+                return;
+            }
             if all.len() + chunk.len() > cap {
-                too_much.store(true, Ordering::Release);
+                overflowed = true;
+                flags.too_much.store(true, Ordering::Release);
+                line.clear();
+                drop_unfinished_line(&mut all);
                 return;
             }
             all.extend_from_slice(chunk);
@@ -180,7 +216,7 @@ fn spawn_stdout_reader(
         });
         match end {
             PipeEnd::Closed => {
-                if !line.is_empty() {
+                if !line.is_empty() && !overflowed {
                     handle_line(&line);
                 }
             }
@@ -200,18 +236,66 @@ fn spawn_stderr_reader(
 ) -> JoinHandle<Vec<u8>> {
     thread::spawn(move || {
         let mut tail: Vec<u8> = Vec::new();
+        let mut cut = false;
         let end = read_pipe(&mut pipe, &stop, |chunk| {
             tail.extend_from_slice(chunk);
             if tail.len() > keep {
                 let excess = tail.len() - keep;
                 tail.drain(..excess);
+                cut = true;
             }
         });
         if end == PipeEnd::Stopped {
             drop_unfinished_line(&mut tail);
         }
+        // The start was cut off, so the first line is only a tail. A secret that began in the
+        // cut part could not be recognised in it, and trimming spaces later would not help.
+        if cut {
+            drop_leading_partial_line(&mut tail);
+        }
         tail
     })
+}
+
+/// Writes `data` to the agent's standard input, until it is all written, the agent closes its
+/// input, or `stop` is set.
+///
+/// Writing waits with a short timeout instead of blocking. A helper that left the agent's
+/// process group can keep the read end of the pipe open and never read from it, and a plain
+/// blocking write would then never return, even after the agent was killed.
+fn write_input(mut stdin: ChildStdin, data: Vec<u8>, stop: Arc<AtomicBool>) {
+    block_sigpipe_in_this_thread();
+    let fd = stdin.as_raw_fd();
+    // SAFETY: `fd` is the open write end of the pipe, owned by `stdin` for this whole function.
+    // Making it non-blocking changes only this end of the pipe.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+    let mut written = 0;
+    while written < data.len() && !stop.load(Ordering::Acquire) {
+        match stdin.write(&data[written..]) {
+            Ok(0) => break,
+            Ok(n) => written += n,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                let mut poll_fd = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                // SAFETY: `poll_fd` is a valid `pollfd` that lives for the whole call, and the
+                // count of 1 matches it.
+                unsafe {
+                    libc::poll(&mut poll_fd, 1, 50);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            // The agent closed its input early, which is its choice.
+            Err(_) => break,
+        }
+    }
 }
 
 /// Waits up to `grace` for the readers to see their pipes close, then stops any still waiting
@@ -220,13 +304,21 @@ fn finish_readers(
     stop: &AtomicBool,
     readers: [JoinHandle<Vec<u8>>; 2],
     grace: Duration,
-) -> [Vec<u8>; 2] {
+) -> ([Vec<u8>; 2], bool) {
     let deadline = Instant::now() + grace;
     while Instant::now() < deadline && readers.iter().any(|reader| !reader.is_finished()) {
         thread::sleep(Duration::from_millis(5));
     }
     stop.store(true, Ordering::Release);
-    readers.map(|reader| reader.join().unwrap_or_default())
+    // A reader that panicked has no output to give. That is not the same as no output.
+    let mut failed = false;
+    let outputs = readers.map(|reader| {
+        reader.join().unwrap_or_else(|_| {
+            failed = true;
+            Vec::new()
+        })
+    });
+    (outputs, failed)
 }
 
 /// Asks the process group to end, gives it `grace` to do so, then kills it and everything in
@@ -300,6 +392,13 @@ pub(crate) fn run_agent(
         Err(err) => return Ended::failed(err.to_string()),
     };
 
+    // A cancel that arrived while the command was being prepared must not start the agent.
+    if cancel.load(Ordering::Acquire) {
+        return Ended {
+            outcome: Outcome::Cancelled,
+            stderr_tail: String::new(),
+        };
+    }
     let mut command = Command::new(&spec.program);
     command
         .args(&spec.args)
@@ -320,30 +419,33 @@ pub(crate) fn run_agent(
     let leader = child.id();
     sink.event(RunEventKind::State, "Started the agent".to_owned());
 
-    let stdin_writer = child.stdin.take().map(|mut stdin| {
+    let flags = IoFlags {
+        stop: Arc::new(AtomicBool::new(false)),
+        too_much: Arc::new(AtomicBool::new(false)),
+        failed: Arc::new(AtomicBool::new(false)),
+    };
+    let stdin_writer = child.stdin.take().map(|stdin| {
         let input = spec.stdin.clone();
-        thread::spawn(move || {
-            block_sigpipe_in_this_thread();
-            // An error means the agent closed its input early, which is its choice.
-            let _ = stdin.write_all(&input);
-        })
+        let stop = Arc::clone(&flags.stop);
+        thread::spawn(move || write_input(stdin, input, stop))
     });
-    let stop = Arc::new(AtomicBool::new(false));
-    let too_much = Arc::new(AtomicBool::new(false));
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         terminate(&mut child, leader, limits.term_grace);
+        flags.stop.store(true, Ordering::Release);
+        if let Some(writer) = stdin_writer {
+            let _ = writer.join();
+        }
         return Ended::failed("The agent's output could not be read.");
     };
     let readers = [
         spawn_stdout_reader(
             stdout,
-            Arc::clone(&stop),
-            Arc::clone(&too_much),
+            flags.clone(),
             limits.stdout_cap,
             Arc::clone(&adapter),
             Arc::clone(&sink),
         ),
-        spawn_stderr_reader(stderr, Arc::clone(&stop), limits.stderr_tail),
+        spawn_stderr_reader(stderr, Arc::clone(&flags.stop), limits.stderr_tail),
     ];
 
     let started = Instant::now();
@@ -357,7 +459,10 @@ pub(crate) fn run_agent(
         if cancel.load(Ordering::Acquire) {
             break Err(Stop::Cancelled);
         }
-        if too_much.load(Ordering::Acquire) {
+        if flags.failed.load(Ordering::Acquire) {
+            break Err(Stop::Internal);
+        }
+        if flags.too_much.load(Ordering::Acquire) {
             break Err(Stop::TooMuchOutput);
         }
         if Instant::now() >= deadline {
@@ -369,7 +474,10 @@ pub(crate) fn run_agent(
         Ok(_) => kill_group(leader), // whatever the agent left running
         Err(_) => terminate(&mut child, leader, limits.term_grace),
     }
-    let [stdout_bytes, stderr_bytes] = finish_readers(&stop, readers, limits.reader_grace);
+    let ([stdout_bytes, stderr_bytes], reader_failed) =
+        finish_readers(&flags.stop, readers, limits.reader_grace);
+    // `stop` is set by now, so the writer ends within a moment even if something still holds
+    // the other end of the pipe.
     if let Some(writer) = stdin_writer {
         let _ = writer.join();
     }
@@ -379,8 +487,17 @@ pub(crate) fn run_agent(
         Err(Stop::Cancelled) => Outcome::Cancelled,
         Err(Stop::TimedOut) => Outcome::TimedOut,
         Err(Stop::TooMuchOutput) => Outcome::Failed("The agent printed too much output.".into()),
+        Err(Stop::Internal) => Outcome::Failed(INTERNAL_ERROR.into()),
         Err(Stop::WaitFailed(err)) => {
             Outcome::Failed(format!("The agent could not be waited for ({err})."))
+        }
+        // The agent ended on its own, but a reader may have failed, or the output may have gone
+        // over the limit while the readers were still collecting what it left in the pipe.
+        Ok(_) if reader_failed || flags.failed.load(Ordering::Acquire) => {
+            Outcome::Failed(INTERNAL_ERROR.into())
+        }
+        Ok(_) if flags.too_much.load(Ordering::Acquire) => {
+            Outcome::Failed("The agent printed too much output.".into())
         }
         Ok(status) => {
             let stdout = String::from_utf8_lossy(&stdout_bytes);

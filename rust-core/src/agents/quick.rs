@@ -139,6 +139,18 @@ pub(crate) fn drop_unfinished_line(bytes: &mut Vec<u8>) {
     bytes.truncate(keep);
 }
 
+/// Cuts `bytes` forward to the start of its first complete line, dropping everything before it
+/// (all of it, if there is no line break). Used when the start of the output was cut off: the
+/// first line is then only a tail, and a secret that began in the cut part cannot be
+/// recognised in what is left.
+pub(crate) fn drop_leading_partial_line(bytes: &mut Vec<u8>) {
+    let start = bytes
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(bytes.len(), |i| i + 1);
+    bytes.drain(..start);
+}
+
 /// Reads `pipe` on its own thread, keeping at most `OUTPUT_CAP` bytes and dropping the rest.
 fn spawn_reader<R: Read + AsRawFd + Send + 'static>(
     mut pipe: R,
