@@ -27,7 +27,9 @@ extension RepoTab {
     /// Asks the chosen agent to draft a message for the staged changes and puts it in the
     /// composer. It never commits. The composer's button asks before calling this when there is
     /// text already, since the draft replaces it.
-    func generateCommitMessage(presetID: String? = nil, model: AgentModel = .shared) {
+    func generateCommitMessage(presetID: String? = nil, model: AgentModel? = nil) {
+        // Resolved here: a default argument can't read the main-actor `shared`.
+        let model = model ?? .shared
         let generation = commitMessageGeneration
         guard model.isEnabled, !generation.isActive else { return }
         guard !stagedFiles.isEmpty else {

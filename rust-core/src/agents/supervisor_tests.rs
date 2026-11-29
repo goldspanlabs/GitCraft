@@ -245,7 +245,11 @@ fn polling_returns_only_events_after_the_number_given() {
 #[test]
 fn the_prompt_and_a_large_input_reach_the_agent() {
     let dir = tempfile::tempdir().unwrap();
-    let script = write_script(dir.path(), "agent", "echo \"RESULT: $1 $(wc -c)\"");
+    let script = write_script(
+        dir.path(),
+        "agent",
+        "echo \"RESULT: $1 $(wc -c | tr -d ' ')\"",
+    );
     let supervisor = supervisor(1);
     let mut r = request(&script, "hello");
     // Larger than a pipe holds, so the input must be written while the output is read.
