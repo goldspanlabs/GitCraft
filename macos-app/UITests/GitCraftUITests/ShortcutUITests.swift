@@ -257,6 +257,37 @@ final class ShortcutUITests: XCTestCase {
         XCTAssertTrue(try fixture.stagedFiles().isEmpty)
     }
 
+    func testSheetTextUndoDoesNotConsumeAPendingRepositoryUndo() throws {
+        try launch(fixture: FixtureRepository.make(stagedChange: true))
+        let before = try fixture.commitID("HEAD")
+        let summary = app.textFields["commit-summary"]
+        XCTAssertTrue(summary.waitForExistence(timeout: 60))
+        summary.click()
+        summary.typeText("pending repository undo")
+        app.buttons["commit-button"].click()
+        let row = app.tables.staticTexts["pending repository undo"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 30))
+        let committed = try fixture.commitID("HEAD")
+        XCTAssertNotEqual(committed, before)
+        row.click()
+        app.typeKey("g", modifierFlags: [.command, .shift])
+        let name = app.sheets.textFields.firstMatch
+        XCTAssertTrue(name.waitForExistence(timeout: 10))
+        name.click()
+        name.typeText("pending-tag")
+        app.typeKey("z", modifierFlags: .command)
+        XCTAssertTrue(waitUntil(timeout: 10) { (name.value as? String) != "pending-tag" })
+        XCTAssertEqual(try fixture.commitID("HEAD"), committed)
+        app.typeKey("z", modifierFlags: [.command, .shift])
+        XCTAssertTrue(wait(for: name, toSatisfy: "value == %@", argument: "pending-tag", timeout: 10))
+        XCTAssertEqual(try fixture.commitID("HEAD"), committed)
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(name.waitForNonExistence(timeout: 10))
+        row.click()
+        app.typeKey("z", modifierFlags: .command)
+        XCTAssertTrue(waitUntil(timeout: 30) { (try? self.fixture.commitID("HEAD")) == before })
+    }
+
     // MARK: Undo in text
 
     func testCommandZUndoesTypingInTheCommitDescription() throws {
