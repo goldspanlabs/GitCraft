@@ -94,9 +94,16 @@ pub fn probe_agent(
             probe.problem = Some("The sign-in status output was too long to read.".to_owned());
         }
         Ok(output) => {
-            // Removed before parsing, so a shortened detail cannot keep the start of a secret.
-            let stdout = redactor.redact(&output.stdout);
-            let reading = parse_status(adapter, output.code(), &stdout);
+            // Some agents print their answer to standard error, so it is read when there is
+            // nothing on standard output. Removed before parsing, so a shortened detail cannot
+            // keep the start of a secret.
+            let text = if output.stdout.trim().is_empty() {
+                &output.stderr
+            } else {
+                &output.stdout
+            };
+            let text = redactor.redact(text);
+            let reading = parse_status(adapter, output.code(), &text);
             probe.auth = Some(reading.state);
             // Removed again from the decoded text: JSON can write a character in several ways
             // (`\"` or `\u0022`), so a secret can reappear once the output is decoded.
@@ -549,6 +556,22 @@ mod tests {
         let printed = format!("{:?}", machine(root.path()));
         assert!(printed.contains("GITHUB_TOKEN"));
         assert!(!printed.contains("ghp_from_the_app"), "{printed}");
+    }
+
+    #[test]
+    fn an_answer_printed_to_standard_error_is_read_when_standard_output_is_empty() {
+        let root = tempfile::tempdir().unwrap();
+        write_script(
+            &root.path().join("bin"),
+            "codex",
+            "case \"$1\" in --version) echo 'codex-cli 0.1' ;; *) echo 'Logged in using ChatGPT' >&2 ;; esac",
+        );
+        let probe = probe_agent(AgentAdapter::Codex, None, &[], &[], &machine(root.path()));
+        assert_eq!(probe.auth, Some(AgentAuthState::Ready));
+        assert_eq!(
+            probe.auth_detail.as_deref(),
+            Some("Logged in using ChatGPT")
+        );
     }
 
     #[test]
