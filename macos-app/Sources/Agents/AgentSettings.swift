@@ -62,6 +62,21 @@ struct AgentSettings: Codable, Equatable {
     /// The adapter used for commit messages, as a raw name.
     var commitMessageAdapter = AgentSettings.claudeKey
     var commitMessagePresetID = "imperative"
+    /// The person's own instruction, used when the style is `customPresetID`.
+    var customPrompt = ""
+
+    /// The style that sends `customPrompt` instead of a built-in one.
+    static let customPresetID = "custom"
+
+    /// What the agent is asked, for the chosen style or `presetID`. A style that no longer
+    /// exists, or an empty custom prompt, gives the default.
+    func instruction(presetID: String?) -> String {
+        let id = presetID ?? commitMessagePresetID
+        let custom = customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if id == AgentSettings.customPresetID, !custom.isEmpty { return custom }
+        let presets = commitMessagePresets()
+        return (presets.first { $0.id == id } ?? presets.first)?.instruction ?? ""
+    }
 
     static let claudeKey = "claudeCode"
     static let codexKey = "codex"
@@ -88,6 +103,26 @@ struct AgentSettings: Codable, Equatable {
 
     static func adapter(forKey key: String) -> AgentAdapter {
         key == codexKey ? .codex : .claudeCode
+    }
+}
+
+extension AgentSettings {
+    /// A setting added in a later release is missing from an older file, and takes its default.
+    /// Without this the whole file would fail to load.
+    init(from decoder: Decoder) throws {
+        self.init()
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        func read<T: Decodable>(_ key: CodingKeys, into value: inout T) throws {
+            value = try values.decodeIfPresent(T.self, forKey: key) ?? value
+        }
+        try read(.version, into: &version)
+        try read(.enabled, into: &enabled)
+        try read(.privacyNoticeAcknowledged, into: &privacyNoticeAcknowledged)
+        try read(.choices, into: &choices)
+        try read(.profiles, into: &profiles)
+        try read(.commitMessageAdapter, into: &commitMessageAdapter)
+        try read(.commitMessagePresetID, into: &commitMessagePresetID)
+        try read(.customPrompt, into: &customPrompt)
     }
 }
 

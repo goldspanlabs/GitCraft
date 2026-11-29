@@ -20,3 +20,22 @@ func pickFolder(
     guard panel.runModal() == .OK else { return nil }
     return panel.url
 }
+
+/// Asks for one program file, starting beside `current` when given. A symbolic link is kept as
+/// chosen, so a path that an updater repoints stays right. Returns nil when the person cancels.
+@MainActor
+func pickProgram(startingIn current: String?) -> URL? {
+    let panel = NSOpenPanel()
+    panel.canChooseDirectories = false
+    panel.canChooseFiles = true
+    panel.allowsMultipleSelection = false
+    panel.resolvesAliases = false
+    // Agents are often installed under a hidden folder such as ~/.local/bin.
+    panel.showsHiddenFiles = true
+    panel.prompt = "Choose"
+    if let current {
+        panel.directoryURL = URL(fileURLWithPath: current).deletingLastPathComponent()
+    }
+    guard panel.runModal() == .OK else { return nil }
+    return panel.url
+}
