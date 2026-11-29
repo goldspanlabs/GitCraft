@@ -363,14 +363,18 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let node_bin = home.join(".nvm/versions/node/v22.1.0/bin");
-        // `claude` starts `node` by name, as an npm-installed script does, and `node` is only
-        // in the folder beside it, which is not on the app's PATH. `node` is a link to the
-        // system's `echo`, so that the script starts a program that is not being written at
-        // that moment (a freshly written script can fail to start with "Text file busy" when
-        // other tests start processes at the same time).
-        fs::create_dir_all(&node_bin).unwrap();
-        std::os::unix::fs::symlink("/bin/echo", node_bin.join("node")).unwrap();
-        write_script(&node_bin, "claude", "exec node node-ran");
+        // An npm-installed `claude` starts `node` by name, and `node` is only in the folder
+        // beside it, which is not on the app's PATH. This fake `claude` only checks that a
+        // runtime beside it can be found by name, the way `/usr/bin/env node` finds `node`. The
+        // runtime has a name no real machine has, so a `node` installed on the system cannot
+        // make the test pass by accident. It is never started, so nothing depends on a freshly written file being free to execute (that can
+        // fail with "Text file busy" when other tests start processes at the same time).
+        write_script(&node_bin, "gitcraft-test-runtime", "true");
+        write_script(
+            &node_bin,
+            "claude",
+            "command -v gitcraft-test-runtime > /dev/null && echo node-ran",
+        );
         let probe = probe_agent(
             AgentAdapter::ClaudeCode,
             None,
@@ -388,9 +392,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let node_bin = home.join(".nvm/versions/node/v22.1.0/bin");
-        fs::create_dir_all(&node_bin).unwrap();
-        std::os::unix::fs::symlink("/bin/echo", node_bin.join("node")).unwrap();
-        write_script(&node_bin, "claude", "exec node node-ran");
+        write_script(&node_bin, "gitcraft-test-runtime", "true");
+        write_script(
+            &node_bin,
+            "claude",
+            "command -v gitcraft-test-runtime > /dev/null && echo node-ran",
+        );
         let probe = probe_agent(
             AgentAdapter::ClaudeCode,
             None,
