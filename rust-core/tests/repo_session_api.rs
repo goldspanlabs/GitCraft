@@ -1813,6 +1813,20 @@ fn discard_all_refuses_to_write_tracked_files_into_a_nested_repository() {
     assert_discard_refused_keeping_nested_repo(dir.path(), "folder", "file.txt");
 }
 
+/// The staged sibling makes `a.txt` a parent folder before it is checked as HEAD's file.
+#[test]
+fn discard_all_searches_a_replaced_file_that_also_holds_a_staged_file() {
+    let dir = init_repo_with_commit();
+    fs::remove_file(dir.path().join("a.txt")).unwrap();
+    fs::create_dir(dir.path().join("a.txt")).unwrap();
+    write(dir.path(), "a.txt/sibling.txt", "staged\n");
+    run_git(dir.path(), &["add", "-A", "a.txt"]);
+    let repo = "a.txt/deeper/repo";
+    init_nested_repo(dir.path(), repo, "work.txt");
+
+    assert_discard_refused_keeping_nested_repo(dir.path(), repo, "work.txt");
+}
+
 #[test]
 fn discard_all_refuses_to_delete_staged_files_that_now_sit_in_a_nested_repository() {
     for dir in [init_repo_with_commit(), init_repo()] {

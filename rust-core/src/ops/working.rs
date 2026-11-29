@@ -165,7 +165,9 @@ impl RepoSession {
                 .collect();
             prefixes.reverse();
             for prefix in prefixes {
-                if plain_folders.contains(prefix) {
+                // The cache only covers a parent's own `.git`; a listed path that is now a
+                // folder still has to be searched all the way down.
+                if prefix != path && plain_folders.contains(prefix) {
                     continue;
                 }
                 let full = self.path.join(prefix);
