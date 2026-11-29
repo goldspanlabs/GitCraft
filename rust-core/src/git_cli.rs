@@ -49,6 +49,23 @@ pub(crate) fn run_with_env(
     successful_stdout(args, output)
 }
 
+/// Like [`run_with_env`], keeping at most `cap` bytes of standard output in memory. The rest is
+/// read and thrown away, so a huge result cannot use up the app's memory. The flag says whether
+/// anything was thrown away, and then the bytes are only the start of the output.
+pub(crate) fn run_capped(
+    repo: &Path,
+    args: &[&str],
+    env: &[(&str, OsString)],
+    cap: usize,
+) -> Result<(Vec<u8>, bool), crate::GitCraftError> {
+    let output = execute_capture(repo, args, READ_TIMEOUT, false, None, env, Some(cap))?;
+    if output.status.success() {
+        Ok((output.stdout, output.truncated))
+    } else {
+        successful_stdout(args, decode_output(output)).map(|text| (text.into_bytes(), false))
+    }
+}
+
 /// Runs a read-only git command and returns its stdout.
 ///
 /// Sets `GIT_OPTIONAL_LOCKS=0` so queries like `git status` never rewrite the index,
@@ -95,13 +112,13 @@ fn execute_raw(
     env: &[(&str, OsString)],
 ) -> Result<CommandOutput, crate::GitCraftError> {
     Ok(decode_output(execute_capture(
-        repo, args, timeout, mutating, input, env,
+        repo, args, timeout, mutating, input, env, None,
     )?))
 }
 
 /// Pathname queries use NUL-delimited raw bytes; UTF-8 replacement changes Unix paths.
 pub(crate) fn run_bytes(repo: &Path, args: &[&str]) -> Result<Vec<u8>, crate::GitCraftError> {
-    let output = execute_capture(repo, args, READ_TIMEOUT, false, None, &[])?;
+    let output = execute_capture(repo, args, READ_TIMEOUT, false, None, &[], None)?;
     if output.status.success() {
         Ok(output.stdout)
     } else {
@@ -124,6 +141,7 @@ fn execute_capture(
     mutating: bool,
     input: Option<Vec<u8>>,
     env: &[(&str, OsString)],
+    stdout_cap: Option<usize>,
 ) -> Result<Captured, crate::GitCraftError> {
     let Some((git, path_env)) = cached_git_and_path() else {
         // A missing repository folder is the more useful thing to report.
@@ -174,6 +192,7 @@ fn execute_capture(
         timeout,
         args.first().copied().unwrap_or("git"),
         mutating,
+        stdout_cap,
     )?;
     Ok(captured)
 }
@@ -236,6 +255,8 @@ struct Captured {
     status: std::process::ExitStatus,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+    /// Standard output went over the cap, and `stdout` holds only its start.
+    truncated: bool,
 }
 
 /// How long to sleep before asking again whether a command has finished: an eighth of the time
@@ -249,21 +270,43 @@ fn wait_with_timeout(
     timeout: Duration,
     name: &str,
     allow_incomplete_output: bool,
+    stdout_cap: Option<usize>,
 ) -> io::Result<Captured> {
     use std::sync::mpsc;
 
     // Drain both pipes on their own threads so a chatty child can't block on a full pipe.
-    let drain = |mut pipe: Box<dyn Read + Send>| {
+    // With a cap, the rest is read and dropped so the child never blocks on a full pipe.
+    let drain = |mut pipe: Box<dyn Read + Send>, cap: Option<usize>| {
         let (tx, rx) = mpsc::sync_channel(1);
         thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            let _ = tx.send(buf);
+            let mut truncated = false;
+            match cap {
+                None => {
+                    let _ = pipe.read_to_end(&mut buf);
+                }
+                Some(cap) => {
+                    let mut chunk = [0u8; 16 * 1024];
+                    loop {
+                        match pipe.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let room = cap.saturating_sub(buf.len());
+                                if n > room {
+                                    truncated = true;
+                                }
+                                buf.extend_from_slice(&chunk[..n.min(room)]);
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = tx.send((buf, truncated));
         });
         rx
     };
-    let stdout_rx = child.stdout.take().map(|p| drain(Box::new(p)));
-    let stderr_rx = child.stderr.take().map(|p| drain(Box::new(p)));
+    let stdout_rx = child.stdout.take().map(|p| drain(Box::new(p), stdout_cap));
+    let stderr_rx = child.stderr.take().map(|p| drain(Box::new(p), None));
 
     let started = Instant::now();
     let deadline = started + timeout;
@@ -285,14 +328,14 @@ fn wait_with_timeout(
         thread::sleep(poll_delay(started.elapsed()));
     };
 
-    let collect = |rx: Option<mpsc::Receiver<Vec<u8>>>| -> Result<Vec<u8>, ()> {
+    let collect = |rx: Option<mpsc::Receiver<(Vec<u8>, bool)>>| -> Result<(Vec<u8>, bool), ()> {
         let Some(rx) = rx else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         };
         let remaining = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(remaining) {
-            Ok(buf) => Ok(buf),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Ok(Vec::new()),
+            Ok(read) => Ok(read),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Ok((Vec::new(), false)),
             Err(mpsc::RecvTimeoutError::Timeout) => Err(()),
         }
     };
@@ -300,16 +343,21 @@ fn wait_with_timeout(
     let stdout = collect(stdout_rx);
     let stderr = collect(stderr_rx);
     match (stdout, stderr) {
-        (Ok(stdout), Ok(stderr)) => Ok(Captured {
+        (Ok((stdout, truncated)), Ok((stderr, _))) => Ok(Captured {
             status,
             stdout,
             stderr,
+            truncated,
         }),
-        (stdout, stderr) if allow_incomplete_output => Ok(Captured {
-            status,
-            stdout: stdout.unwrap_or_default(),
-            stderr: stderr.unwrap_or_default(),
-        }),
+        (stdout, stderr) if allow_incomplete_output => {
+            let (stdout, truncated) = stdout.unwrap_or_default();
+            Ok(Captured {
+                status,
+                stdout,
+                stderr: stderr.map(|(bytes, _)| bytes).unwrap_or_default(),
+                truncated,
+            })
+        }
         _ => Err(io::Error::new(
             io::ErrorKind::TimedOut,
             format!(
@@ -356,7 +404,7 @@ fn check_availability_in_path(path_env: &OsStr, timeout: Duration) -> crate::Git
         Err(_) => return crate::GitAvailability::Missing,
     };
 
-    match wait_with_timeout(child, timeout, "--version", false) {
+    match wait_with_timeout(child, timeout, "--version", false, None) {
         Ok(captured) if captured.status.success() => {
             match parse_version(&String::from_utf8_lossy(&captured.stdout)) {
                 Some(version) if version < MINIMUM_VERSION => crate::GitAvailability::Outdated,
@@ -485,6 +533,22 @@ mod tests {
         assert_eq!(found(), None);
     }
 
+    #[test]
+    fn a_capped_read_keeps_only_the_start_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        run(repo, &["init", "-q"]).unwrap();
+        std::fs::write(repo.join("big.txt"), "z".repeat(1_000_000)).unwrap();
+        run(repo, &["add", "big.txt"]).unwrap();
+        let (kept, truncated) = run_capped(repo, &["show", ":big.txt"], &[], 1000).unwrap();
+        assert!(truncated);
+        assert_eq!(kept.len(), 1000);
+        let (all, truncated) = run_capped(repo, &["show", ":big.txt"], &[], 2_000_000).unwrap();
+        assert!(!truncated);
+        assert_eq!(all.len(), 1_000_000);
+        assert!(run_capped(repo, &["show", ":missing.txt"], &[], 10).is_err());
+    }
+
     fn temp_repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         run(dir.path(), &["init", "-q"]).unwrap();
@@ -510,7 +574,7 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let err = match wait_with_timeout(child, Duration::from_millis(300), "slow", false) {
+        let err = match wait_with_timeout(child, Duration::from_millis(300), "slow", false, None) {
             Ok(_) => panic!("expected a timeout"),
             Err(e) => e,
         };

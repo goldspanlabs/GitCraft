@@ -13,6 +13,34 @@ namespace gitcraft_core {
   string render_markdown_html(string markdown);
   string render_markdown_diff_html(string? old_markdown, string? new_markdown);
   string render_compare_markdown_html(string? old_markdown, string? new_markdown, string? old_path);
+
+  // Agents. See docs/agent-phase1-spec.md.
+  // secret_names are the names of secrets saved for the profile, not their values.
+  AgentProbe probe_agent(
+      AgentAdapter adapter,
+      string? custom_path,
+      sequence<EnvVar> profile_env,
+      sequence<string> secret_names);
+  string agent_display_name(AgentAdapter adapter);
+  string agent_binary_name(AgentAdapter adapter);
+  string agent_sign_in_command(AgentAdapter adapter);
+  string agent_install_hint(AgentAdapter adapter);
+  sequence<string> agent_model_presets(AgentAdapter adapter);
+  sequence<string> agent_effort_levels(AgentAdapter adapter);
+
+  sequence<CommitMessagePreset> commit_message_presets();
+  RunRequest build_commit_message_request(
+      AgentAdapter adapter,
+      string? binary_path,
+      CommitMessageInput input,
+      string instruction,
+      string? model,
+      string? effort,
+      sequence<EnvVar> profile_env,
+      sequence<EnvVar> secret_env,
+      u32 timeout_secs);
+  [Throws=GitCraftError]
+  CommitMessageDraft parse_commit_message_result(string result_text);
 };
 
 [Error]
@@ -283,6 +311,136 @@ dictionary RepoStatus {
 dictionary FileContentPair {
   string? old_content;
   string? new_content;
+};
+
+enum AgentAdapter {
+  "ClaudeCode",
+  "Codex"
+};
+
+enum AgentTaskKind {
+  "CommitMessage"
+};
+
+enum AgentFoundVia {
+  "CustomPath",
+  "KnownLocation",
+  "Path",
+  "LoginShell"
+};
+
+enum AgentAuthState {
+  "Ready",
+  "SignedOut",
+  "ConfiguredByProfile",
+  "CannotTell"
+};
+
+enum RunState {
+  "Queued",
+  "Running",
+  "Succeeded",
+  "Failed",
+  "Cancelled",
+  "TimedOut"
+};
+
+enum RunEventKind {
+  "State",
+  "Activity",
+  "Output",
+  "Usage",
+  "Warning"
+};
+
+dictionary EnvVar {
+  string name;
+  string value;
+};
+
+dictionary AgentProbe {
+  AgentAdapter adapter;
+  string? binary_path;
+  AgentFoundVia? found_via;
+  string? version;
+  AgentAuthState? auth;
+  string? auth_detail;
+  string? problem;
+};
+
+dictionary RunRequest {
+  AgentAdapter adapter;
+  AgentTaskKind task;
+  string? binary_path;
+  string? model;
+  string? effort;
+  string prompt;
+  string stdin_text;
+  sequence<EnvVar> profile_env;
+  sequence<EnvVar> secret_env;
+  u32 timeout_secs;
+};
+
+dictionary RunEvent {
+  u64 seq;
+  RunEventKind kind;
+  string text;
+};
+
+dictionary RunSnapshot {
+  string run_id;
+  AgentAdapter adapter;
+  AgentTaskKind task;
+  RunState state;
+  u32? queue_position;
+  u64? started_at_ms;
+  u64? finished_at_ms;
+  string? model_used;
+  u64? input_tokens;
+  u64? output_tokens;
+  string? result_text;
+  string? error;
+  string? stderr_tail;
+};
+
+dictionary CommitMessageOptions {
+  u32 max_patch_bytes;
+};
+
+dictionary CommitMessageInput {
+  string patch;
+  u32 files_changed;
+  u32 insertions;
+  u32 deletions;
+  boolean truncated;
+  sequence<string> excluded_paths;
+  string branch;
+  sequence<string> recent_subjects;
+  string? guidance;
+};
+
+dictionary CommitMessageDraft {
+  string summary;
+  string description;
+};
+
+dictionary CommitMessagePreset {
+  string id;
+  string title;
+  string instruction;
+};
+
+// Runs agents. Start a run, then poll its events and snapshot.
+interface AgentSupervisor {
+  constructor(u32 max_concurrent);
+  void set_max_concurrent(u32 value);
+  [Throws=GitCraftError]
+  string start_run(RunRequest request);
+  sequence<RunEvent> poll_events([ByRef] string run_id, u64 after_seq);
+  RunSnapshot? snapshot([ByRef] string run_id);
+  sequence<RunSnapshot> list_runs();
+  void cancel([ByRef] string run_id);
+  void shutdown();
 };
 
 interface RepoSession {
@@ -566,6 +724,11 @@ interface RepoSession {
 
   [Throws=GitCraftError]
   PushResult force_push(ForcePushPlan plan);
+
+  // The staged changes as input for a commit message. Files that look like secrets, binary
+  // files, lock files and generated files are left out and listed in excluded_paths.
+  [Throws=GitCraftError]
+  CommitMessageInput commit_message_input(CommitMessageOptions options);
 
   boolean take_dirty();
   boolean take_graph_dirty();

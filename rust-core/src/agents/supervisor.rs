@@ -17,6 +17,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use crate::GitCraftError;
+
 use super::{
     adapters::{AdapterRegistry, BuiltinAdapters},
     runner::{run_agent, EnvSource, Outcome, RunSink, SupervisorLimits},
@@ -386,8 +388,14 @@ impl AgentSupervisor {
         dispatch(&self.shared, &mut state);
     }
 
-    /// Checks `request` and puts it in the queue. Returns the run's id at once.
-    pub fn start_run(&self, request: RunRequest) -> Result<String, AgentError> {
+    /// Checks `request` and puts it in the queue. Returns the run's id at once. A request that
+    /// is refused is reported with the app's error type, with a message for the user.
+    pub fn start_run(&self, request: RunRequest) -> Result<String, GitCraftError> {
+        self.start_checked(request).map_err(GitCraftError::from)
+    }
+
+    /// Like [`Self::start_run`], with the reason for a refusal as an [`AgentError`].
+    pub(crate) fn start_checked(&self, request: RunRequest) -> Result<String, AgentError> {
         validate_run_request(&request)?;
         let redactor = Arc::new(Redactor::new(&request.profile_env, &request.secret_env));
         let mut state = self.shared.lock();

@@ -83,6 +83,15 @@ impl Adapter for FakeAdapter {
     }
 }
 
+/// A registry with no adapters at all.
+struct NoAdapters;
+
+impl AdapterRegistry for NoAdapters {
+    fn get(&self, _adapter: AgentAdapter) -> Option<Arc<dyn Adapter>> {
+        None
+    }
+}
+
 struct FakeRegistry;
 
 impl AdapterRegistry for FakeRegistry {
@@ -714,7 +723,7 @@ fn an_adapter_that_cannot_build_the_command_fails_the_run_with_its_message() {
 #[test]
 fn an_agent_without_an_adapter_fails_clearly() {
     let supervisor =
-        AgentSupervisor::with_parts(1, Arc::new(BuiltinAdapters), env_source(), fast_limits());
+        AgentSupervisor::with_parts(1, Arc::new(NoAdapters), env_source(), fast_limits());
     let mut r = request(Path::new("/bin/true"), "go");
     r.binary_path = None;
     let id = supervisor.start_run(r).unwrap();
@@ -734,13 +743,13 @@ fn an_invalid_request_is_refused_at_once_and_leaves_nothing_behind() {
     let mut empty = request(&script, "go");
     empty.prompt = " ".into();
     assert_eq!(
-        supervisor.start_run(empty).unwrap_err(),
+        supervisor.start_checked(empty).unwrap_err(),
         AgentError::EmptyPrompt
     );
     let mut bad_env = request(&script, "go");
     bad_env.profile_env = vec![var("GITHUB_TOKEN", "x")];
     assert!(matches!(
-        supervisor.start_run(bad_env).unwrap_err(),
+        supervisor.start_checked(bad_env).unwrap_err(),
         AgentError::EnvVarNotAllowed(_)
     ));
     assert!(supervisor.list_runs().is_empty());
@@ -821,7 +830,9 @@ fn shutdown_stops_every_run_and_refuses_new_ones() {
     );
     assert!(wait_until_gone(helper, 3), "the helper was left running");
     assert_eq!(
-        supervisor.start_run(request(&script, "go")).unwrap_err(),
+        supervisor
+            .start_checked(request(&script, "go"))
+            .unwrap_err(),
         AgentError::ShuttingDown
     );
     // A second shutdown is harmless.
