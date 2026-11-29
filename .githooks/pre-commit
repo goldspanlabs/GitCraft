@@ -22,8 +22,8 @@ flagged=$(git diff --cached --name-only --no-renames -z \
         # differ" with no lines to scan. The converters are off so the staged text is what is read.
         if git diff --cached --text --no-textconv --no-ext-diff --no-renames --no-color --unified=0 -- "$1" \
             | awk "/^diff --git /{h=1; next} /^@@/{h=0; next} !h && /^\+/{print substr(\$0, 2)}" \
-            | grep -v "gitcraft-allow-secret" \
-            | grep -qE -e "$secret_pattern"; then
+            | grep -av "gitcraft-allow-secret" \
+            | grep -qaE -e "$secret_pattern"; then
             printf "%s\n" "$1"
         fi' _)
 if [ -n "$flagged" ]; then
