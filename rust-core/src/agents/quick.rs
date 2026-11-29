@@ -11,7 +11,7 @@ use std::{
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -58,6 +58,8 @@ pub enum QuickError {
     /// The program could not be started. Carries the system's message.
     Spawn(String),
     TimedOut,
+    /// Stopped from outside, because the app is quitting.
+    Stopped,
 }
 
 impl std::fmt::Display for QuickError {
@@ -65,6 +67,7 @@ impl std::fmt::Display for QuickError {
         match self {
             QuickError::Spawn(message) => write!(f, "could not be started ({message})"),
             QuickError::TimedOut => write!(f, "did not finish in time"),
+            QuickError::Stopped => write!(f, "was stopped"),
         }
     }
 }
@@ -244,6 +247,50 @@ fn stop_command(child: &mut Child, leader: u32) {
     let _ = child.wait();
 }
 
+/// The short commands running now: the leader of each one's process group, and a flag that
+/// asks it to stop. The app stops these when it quits, so a check that is still running does not
+/// outlive it.
+static ACTIVE: Mutex<Vec<(u32, Arc<AtomicBool>)>> = Mutex::new(Vec::new());
+
+/// Takes a command off the list of running ones when it ends, however it ends.
+struct Registered(u32);
+
+impl Registered {
+    fn new(leader: u32, cancel: &Arc<AtomicBool>) -> Self {
+        ACTIVE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((leader, Arc::clone(cancel)));
+        Registered(leader)
+    }
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        ACTIVE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|(leader, _)| *leader != self.0);
+    }
+}
+
+/// Stops the running short commands whose group leader `which` accepts, and everything they
+/// started. Each returns `QuickError::Stopped` to its caller.
+fn stop_where(which: impl Fn(u32) -> bool) {
+    let active = ACTIVE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for (leader, cancel) in active.iter().filter(|(leader, _)| which(*leader)) {
+        cancel.store(true, Ordering::Release);
+        kill_group(*leader);
+    }
+}
+
+/// Stops every short command running now (the agent checks). Used when the app quits.
+pub fn stop_active_commands() {
+    stop_where(|_| true);
+}
+
 /// Runs `program` with `args` in `cwd`, with exactly the environment `env` and no standard
 /// input, and waits at most `timeout`.
 ///
@@ -269,6 +316,8 @@ pub fn run_quick(
     let mut child =
         spawn_retrying(&mut command).map_err(|err| QuickError::Spawn(err.to_string()))?;
     let leader = child.id();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _registered = Registered::new(leader, &cancel);
     let stop = Arc::new(AtomicBool::new(false));
     let readers = [
         child
@@ -293,6 +342,11 @@ pub fn run_quick(
                 return Err(QuickError::Spawn(err.to_string()));
             }
         }
+        if cancel.load(Ordering::Acquire) {
+            stop_command(&mut child, leader);
+            finish_readers(&stop, readers, Duration::from_millis(250));
+            return Err(QuickError::Stopped);
+        }
         if Instant::now() >= deadline {
             stop_command(&mut child, leader);
             finish_readers(&stop, readers, Duration::from_millis(250));
@@ -302,6 +356,13 @@ pub fn run_quick(
             (started.elapsed() / 8).clamp(Duration::from_micros(500), Duration::from_millis(15)),
         );
     };
+    // Being stopped from outside kills the command, which also makes it look finished. It is
+    // reported as stopped, not as having produced an answer.
+    if cancel.load(Ordering::Acquire) {
+        kill_group(leader);
+        finish_readers(&stop, readers, Duration::from_millis(250));
+        return Err(QuickError::Stopped);
+    }
     // Stop anything the command left running in its group. That closes the pipes, so the
     // readers normally reach the end at once. If something escaped the group and still holds
     // a pipe, they are stopped after a short wait and the rest of its output is dropped.
@@ -712,6 +773,52 @@ mod tests {
             "waited {:?} for a command that had left its group",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn a_running_command_is_stopped_when_asked_and_reports_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        // A helper in the command's group as well, which must go too.
+        let helper_file = dir.path().join("helper");
+        let script = write_script(
+            dir.path(),
+            "slow",
+            &format!(
+                "sleep 60 &\necho $! > {}\necho $$ > {}\nwait",
+                helper_file.display(),
+                pid_file.display()
+            ),
+        );
+        let env = env_with(&[]);
+        let cwd = dir.path().to_path_buf();
+        let runner = std::thread::spawn(move || {
+            let started = Instant::now();
+            let result = run_quick(&script, &[], &env, &cwd, Duration::from_secs(60));
+            (result, started.elapsed())
+        });
+        let read = |path: &std::path::Path| -> u32 {
+            for _ in 0..200 {
+                if let Ok(text) = fs::read_to_string(path) {
+                    if let Ok(pid) = text.trim().parse() {
+                        return pid;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            panic!("no pid in {}", path.display());
+        };
+        let leader = read(&pid_file);
+        let helper = read(&helper_file);
+        // Only this command is stopped, not other tests' commands running at the same time.
+        stop_where(|candidate| candidate == leader);
+        let (result, took) = runner.join().unwrap();
+        assert_eq!(result.unwrap_err(), QuickError::Stopped);
+        assert!(took < Duration::from_secs(10), "took {took:?}");
+        assert!(wait_until_gone(leader, 5), "the command is still running");
+        assert!(wait_until_gone(helper, 5), "its helper is still running");
+        // It is off the list of running commands.
+        assert!(!ACTIVE.lock().unwrap().iter().any(|(l, _)| *l == leader));
     }
 
     #[test]

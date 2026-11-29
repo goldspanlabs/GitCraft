@@ -270,6 +270,9 @@ final class AgentModel: ObservableObject {
     }
 
     func shutdown() {
+        // A sign-in or version check that is still running is stopped too, so it does not
+        // outlive the app.
+        stopAgentProbes()
         supervisor.shutdown()
     }
 }

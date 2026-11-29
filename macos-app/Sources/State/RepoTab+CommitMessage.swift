@@ -79,10 +79,22 @@ extension RepoTab {
                 // Cancel may have come while the run was ending, when it was too late for the
                 // core to stop it. A cancelled draft is never put in the composer.
                 guard let self, isCurrent(), !Task.isCancelled else { return }
+                // The staged changes are read again and compared with what the agent was given,
+                // so a change to the staged content, not only to the list of files, is noticed.
+                var stagedChanged = false
+                if snapshot?.state == .succeeded {
+                    let latest = try? await Task.detached {
+                        try session.commitMessageInput(
+                            options: CommitMessageOptions(maxPatchBytes: patchLimit))
+                    }.value
+                    if Task.isCancelled || !isCurrent() { return }
+                    stagedChanged = latest.map { $0.patch != input.patch || $0.excludedPaths != input.excludedPaths } ?? true
+                }
                 self.applyCommitMessage(
                     snapshot, adapter: adapter, startingSummary: startingSummary,
                     startingBody: startingBody, startingStaged: startingStaged,
-                    excluded: input.excludedPaths, truncated: input.truncated)
+                    excluded: input.excludedPaths, truncated: input.truncated,
+                    stagedChanged: stagedChanged)
             } catch {
                 if isCurrent() { self?.showError(error) }
             }
@@ -110,7 +122,7 @@ extension RepoTab {
 
     private func applyCommitMessage(
         _ snapshot: RunSnapshot?, adapter: AgentAdapter, startingSummary: String, startingBody: String,
-        startingStaged: [String], excluded: [String], truncated: Bool
+        startingStaged: [String], excluded: [String], truncated: Bool, stagedChanged: Bool
     ) {
         guard let snapshot else {
             errorMessage = "The agent run was lost."
@@ -127,7 +139,9 @@ extension RepoTab {
                     showToast("The message changed while it was being written, so the draft was not used.")
                     return
                 }
-                guard stagedFiles.map({ "\($0.status) \($0.path)" }) == startingStaged else {
+                guard !stagedChanged,
+                      stagedFiles.map({ "\($0.status) \($0.path)" }) == startingStaged
+                else {
                     showToast("The staged files changed while the message was being written, so the draft was not used.")
                     return
                 }
