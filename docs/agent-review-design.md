@@ -84,7 +84,7 @@ read_only_args = ["--permission-mode", "plan"]          # always appended: every
 - **Read-only is required.** An agent definition must declare a way to run read-only (`read_only_mode`). GitCraft always applies it and refuses to launch a definition that has none. There is no setting to run a reviewer with write access.
 - **Placeholders** the supervisor fills in: `{prompt}`, `{worktree}`, `{schema_path}`.
 - **"Test agent"** runs a dry run and checks that the adapter can parse the output.
-- **Environment:** only variables on `env_allow` are passed. Service tokens (GitHub and others) are never passed to an agent, whatever the allowlist says.
+- **Environment:** only variables on `env_allow`, plus the variables of the selected profile (see *Proxies and custom endpoints*), are passed. Service tokens (GitHub and others) are never passed to an agent, whatever the allowlist says.
 - Exact flags per CLI must be verified against each tool's current documentation when the presets are written. The values above are illustrative.
 
 ### Subscriptions and credentials
@@ -107,7 +107,7 @@ A new **Agents** pane in Settings (`Settings/SettingsView.swift` today) is where
 
 For users who pay through an API key instead of a subscription:
 
-- The pane has a field to enter the key. It is saved to the **macOS Keychain**, never to config files, the repository, or logs.
+- The pane has a field to enter the key, or a full profile for gateway setups (see *Proxies and custom endpoints*). It is saved to the **macOS Keychain**, never to config files, the repository, or logs.
 - GitCraft passes the key to that one agent's process as the environment variable the CLI expects, for the length of the run, and to no other process. Service tokens such as GitHub's stay excluded from every agent environment.
 - Entering a key is optional. Users who already have a key in their shell environment can list it on the agent's environment allowlist and store nothing in GitCraft.
 
@@ -116,6 +116,20 @@ What the pane deliberately does not do:
 - It does not ask for a subscription password or session cookie.
 - It does not copy a CLI's stored OAuth tokens into the Keychain or anywhere else, and does not reuse them for direct API calls or for other tools. A subscription only ever authenticates the CLI it was issued to.
 - It does not log in on the user's behalf. The login happens in the CLI's own flow.
+
+#### Proxies and custom endpoints
+
+Many users, especially at work, reach models through a gateway such as LiteLLM instead of a personal subscription. They set a base URL and a key (and sometimes extra headers) for their agent CLI. This is a first-class setup, not an edge case, and it needs no login at all.
+
+- **Profiles per agent.** An agent can have several named profiles, for example "Work proxy" and "Personal subscription". A profile is a set of environment variables plus an auth mode (`login`, `api_key`, or `custom_endpoint`). The user picks a default per agent, and can override it per repository or per review.
+- **Environment table.** The Agents pane has a table of name and value pairs for each profile. Each row has a **secret** toggle. Secret values (API keys, tokens, auth headers) are saved to the macOS Keychain and shown masked. Non-secret values (a base URL, a model name) are stored in the agent configuration. Nothing secret is ever written to config files, the repository, or logs.
+- **Typical rows** for a gateway are a base URL, an API key or auth token, any custom header the gateway requires, and, behind a corporate network, a CA bundle path or HTTP proxy setting. The exact variable names belong to each agent CLI, so each preset documents its own and the user can add any others.
+- **Import from shell.** GUI apps on macOS do not inherit variables exported in a shell profile such as `~/.zshrc`, so a proxy configured there is invisible to GitCraft. The pane offers **Import from my shell**, which runs the user's login shell once to read its environment, then shows the variables found and lets the user pick which to bring in. Nothing is imported silently, and values that look like secrets go to the Keychain.
+- **The agent's own config still applies.** If the CLI reads its own settings file or a key-helper script (many do, in the user's home directory), a user who already configured their proxy there needs to do nothing. GitCraft passes the home directory and the CLI behaves as it does in a terminal. The pane detects this case when it can and says so.
+- **Corporate network settings** such as proxy, certificate, and CA variables are passed only when the user has put them in the profile or approved them, matching the rule for terminal sign-in.
+- **No sign-in state.** With an API key or custom endpoint there is no login, so a status command may report "not signed in". For these profiles the row shows "Using API key" or "Using custom endpoint" and **Test agent** is the real check: it makes a small read-only run through the profile and reports success, an authentication error, or an unreachable endpoint.
+- **Same safety rules.** Gateway keys go only to the agent they belong to, only for the length of a run, and never to a reviewer's other tools. GitHub and other service tokens stay excluded. Because a gateway key is a credential someone else issued, **Test agent** and error messages redact it.
+- **Cost and limits** for gateway users come from the gateway, so GitCraft shows run usage only if the agent reports it and does not assume subscription limits when a profile is a custom endpoint.
 
 #### Sign-in flow
 
