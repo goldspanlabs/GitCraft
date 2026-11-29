@@ -93,6 +93,39 @@ GitCraft runs the user's installed agent CLI as a subprocess. The CLI uses its o
 
 Users still set up and manage this from GitCraft's own Settings page. GitCraft helps with the login but does not hold the result. See *Agent accounts in Settings*.
 
+### Discovering installed agents
+
+Users should not have to sign in to anything in GitCraft to use an agent they already have working. The first step is to discover what is installed and already signed in, and to use it as is.
+
+1. **Find the binary.** A GUI app on macOS does not get the shell's `PATH`, so a plain `which` misses tools installed under the user's profile. Look in the known install locations (`~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, the npm global bin directory, and common version-manager directories), and also ask the user's login shell once (`$SHELL -l -c 'command -v <name>'`). Let the user point at a custom path.
+2. **Check the version** with the CLI's own version command, and record it.
+3. **Check sign-in without prompting,** using the agent's documented non-interactive status command where one exists, and the result's exit code and output. Never start an interactive session to find out, and never read the agent's credential files or Keychain items. GitCraft only asks the CLI.
+4. **Decide the row's state:** *Ready* (installed and signed in, or configured with a key or gateway), *Signed out* (installed, status says not signed in), *Can't tell* (no status command, so **Test agent** decides), or *Not installed*.
+
+Because the CLI is launched by the same macOS user, it finds its own stored login exactly as it does in a terminal. A user who already uses the agent never sees a sign-in screen in GitCraft. Sign-in (below) is only offered for the *Signed out* state.
+
+### Agent reference
+
+What each vendor's documentation says, as read for this design. Details change between versions, so each preset must be re-checked against current docs when written. Some pages were only available as summaries, and gaps are marked.
+
+| | Claude Code | Codex CLI | Gemini CLI |
+|---|---|---|---|
+| **Version check** | `claude --version` | Not documented | `gemini --version` |
+| **Status command** | `claude auth status`: JSON, exit 0 if signed in and 1 if not. `authMethod` is one of `none`, `claude.ai`, `oauth_token`, `api_key`, `api_key_helper`, `third_party` | `codex login status`: prints the auth mode, exits 0 when signed in. Logged-out output and exit code not documented | None documented. A headless run with no cached login exits with an error instead of opening a browser |
+| **Headless run** | `claude -p "<prompt>"`, diff can be piped on stdin | `codex exec "<prompt>"`, and a dedicated `codex review` | `gemini -p "<prompt>"`, stdin supported |
+| **Structured output** | `--output-format json` with `--json-schema` returns a `structured_output` field. `--output-format stream-json` streams events | `--json` streams JSONL events. `--output-schema <file>` and `-o <file>` for the final message | `--output-format json` returns `response`, `stats`, and `error`. No streaming format found |
+| **Read-only** | `--permission-mode plan`, or `dontAsk` with an allowlist, and `--tools` to restrict tools | `--sandbox read-only` (the documented default for `exec`) | No read-only mode found. Tool allow and deny lists (`tools.core`, `tools.exclude`) exist but are not documented as making it read-only |
+| **Gateway or proxy** | `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` (Bearer) or `ANTHROPIC_API_KEY`, `ANTHROPIC_CUSTOM_HEADERS`, and an `apiKeyHelper` setting. May be set in `~/.claude/settings.json` under `env`. LiteLLM is not named in the docs read | `[model_providers.<id>]` in `~/.codex/config.toml` with `base_url` and `env_key`. `wire_api` accepts only `responses`, so a gateway must speak the Responses API. Project-level config ignores provider settings | No base-URL variable found. `--proxy` and `CODE_ASSIST_ENDPOINT` (described as a development setting) exist |
+| **Sign-in** | `claude auth login`, `claude auth logout`. Credentials in the macOS Keychain | `codex login` (browser), `codex login --device-auth` (headless, beta), `--with-api-key`, `codex logout`. Credentials in `~/.codex/auth.json` or the OS store | Interactive only: Login with Google (browser), Gemini API key, or Vertex AI |
+| **Other interfaces** | Agent SDK. ACP not found in docs | `codex app-server` (JSON-RPC over stdio, used by the VS Code extension). ACP not found | ACP not found in pages read |
+
+Consequences:
+
+- **Gateway users:** Claude Code works with a LiteLLM-style gateway through documented variables. Codex works only if the gateway implements the Responses API. Gemini CLI has no documented way to point at a gateway, so treat it as unsupported for gateway profiles until that is verified.
+- **Structured findings:** Claude and Codex can enforce a JSON schema on the final output, so the schema-in-prompt approach can be replaced by native schema output for them. Gemini needs schema-in-prompt with parsing.
+- **Read-only:** Claude and Codex have documented read-only options. Gemini CLI does not, so under the rule that every agent must declare a read-only mode, it stays unavailable for review runs until a verified read-only configuration is found.
+- **Codex has its own review command** (`codex review` takes a base branch, commit, or uncommitted changes). Whether it supports structured output was not documented, so the first Codex adapter uses `codex exec` and revisits `codex review` later.
+
 ### Agent accounts in Settings
 
 A new **Agents** pane in Settings (`Settings/SettingsView.swift` today) is where users bring their subscriptions. For each agent definition it shows:
@@ -139,6 +172,8 @@ GitCraft follows how existing agent clients do this, rather than inventing a flo
 - **The Claude Code VS Code extension** shows a Sign in button, opens the browser, and completes there. No terminal is involved in the normal path. Its public issue reports also show where this goes wrong: the browser step finishes but the extension never receives the result, the button does nothing, and localhost redirects fail in remote environments such as Codespaces. GitCraft needs a graceful fallback for each of those.
 - **The Agent Client Protocol (ACP)** standardizes this for clients. At startup an agent lists its `authMethods`, and the client either calls `authenticate` (an agent-driven method, where the agent handles the whole login itself, including opening the browser) or, for a `terminal` method, runs a separate interactive process and reconnects when it exits successfully. Terminal methods are used only when the agent actually needs an interactive session, and the client must not call `authenticate` for them. ACP also defines `logout` for agents that support it, and a client capability for terminal auth that a client should advertise only if it can really run the agent interactively.
 
+One constraint comes before the flow: Anthropic's Agent SDK documentation says third-party developers may not offer claude.ai login or its rate limits in their products. Discovering and using the user's own already-signed-in `claude` does not offer a login, but a GitCraft button that starts a claude.ai sign-in might be read as doing so. Until Anthropic's terms are confirmed to allow it, **GitCraft does not start a claude.ai login for Claude Code.** For a signed-out Claude Code it shows the state, how to sign in themselves with the CLI (`claude auth login`), and the API key and gateway profiles, which are the documented route for third-party apps. The flow below applies to agents whose terms allow it, and to Claude Code if that is confirmed.
+
 From that, GitCraft's sign-in order, per agent, from least to most visible:
 
 1. **Agent-driven login (no terminal).** GitCraft starts the agent's login (for ACP agents, an `authenticate` call with the chosen method) and the agent opens the browser. GitCraft shows a sheet: "Waiting for sign-in in your browser…", the method name, a Cancel button, and **Open link again** and **Copy link** if the agent reports a URL. When login finishes, the sheet closes and the row updates.
@@ -179,7 +214,7 @@ Two ways to get findings back, in order:
 1. **Schema in the prompt (phase 1).** The prompt includes the finding JSON schema, and the supervisor parses and validates the final output. Invalid items are dropped and counted, not guessed at.
 2. **Local MCP server (later).** GitCraft exposes a `report_finding` tool on a local MCP server so findings stream in live and are structured by construction. This is optional because it needs agent support for MCP.
 
-The Agent Client Protocol is a strong candidate for the primary adapter: it covers many agents and standardizes sign-in (see *Sign-in flow*). It exists in two protocol versions (v1, and a v2 with renamed methods such as `auth/login` and `auth/logout`), so pick the version the target agents implement. ACP-based agents get native sign-in with no per-agent parsing. Agents without ACP use the CLI adapters and the pseudo-terminal login described above. Check whether an ACP client can enforce read-only behavior by declining the agent's file-write and permission requests, as an extra layer on top of the agent's own read-only mode.
+The Agent Client Protocol (ACP) standardizes sign-in and sessions for editors and clients (see *Sign-in flow*). None of the vendor documentation read for Claude Code, Codex, or Gemini CLI mentions ACP, so it cannot be the primary adapter on the strength of those docs. It may still be available through third-party ACP wrappers around these agents, which this design has not checked. The primary adapters therefore target each CLI's documented headless interface (see *Agent reference*), and ACP stays an optional adapter for agents that implement it. ACP exists in two protocol versions (v1, and a v2 with renamed methods such as `auth/login` and `auth/logout`), so pick the version the target agent implements.
 
 ### Concurrency and cost
 
@@ -194,6 +229,7 @@ Subscriptions have usage limits, and parallel runs burn them quickly.
 - **Every run is read-only.** Pass the strictest permission mode the CLI offers. Treat this as defense in depth: it is only as strong as the agent's own enforcement.
 - **Verify, don't trust.** After each run, GitCraft checks that the worktree and the repository's refs are unchanged (`git status` clean, no new commits or ref moves). If a run changed anything, the run is marked failed, the changes are discarded in the throwaway worktree, and the user is told. The user's own checkout is never the target of a run.
 - **Diff content is untrusted input.** It can contain prompt injection. Reviewer runs get no write tools, no tokens, and a minimal environment.
+- **Strip agent project configuration from the review worktree.** Reviewing a branch means opening code that may not be trusted, and agents load configuration from the project folder: Claude Code's docs state that `claude -p` runs a project's `.claude/settings.json` hooks and `.mcp.json` servers even in a folder the user never trusted, unless `--bare` is used; Gemini CLI reads project `.gemini/settings.json` and loads a project `.env` file; Codex loads project `.codex/config.toml` for trusted projects. A hostile branch could use these to run commands or redirect traffic. The Claude docs also say `--bare` never reads OAuth or Keychain credentials, so subscription users cannot use it. So GitCraft removes agent configuration from the throwaway worktree before the run (`.claude/`, `.mcp.json`, `.gemini/`, `.codex/`, and `.env` files), and passes repository guidance such as `AGENTS.md` and `CLAUDE.md` as labeled data in the context bundle instead of letting the agent load it. Users keep their own user-level configuration, which is theirs and trusted.
 - **Runs happen in a throwaway detached worktree,** never in the user's checkout, so even a misbehaving agent cannot touch their working files.
 - **Destructive operations** (discard, hard reset, force push, amend on pushed commits) keep the existing confirmation flow and are never run by an agent on the user's behalf.
 
@@ -423,6 +459,8 @@ The `GitHost` interface and contract tests are defined in phase 1's design work,
 | Scope creep into a second product | Phase 1 must stand alone. Later phases are separately decidable |
 | A CLI changes its login or status commands | Per-agent auth commands in the definition, "can't tell" state, Test agent as the fallback check |
 | Browser sign-in finishes but GitCraft never sees it, or can't redirect (remote sessions) | Timeout, Copy link, Paste code, "Signed in, not confirmed" state, Show terminal last resort |
+| Reviewing an untrusted branch runs its agent hooks, MCP servers, or env files | Strip agent config from the review worktree, pass guidance as data, user-level config only |
+| Provider terms restrict third-party sign-in (Claude) | Discover and use the user's existing sign-in, no GitCraft-initiated claude.ai login, API key and gateway profiles |
 | Credential leakage | Keychain only, never persisted in Rust, excluded from agent environments, secret scanning |
 | Findings drift after rebases | Anchoring with explicit `stale` state, never silent loss |
 | A review agent writes to the repo despite read-only flags | Read-only flags required, throwaway detached worktree, post-run check that nothing changed |
@@ -435,5 +473,7 @@ The `GitHost` interface and contract tests are defined in phase 1's design work,
 4. Whether to support fetching from non-GitHub trackers (Jira, Linear) later, and if so through what credential model, given that GitCraft does not collect third-party credentials today.
 5. Whether the Context field stays one free-form text area or grows into several labeled items (for example "Ticket", "Design notes") that can be toggled on and off per run. Start with one field.
 6. Which agent gets the first adapter.
-7. Which ACP protocol version to target first (v1 or v2), and which agents implement it well enough for the first adapter.
-8. How findings should be shared with teammates who do not use GitCraft, beyond Markdown export.
+7. Whether any of the three agents is reachable over ACP through a maintained wrapper, and if so which protocol version (v1 or v2) to target. Until then, the primary adapters use each CLI's documented headless interface.
+8. Whether Anthropic's terms allow GitCraft to start `claude auth login` on the user's behalf. Confirm before building that button for Claude Code.
+9. A verified read-only configuration for Gemini CLI, and whether Codex's `codex review` supports structured output.
+10. How findings should be shared with teammates who do not use GitCraft, beyond Markdown export.
