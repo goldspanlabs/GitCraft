@@ -47,6 +47,14 @@ final class DragDropUITests: XCTestCase {
         }
     }
 
+    /// The default graph only shows main's history, hiding the divergent feature commit.
+    private func showFeatureCommit() {
+        let scope = app.element("graph-scope-toggle")
+        XCTAssertTrue(scope.waitForExistence(timeout: 30))
+        scope.click()
+        XCTAssertTrue(row("feature work").waitForExistence(timeout: 60), "All history shows the drag source")
+    }
+
     private func confirm(_ label: String) {
         let button = app.sheets.buttons[label]
         XCTAssertTrue(button.waitForExistence(timeout: 15), "\(label) confirmation opens")
@@ -102,6 +110,7 @@ final class DragDropUITests: XCTestCase {
 
     func testCommitToWorkingChangesCherryPicksAndCanUndo() throws {
         try launch(branches: true)
+        showFeatureCommit()
         let before = try fixture.commitID("main")
         drag(row("feature work"), to: workingCopy)
         XCTAssertTrue(app.sheets.buttons["Cherry-pick"].waitForExistence(timeout: 15))
@@ -116,8 +125,10 @@ final class DragDropUITests: XCTestCase {
 
     func testCommitToHeadBranchCherryPickCancel() throws {
         try launch(branches: true)
+        showFeatureCommit()
         let before = try fixture.commitID("main")
         drag(row("feature work"), to: branch("main"))
+        XCTAssertTrue(app.sheets.buttons["Cherry-pick"].waitForExistence(timeout: 15))
         confirm("Cancel")
         XCTAssertEqual(try fixture.commitID("main"), before)
     }
