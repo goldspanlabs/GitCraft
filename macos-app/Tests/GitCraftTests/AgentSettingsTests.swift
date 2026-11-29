@@ -172,6 +172,31 @@ final class AgentSettingsTests: XCTestCase {
         XCTAssertFalse(working.hasSecret(profileID: "p1", name: "KEY"))
     }
 
+    /// The profile editor takes any text as a name, so no name may reach another's item.
+    func testReplacingASecretNeverTouchesOneWithAnotherName() throws {
+        let keychain = AgentKeychain(service: "GitCraft.tests.\(UUID().uuidString)")
+        do {
+            try keychain.setSecret("sk-test-value", profileID: "p1", name: "KEY")
+        } catch {
+            throw XCTSkip("No Keychain to write to: \(error.localizedDescription)")
+        }
+        defer { try? keychain.removeSecrets(profileID: "p1") }
+        let others = ["KEY#new", "KEY.pending", "KEY/new"]
+        for name in others {
+            try keychain.setSecret("sk-test-\(name)", profileID: "p1", name: name)
+        }
+
+        try keychain.setSecret("sk-test-other", profileID: "p1", name: "KEY")
+        for name in others {
+            XCTAssertEqual(try keychain.secret(profileID: "p1", name: name), "sk-test-\(name)", name)
+        }
+        try keychain.setSecret("", profileID: "p1", name: "KEY")
+        XCTAssertFalse(keychain.hasSecret(profileID: "p1", name: "KEY"))
+        for name in others {
+            XCTAssertTrue(keychain.hasSecret(profileID: "p1", name: name), name)
+        }
+    }
+
     func testAskingWhetherASecretIsSavedDoesNotNeedItsValue() throws {
         let secrets = InMemoryAgentSecretStore()
         XCTAssertFalse(secrets.hasSecret(profileID: "p1", name: "KEY"))

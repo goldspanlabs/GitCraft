@@ -36,11 +36,12 @@ struct AgentKeychain: AgentSecretStore {
 
     private func account(_ profileID: String, _ name: String) -> String { "\(profileID)/\(name)" }
 
-    /// Where a new value waits while it replaces an old one. `#` cannot be part of a variable
-    /// name, so no variable has this account.
-    private func pendingAccount(_ account: String) -> String { account + "#new" }
+    /// Where a new value waits while it replaces an old one: the same account under a service
+    /// of its own. A variable's name is only ever part of the account, so no name typed in a
+    /// profile can reach another variable's pending item.
+    private var pendingService: String { service + ".pending" }
 
-    private func query(_ account: String) -> [String: Any] {
+    private func query(_ account: String, in service: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -50,11 +51,11 @@ struct AgentKeychain: AgentSecretStore {
 
     func secret(profileID: String, name: String) throws -> String? {
         let account = account(profileID, name)
-        return try read(account) ?? read(pendingAccount(account))
+        return try read(account, in: service) ?? read(account, in: pendingService)
     }
 
-    private func read(_ account: String) throws -> String? {
-        var request = query(account)
+    private func read(_ account: String, in service: String) throws -> String? {
+        var request = query(account, in: service)
         request[kSecReturnData as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
@@ -67,12 +68,12 @@ struct AgentKeychain: AgentSecretStore {
 
     func hasSecret(profileID: String, name: String) -> Bool {
         let account = account(profileID, name)
-        return exists(account) || exists(pendingAccount(account))
+        return exists(account, in: service) || exists(account, in: pendingService)
     }
 
-    private func exists(_ account: String) -> Bool {
+    private func exists(_ account: String, in service: String) -> Bool {
         // Attributes only, no data: this finds the item without reading the secret.
-        var request = query(account)
+        var request = query(account, in: service)
         request[kSecReturnAttributes as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
         return SecItemCopyMatching(request as CFDictionary, nil) == errSecSuccess
@@ -82,47 +83,55 @@ struct AgentKeychain: AgentSecretStore {
     /// apps that may read the item, so a key saved again after an app update would still not be
     /// readable without asking.
     ///
-    /// The new item is added under a pending account before the old one is deleted, so a save
+    /// The new item is added under the pending service before the old one is deleted, so a save
     /// that fails leaves the old value, and there is no moment with neither.
     func setSecret(_ value: String?, profileID: String, name: String) throws {
         let account = account(profileID, name)
-        let pending = pendingAccount(account)
         guard let value, !value.isEmpty else {
-            try delete(pending)
-            try delete(account)
+            try delete(account, in: pendingService)
+            try delete(account, in: service)
             return
         }
         // A pending item beside the real one was left by a save that did not finish. On its
         // own it is the saved value, and is moved into place before it is replaced.
-        if exists(pending) {
-            if exists(account) { try delete(pending) } else { try rename(pending, to: account) }
+        if exists(account, in: pendingService) {
+            if exists(account, in: service) {
+                try delete(account, in: pendingService)
+            } else {
+                try moveIntoPlace(account)
+            }
         }
-        var add = query(pending)
+        var add = query(account, in: pendingService)
         add[kSecValueData as String] = Data(value.utf8)
         let added = addItem(add as CFDictionary)
         if added != errSecSuccess { throw AgentKeychainError(status: added) }
         do {
-            try delete(account)
+            try delete(account, in: service)
         } catch {
-            try? delete(pending)
+            try? delete(account, in: pendingService)
             throw error
         }
-        // If this fails the new value stays under the pending account, where it is still read.
-        try? rename(pending, to: account)
+        // If this fails the new value stays pending, where it is still read.
+        try? moveIntoPlace(account)
     }
 
-    private func delete(_ account: String) throws {
-        let status = SecItemDelete(query(account) as CFDictionary)
+    private func delete(_ account: String, in service: String) throws {
+        let status = SecItemDelete(query(account, in: service) as CFDictionary)
         if status != errSecSuccess && status != errSecItemNotFound { throw AgentKeychainError(status: status) }
     }
 
-    private func rename(_ account: String, to newAccount: String) throws {
-        let change = [kSecAttrAccount as String: newAccount]
-        let status = updateItem(query(account) as CFDictionary, change as CFDictionary)
+    private func moveIntoPlace(_ account: String) throws {
+        let change = [kSecAttrService as String: service]
+        let status = updateItem(query(account, in: pendingService) as CFDictionary, change as CFDictionary)
         if status != errSecSuccess { throw AgentKeychainError(status: status) }
     }
 
     func removeSecrets(profileID: String) throws {
+        try removeSecrets(profileID: profileID, in: pendingService)
+        try removeSecrets(profileID: profileID, in: service)
+    }
+
+    private func removeSecrets(profileID: String, in service: String) throws {
         // Account names start with the profile id, so match them all by listing.
         var request: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -140,7 +149,7 @@ struct AgentKeychain: AgentSecretStore {
             guard let account = row[kSecAttrAccount as String] as? String,
                   account.hasPrefix(profileID + "/")
             else { continue }
-            try delete(account)
+            try delete(account, in: service)
         }
     }
 }
