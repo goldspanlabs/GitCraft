@@ -61,6 +61,33 @@ extension RepoTab {
         performMutation { try $0.discardFile(path: path) }
     }
 
+    /// Whether there is something to discard and nothing that discarding would disturb.
+    /// Conflicts alone don't block it: after applying a stash, it is the way out of them.
+    var canDiscardAll: Bool {
+        totalChangesCount > 0 && !isBusy
+            && !isMerging && !isRebasing && !isCherryPicking && !isReverting
+    }
+
+    /// The right-click menu of the graph's working changes row.
+    var workingChangesMenu: [MenuEntry] {
+        workingTreeCompareMenu + [
+            .separator,
+            .item("Discard All Changes…", enabled: canDiscardAll) { [self] in
+                // Git lists an untracked folder as a single path ending in "/".
+                let folders = Set(unstagedFiles.map(\.path).filter { $0.hasSuffix("/") }).count
+                pendingConfirmation = .discardAll(
+                    fileCount: totalChangesCount - folders, folderCount: folders
+                )
+            },
+        ]
+    }
+
+    func discardAll() {
+        // The tab's flags can lag behind the disk, so the core checks again. If an operation
+        // has started, nothing is discarded and the refresh that follows shows it.
+        performMutation { _ = try $0.discardAllIfIdle() }
+    }
+
     func ignorePath(_ path: String, localOnly: Bool) {
         performMutation { try $0.ignorePath(path: path, localOnly: localOnly) }
     }
@@ -395,6 +422,8 @@ extension RepoTab {
         switch action {
         case let .discardFile(path):
             discardFile(path)
+        case .discardAll:
+            discardAll()
         case let .deleteBranch(name, force):
             deleteBranch(name, force: force)
         case let .forceDeleteBranch(name):

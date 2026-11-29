@@ -1591,6 +1591,356 @@ fn discard_all_handles_unborn_head_with_staged_and_untracked_files() {
     assert!(!dir.path().join("only_untracked.txt").exists());
 }
 
+#[test]
+fn discard_all_keeps_files_ignored_only_by_uncommitted_gitignore_rules() {
+    let dir = init_repo_with_commit();
+    write(dir.path(), ".gitignore", "*.tmp\n");
+    run_git(dir.path(), &["add", ".gitignore"]);
+    run_git(dir.path(), &["commit", "-qm", "ignore tmp"]);
+    // A modified .gitignore ignores one more file, and an untracked one another.
+    write(dir.path(), ".gitignore", "*.tmp\nsecret.env\n");
+    write(dir.path(), "secret.env", "keep me\n");
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    write(dir.path(), "sub/.gitignore", "local.cfg\n");
+    write(dir.path(), "sub/local.cfg", "keep me too\n");
+
+    open(dir.path()).discard_all().unwrap();
+
+    assert!(dir.path().join("secret.env").exists());
+    assert!(dir.path().join("sub/local.cfg").exists());
+    assert!(!dir.path().join("sub/.gitignore").exists());
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".gitignore")).unwrap(),
+        "*.tmp\n"
+    );
+}
+
+#[test]
+fn discard_all_keeps_files_ignored_by_a_staged_new_gitignore() {
+    for dir in [init_repo_with_commit(), init_repo()] {
+        write(dir.path(), ".gitignore", "secret.env\n");
+        write(dir.path(), "secret.env", "keep me\n");
+        run_git(dir.path(), &["add", ".gitignore"]);
+
+        open(dir.path()).discard_all().unwrap();
+
+        assert!(dir.path().join("secret.env").exists());
+        assert!(!dir.path().join(".gitignore").exists());
+    }
+}
+
+#[test]
+fn discard_all_removes_intent_to_add_and_restores_uncached_files() {
+    let dir = init_repo_with_commit();
+    write(dir.path(), "intended.txt", "intent\n");
+    run_git(dir.path(), &["add", "-N", "intended.txt"]);
+    run_git(dir.path(), &["rm", "-q", "--cached", "a.txt"]);
+    write(dir.path(), "a.txt", "changed\n");
+    let session = open(dir.path());
+
+    session.discard_all().unwrap();
+
+    assert!(session.status().unwrap().is_clean);
+    assert!(!dir.path().join("intended.txt").exists());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "alpha\n"
+    );
+}
+
+#[test]
+fn discard_all_leaves_submodule_changes_even_when_git_recurses_submodules() {
+    let library = init_repo_with_commit();
+    let dir = init_repo_with_commit();
+    let url = library.path().to_str().unwrap();
+    run_git(
+        dir.path(),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            url,
+            "lib",
+        ],
+    );
+    run_git(dir.path(), &["commit", "-qm", "add lib"]);
+    run_git(dir.path(), &["config", "submodule.recurse", "true"]);
+    write(dir.path(), "lib/a.txt", "unsaved submodule work\n");
+    write(dir.path(), "a.txt", "changed\n");
+
+    open(dir.path()).discard_all().unwrap();
+
+    assert_eq!(
+        fs::read_to_string(dir.path().join("lib/a.txt")).unwrap(),
+        "unsaved submodule work\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "alpha\n"
+    );
+}
+
+#[test]
+fn discard_all_refuses_to_overwrite_an_ignored_file_staged_for_removal() {
+    let dir = init_repo_with_commit();
+    run_git(dir.path(), &["rm", "-q", "--cached", "a.txt"]);
+    write(dir.path(), ".gitignore", "a.txt\n");
+    write(dir.path(), "a.txt", "local data\n");
+    write(dir.path(), "untracked.txt", "untracked\n");
+
+    let error = open(dir.path()).discard_all().unwrap_err();
+
+    assert!(error.to_string().contains("Ignored local files"), "{error}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "local data\n"
+    );
+    assert!(
+        dir.path().join("untracked.txt").exists(),
+        "nothing is discarded when the discard is refused"
+    );
+}
+
+/// Adds a submodule at `lib` and leaves a modified, an untracked and an ignored file in it.
+fn add_dirty_submodule(dir: &Path, library: &Path) {
+    let url = library.to_str().unwrap();
+    run_git(
+        dir,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            url,
+            "lib",
+        ],
+    );
+    write(dir, "lib/a.txt", "unsaved submodule work\n");
+    write(dir, "lib/new.txt", "untracked\n");
+}
+
+#[test]
+fn discard_all_keeps_the_checkout_of_a_submodule_that_is_only_staged() {
+    let library = init_repo_with_commit();
+    for dir in [init_repo_with_commit(), init_repo()] {
+        add_dirty_submodule(dir.path(), library.path());
+        write(dir.path(), "staged.txt", "staged\n");
+        run_git(dir.path(), &["add", "staged.txt"]);
+
+        open(dir.path()).discard_all().unwrap();
+
+        assert_eq!(
+            fs::read_to_string(dir.path().join("lib/a.txt")).unwrap(),
+            "unsaved submodule work\n"
+        );
+        assert!(dir.path().join("lib/new.txt").exists());
+        assert!(!dir.path().join("staged.txt").exists());
+        assert!(!dir.path().join(".gitmodules").exists());
+        assert!(!run_git(dir.path(), &["ls-files"]).contains("lib"));
+    }
+}
+
+/// Makes `path` a repository of its own holding one uncommitted file.
+fn init_nested_repo(dir: &Path, path: &str, file: &str) {
+    let nested = dir.join(path);
+    fs::create_dir_all(&nested).unwrap();
+    run_git(&nested, &["init", "-q"]);
+    write(&nested, file, "nested work\n");
+}
+
+fn assert_discard_refused_keeping_nested_repo(dir: &Path, repo: &str, file: &str) {
+    write(dir, "untracked.txt", "untracked\n");
+
+    let error = open(dir).discard_all().unwrap_err();
+
+    assert!(
+        error.to_string().contains("nested Git repository"),
+        "{error}"
+    );
+    assert!(dir.join(repo).join(".git").exists());
+    assert_eq!(
+        fs::read_to_string(dir.join(repo).join(file)).unwrap(),
+        "nested work\n"
+    );
+    assert!(
+        dir.join("untracked.txt").exists(),
+        "nothing is discarded when the discard is refused"
+    );
+}
+
+#[test]
+fn discard_all_refuses_to_replace_a_nested_repository_with_a_tracked_file() {
+    // At the file's own path, and further down inside a folder that took its place.
+    for repo in ["a.txt", "a.txt/deeper/repo"] {
+        let dir = init_repo_with_commit();
+        fs::remove_file(dir.path().join("a.txt")).unwrap();
+        init_nested_repo(dir.path(), repo, "work.txt");
+
+        assert_discard_refused_keeping_nested_repo(dir.path(), repo, "work.txt");
+    }
+}
+
+/// A case-insensitive volume, the macOS default, opens `.GIT` as `.git`.
+#[cfg(target_os = "macos")]
+#[test]
+fn discard_all_finds_a_nested_repository_whose_git_folder_differs_in_case() {
+    let dir = init_repo_with_commit();
+    fs::remove_file(dir.path().join("a.txt")).unwrap();
+    let repo = "a.txt/deeper/repo";
+    init_nested_repo(dir.path(), repo, "work.txt");
+    let nested = dir.path().join(repo);
+    fs::rename(nested.join(".git"), nested.join(".GIT")).unwrap();
+    if !nested.join(".git").exists() {
+        return; // A case-sensitive volume: `.GIT` doesn't make a repository there.
+    }
+
+    assert_discard_refused_keeping_nested_repo(dir.path(), repo, "work.txt");
+}
+
+#[test]
+fn discard_all_refuses_to_write_tracked_files_into_a_nested_repository() {
+    let dir = init_repo_with_commit();
+    fs::create_dir(dir.path().join("folder")).unwrap();
+    write(dir.path(), "folder/file.txt", "tracked\n");
+    run_git(dir.path(), &["add", "folder"]);
+    run_git(dir.path(), &["commit", "-qm", "add folder"]);
+    fs::remove_dir_all(dir.path().join("folder")).unwrap();
+    init_nested_repo(dir.path(), "folder", "file.txt");
+
+    assert_discard_refused_keeping_nested_repo(dir.path(), "folder", "file.txt");
+}
+
+/// The staged sibling makes `a.txt` a parent folder before it is checked as HEAD's file.
+#[test]
+fn discard_all_searches_a_replaced_file_that_also_holds_a_staged_file() {
+    let dir = init_repo_with_commit();
+    fs::remove_file(dir.path().join("a.txt")).unwrap();
+    fs::create_dir(dir.path().join("a.txt")).unwrap();
+    write(dir.path(), "a.txt/sibling.txt", "staged\n");
+    run_git(dir.path(), &["add", "-A", "a.txt"]);
+    let repo = "a.txt/deeper/repo";
+    init_nested_repo(dir.path(), repo, "work.txt");
+
+    assert_discard_refused_keeping_nested_repo(dir.path(), repo, "work.txt");
+}
+
+#[test]
+fn discard_all_refuses_to_delete_staged_files_that_now_sit_in_a_nested_repository() {
+    for dir in [init_repo_with_commit(), init_repo()] {
+        fs::create_dir(dir.path().join("folder")).unwrap();
+        write(dir.path(), "folder/file.txt", "staged\n");
+        run_git(dir.path(), &["add", "folder/file.txt"]);
+        // The folder becomes a repository afterwards, and the file is edited again.
+        init_nested_repo(dir.path(), "folder", "file.txt");
+
+        assert_discard_refused_keeping_nested_repo(dir.path(), "folder", "file.txt");
+    }
+}
+
+#[test]
+fn discard_all_keeps_a_nested_repository_over_a_staged_file_before_the_first_commit() {
+    let dir = init_repo();
+    write(dir.path(), "a.txt", "staged\n");
+    run_git(dir.path(), &["add", "a.txt"]);
+    fs::remove_file(dir.path().join("a.txt")).unwrap();
+    init_nested_repo(dir.path(), "a.txt", "work.txt");
+
+    // Refusing is as good as discarding, so long as the repository survives.
+    let _ = open(dir.path()).discard_all();
+
+    assert!(dir.path().join("a.txt/.git").exists());
+    assert!(dir.path().join("a.txt/work.txt").exists());
+}
+
+/// Starts a two-commit cherry-pick or revert that conflicts on the first commit, then
+/// resolves and commits that one with plain `git commit`. Git removes its `*_HEAD` marker
+/// but still has the second commit queued.
+fn repo_paused_between_sequence_commits(operation: &str) -> tempfile::TempDir {
+    let dir = repo_with_conflicting_branch();
+    let session = open(dir.path());
+    let result = if operation == "cherry-pick" {
+        run_git(dir.path(), &["switch", "-q", "other"]);
+        write(dir.path(), "second.txt", "second\n");
+        run_git(dir.path(), &["add", "second.txt"]);
+        run_git(dir.path(), &["commit", "-qm", "second"]);
+        run_git(dir.path(), &["switch", "-q", "main"]);
+        Command::new("git")
+            .args(["cherry-pick", "other~1", "other"])
+            .current_dir(dir.path())
+            .output()
+    } else {
+        write(dir.path(), "second.txt", "second\n");
+        run_git(dir.path(), &["add", "second.txt"]);
+        run_git(dir.path(), &["commit", "-qm", "second"]);
+        write(dir.path(), "a.txt", "later\n");
+        run_git(dir.path(), &["commit", "-qam", "later"]);
+        Command::new("git")
+            .args(["revert", "--no-edit", "HEAD~2", "HEAD~1"])
+            .current_dir(dir.path())
+            .output()
+    };
+    assert!(!result.unwrap().status.success(), "expected a conflict");
+    write(dir.path(), "a.txt", "resolved\n");
+    session.stage("a.txt".into()).unwrap();
+    run_git(dir.path(), &["commit", "-qm", "resolved by hand"]);
+    dir
+}
+
+#[test]
+fn a_sequence_paused_between_commits_is_still_in_progress() {
+    for operation in ["cherry-pick", "revert"] {
+        let dir = repo_paused_between_sequence_commits(operation);
+        let session = open(dir.path());
+        write(dir.path(), "untracked.txt", "untracked\n");
+
+        let status = session.status().unwrap();
+        assert_eq!(status.is_cherry_picking, operation == "cherry-pick");
+        assert_eq!(status.is_reverting, operation == "revert");
+        assert!(!session.discard_all_if_idle().unwrap(), "{operation}");
+        assert!(dir.path().join("untracked.txt").exists());
+
+        // The banner's Continue finishes the queued commit.
+        if operation == "cherry-pick" {
+            session.continue_cherry_pick().unwrap();
+        } else {
+            session.continue_revert().unwrap();
+        }
+        let status = session.status().unwrap();
+        assert!(!status.is_cherry_picking && !status.is_reverting);
+    }
+}
+
+#[test]
+fn discard_all_if_idle_leaves_a_merge_another_session_started() {
+    let dir = repo_with_conflicting_branch();
+    let discarding = open(dir.path());
+    let merging = open(dir.path());
+    let other = rev(dir.path(), "other");
+    // The merge stops on a conflict, which the session may report as an error.
+    let _ = merging.merge_commit(other, MergeType::Default);
+    assert!(merging.status().unwrap().is_merging);
+    write(dir.path(), "untracked.txt", "untracked\n");
+
+    assert!(!discarding.discard_all_if_idle().unwrap());
+
+    assert!(discarding.status().unwrap().is_merging);
+    assert!(dir.path().join("untracked.txt").exists());
+}
+
+#[test]
+fn discard_all_if_idle_discards_when_nothing_is_in_progress() {
+    let dir = init_repo_with_commit();
+    write(dir.path(), "a.txt", "changed\n");
+    let session = open(dir.path());
+
+    assert!(session.discard_all_if_idle().unwrap());
+
+    assert!(session.status().unwrap().is_clean);
+}
+
 /// A repo on `main` where `other` changes a.txt's line one way and main changes it another,
 /// so cherry-picking `other`'s tip, or reverting main's first change, conflicts.
 fn repo_with_conflicting_branch() -> tempfile::TempDir {

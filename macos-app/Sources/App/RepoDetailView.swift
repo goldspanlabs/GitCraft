@@ -145,7 +145,7 @@ struct RepoDetailView: View {
                             isBottomMaximized = false
                             isBottomExpandedToMax = true
                         },
-                        workingChangesMenu: { tab.workingTreeCompareMenu },
+                        workingChangesMenu: { tab.workingChangesMenu },
                         onMakeGitDrag: { oids in
                             tab.makeGitDrag(oids: oids, label: oids.count == 1 ? String(oids[0].prefix(7)) : "\(oids.count) commits")
                         },
