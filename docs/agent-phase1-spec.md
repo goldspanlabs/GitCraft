@@ -203,6 +203,10 @@ Results are cached per adapter for the app session. Re-check clears the cache.
 
 Run `<binary> --version` with a 5-second timeout, working directory a temporary empty directory, and the base environment (section 7) with no secrets. Keep the first non-empty line. A failure or timeout is reported as a problem, not as "not installed".
 
+The folder that holds the program (and the folder its symbolic link points to) is put first on the child's `PATH`, because a tool installed through npm and nvm, Volta, or asdf is a script that starts `node` by name, and `node` sits beside it in a folder a Dock-launched app does not have. A `PATH` set in the profile replaces this. The supervisor (M3) builds the `PATH` of real runs the same way, with `path_with_program_dir`.
+
+Credential-looking profile values are removed from the agent's output (version line, status output, and messages) **before** the line is shortened, so a shortened secret cannot leave its beginning behind.
+
 ### Sign-in status
 
 Run in the same empty directory with the same environment. Per adapter:
@@ -257,6 +261,8 @@ The child starts from an **empty** environment. Add, in order, with later entrie
 `HOME` stays, because the agent CLIs find their own stored login through it. Because the environment starts empty, nothing else from the app reaches the agent. A profile or secret entry is **refused with an error naming the variable** (not silently dropped) if it is one of these service credentials: `GITHUB_TOKEN`, `GH_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `GITLAB_TOKEN`, `BITBUCKET_TOKEN`, `NPM_TOKEN` (compared without regard to case), or if it loads code into the process: `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, or anything starting `DYLD_`. Cloud-provider credentials such as `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` are **allowed** when the user sets them in an agent's profile, because someone using a model through Bedrock does so on purpose. Variable names must match `^[A-Za-z_][A-Za-z0-9_]*$` (up to 128 characters), and values must not contain a NUL byte or exceed 32 KiB.
 
 A test must show that a variable set in the app's own environment (such as `GITHUB_TOKEN`) never reaches a fake agent.
+
+Types that hold values (`ChildEnv`, `Redactor`, `DiscoveryEnv`, `EnvVar`) implement `Debug` by hand and show names or counts only, never values. Tests check this. A derived `Debug` on any type that can hold the app's environment, a profile, or a secret is a bug.
 
 ## 8. Request validation
 
@@ -314,17 +320,20 @@ All flags except the last two come from the Codex docs. These are **unverified**
 Add a function to the core that produces the raw staged patch. The existing `get_working_diff(path, staged: true)` returns parsed `DiffRow`s for display, not patch text, so this is new code in the style of `git_cli.rs` callers.
 
 1. If nothing is staged (`git diff --cached --quiet`), return an error: "Nothing is staged."
-2. Stats: `git diff --cached --numstat -z` gives counts per file and flags binary files (`-` counts).
+2. Stats: `git diff --cached --numstat -z --no-renames` gives counts per file and flags binary files (`-` counts). Renames are not detected, so each path is listed on its own and the path list stays consistent with the patch step.
 3. **Exclusions**, decided per path and listed back in `excluded_paths` so the UI can show them:
    - secret-looking: any path component matching `.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.keystore`, `*.jks`, `id_rsa*`, `id_ed25519*`, `*.kdbx`, `credentials*`, `secrets.*`, or a path under `.ssh/` or `.aws/`
    - binary files
    - lockfiles: `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `Cargo.lock`, `Package.resolved`, `Gemfile.lock`, `poetry.lock`, `go.sum`, `Podfile.lock`
    - generated or vendored paths: files under `Sources/Generated/`, `node_modules/`, `vendor/`, `dist/`, `build/`, and files marked `linguist-generated` by `.gitattributes` where `git check-attr` reports it
-4. Patch: `git diff --cached --no-color --no-ext-diff -U3 -- <included paths>` using `--` and explicit paths (passed through standard input with `--pathspec-from-file=- --pathspec-file-nul` where git supports it, which git 2.39 does).
+4. Patch, built only from the included paths:
+   - **If no path is included, return an empty patch without running `git diff` at all.** `git diff --cached --` with an empty path list means "everything", which would send exactly the files that were excluded.
+   - Run with `GIT_LITERAL_PATHSPECS=1`, so a file named `*.rs`, `a[1]`, or `:(top)x` is matched literally and cannot select other files, including excluded ones.
+   - Run `git diff --cached --no-color --no-ext-diff --no-renames -U3 -- <paths>` in **bounded batches** (at most 100 paths and 32 KiB of arguments per command) and join the outputs. `git diff` has no `--pathspec-from-file` option in git 2.39 (that option exists for other commands), so the paths go on the command line.
 5. **Cap:** `max_patch_bytes` (default 60,000). Include files in order of size, smallest first, until the budget is used. Mark `truncated` and list skipped files in `excluded_paths` with the reason. Never cut a file mid-hunk.
 6. Context: the current branch name, the last 10 commit subjects (`git log -n 10 --format=%s`), and `guidance`: up to 3,000 characters from `AGENTS.md` or `CONTRIBUTING.md` at the repository root, labeled as data.
 
-Tests for each rule use real temporary repositories from `tests/common`.
+Tests for each rule use real temporary repositories from `tests/common`. They include: every staged file excluded (the patch is empty, never the whole diff), a file whose name looks like a wildcard or pathspec (`*.rs`, `a[1]`, `:(top)x`) is treated literally, and more paths than fit in one batch.
 
 ### Prompt
 

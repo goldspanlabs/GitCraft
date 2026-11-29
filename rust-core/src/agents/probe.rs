@@ -4,7 +4,7 @@ use super::{
     discovery::{find_binary, read_version, DiscoveryEnv, FindOutcome},
     quick::run_quick,
     status::{configured_markers, parse_status, status_args},
-    AgentAdapter, AgentAuthState, AgentProbe, EnvVar,
+    AgentAdapter, AgentAuthState, AgentProbe, EnvVar, Redactor,
 };
 
 /// Probes `adapter` on this machine.
@@ -42,10 +42,13 @@ pub fn probe_agent(
     probe.binary_path = Some(found.path.to_string_lossy().into_owned());
     probe.found_via = Some(found.via);
 
-    let child_env = match env.child_env(adapter, profile_env) {
+    // What the agent prints is shown in the Agents pane, so credential-looking profile values
+    // are removed from it. Secret values are not given to a probe and never reach the agent.
+    let redactor = Redactor::new(profile_env, &[]);
+    let child_env = match env.child_env_for(adapter, profile_env, &found.path) {
         Ok(child_env) => child_env,
         Err(err) => {
-            probe.problem = Some(err.to_string());
+            probe.problem = Some(redactor.redact(&err.to_string()));
             return probe;
         }
     };
@@ -58,10 +61,16 @@ pub fn probe_agent(
         }
     };
 
-    match read_version(&found.path, &child_env, cwd.path(), env.version_timeout) {
+    match read_version(
+        &found.path,
+        &child_env,
+        cwd.path(),
+        env.version_timeout,
+        &redactor,
+    ) {
         Ok(version) => probe.version = Some(version),
         Err(message) => {
-            probe.problem = Some(message);
+            probe.problem = Some(redactor.redact(&message));
             return probe;
         }
     }
@@ -81,13 +90,15 @@ pub fn probe_agent(
         env.status_timeout,
     ) {
         Ok(output) => {
-            let reading = parse_status(adapter, output.code(), &output.stdout);
+            // Removed before parsing, so a shortened detail cannot keep the start of a secret.
+            let stdout = redactor.redact(&output.stdout);
+            let reading = parse_status(adapter, output.code(), &stdout);
             probe.auth = Some(reading.state);
             probe.auth_detail = reading.detail;
         }
         Err(err) => {
             probe.auth = Some(AgentAuthState::CannotTell);
-            probe.problem = Some(format!("Checking the sign-in status {err}."));
+            probe.problem = Some(redactor.redact(&format!("Checking the sign-in status {err}.")));
         }
     }
     probe
@@ -339,6 +350,104 @@ mod tests {
             !Path::new(last).starts_with(root.path()),
             "ran inside the machine folder instead of an empty one: {last}"
         );
+    }
+
+    #[test]
+    fn a_tool_installed_with_a_version_manager_finds_its_runtime_beside_it() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let node_bin = home.join(".nvm/versions/node/v22.1.0/bin");
+        // `claude` starts `node` by name, as an npm-installed script does, and `node` is only
+        // in the folder beside it, which is not on the app's PATH.
+        write_script(
+            &node_bin,
+            "node",
+            "case \"$1\" in --version) echo 'node-ran' ;; esac",
+        );
+        write_script(&node_bin, "claude", "exec node \"$@\"");
+        let probe = probe_agent(
+            AgentAdapter::ClaudeCode,
+            None,
+            &[],
+            &[],
+            &machine(root.path()),
+        );
+        assert_eq!(probe.found_via, Some(AgentFoundVia::KnownLocation));
+        assert_eq!(probe.version.as_deref(), Some("node-ran"), "{probe:?}");
+        assert_eq!(probe.problem, None);
+    }
+
+    #[test]
+    fn a_path_set_in_the_profile_still_replaces_the_programs_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let node_bin = home.join(".nvm/versions/node/v22.1.0/bin");
+        write_script(&node_bin, "node", "echo 'node-ran'");
+        write_script(&node_bin, "claude", "exec node \"$@\"");
+        let probe = probe_agent(
+            AgentAdapter::ClaudeCode,
+            None,
+            &[var("PATH", "/usr/bin:/bin")],
+            &[],
+            &machine(root.path()),
+        );
+        assert_eq!(probe.version, None);
+        assert!(probe.problem.is_some());
+    }
+
+    #[test]
+    fn credential_looking_profile_values_are_removed_from_what_the_agent_prints() {
+        let root = tempfile::tempdir().unwrap();
+        write_script(
+            &root.path().join("bin"),
+            "claude",
+            "case \"$1\" in --version) echo 'claude 1.0 using tok-abcdef-123456' ;; *) echo '{\"loggedIn\": true, \"authMethod\": \"tok-abcdef-123456\"}' ;; esac",
+        );
+        // A name that is not a key or endpoint marker, so the status command runs too.
+        let profile = [var("PROXY_AUTH_TOKEN", "tok-abcdef-123456")];
+        let probe = probe_agent(
+            AgentAdapter::ClaudeCode,
+            None,
+            &profile,
+            &[],
+            &machine(root.path()),
+        );
+        assert_eq!(probe.version.as_deref(), Some("claude 1.0 using ***"));
+        assert_eq!(probe.auth, Some(AgentAuthState::Ready));
+        assert_eq!(probe.auth_detail.as_deref(), Some("***"));
+    }
+
+    #[test]
+    fn a_secret_is_removed_before_the_version_is_shortened() {
+        let root = tempfile::tempdir().unwrap();
+        let secret = "s3cr3t-value-that-is-long-enough";
+        // The secret starts just before the 200-character limit, so cutting first would leave
+        // its beginning behind.
+        let line = format!("{}{secret}", "v".repeat(190));
+        write_script(
+            &root.path().join("bin"),
+            "claude",
+            &format!("case \"$1\" in --version) echo '{line}' ;; *) echo '{{}}' ;; esac"),
+        );
+        let profile = [var("PROXY_AUTH_TOKEN", secret)];
+        let probe = probe_agent(
+            AgentAdapter::ClaudeCode,
+            None,
+            &profile,
+            &[],
+            &machine(root.path()),
+        );
+        let version = probe.version.unwrap();
+        assert_eq!(version, format!("{}***", "v".repeat(190)));
+        assert!(!version.contains("s3cr3t"));
+    }
+
+    #[test]
+    fn debug_output_of_the_machine_description_never_shows_the_apps_environment() {
+        let root = tempfile::tempdir().unwrap();
+        let printed = format!("{:?}", machine(root.path()));
+        assert!(printed.contains("GITHUB_TOKEN"));
+        assert!(!printed.contains("ghp_from_the_app"), "{printed}");
     }
 
     #[test]

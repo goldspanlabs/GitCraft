@@ -43,8 +43,12 @@ pub fn profile_markers(adapter: AgentAdapter) -> &'static [&'static str] {
     }
 }
 
-/// The names of the profile's key and endpoint variables that are set to something. Secrets
-/// are passed by name only, since their values live in the Keychain and are not needed here.
+/// The names of the profile's key and endpoint variables that are set to something.
+///
+/// This follows how the child environment is built: a later entry replaces an earlier one with
+/// the same name, and secrets replace profile entries. So a variable counts when a secret has
+/// its name, or when the **last** profile entry with its name has a value. Secrets are passed
+/// by name only, since their values live in the Keychain and are not needed here.
 pub fn configured_markers(
     adapter: AgentAdapter,
     profile_env: &[EnvVar],
@@ -53,10 +57,12 @@ pub fn configured_markers(
     profile_markers(adapter)
         .iter()
         .filter(|marker| {
-            profile_env
-                .iter()
-                .any(|var| var.name == **marker && !var.value.trim().is_empty())
-                || secret_names.iter().any(|name| name == *marker)
+            secret_names.iter().any(|name| name == *marker)
+                || profile_env
+                    .iter()
+                    .rev()
+                    .find(|var| var.name == **marker)
+                    .is_some_and(|var| !var.value.trim().is_empty())
         })
         .map(|marker| (*marker).to_owned())
         .collect()
@@ -260,6 +266,31 @@ mod tests {
         assert_eq!(
             parse_status(AgentAdapter::Codex, Some(0), "ok").state,
             AgentAuthState::Ready
+        );
+    }
+
+    #[test]
+    fn the_last_entry_for_a_name_decides_as_it_does_in_the_environment() {
+        let cleared = [
+            var("ANTHROPIC_API_KEY", "old-key"),
+            var("ANTHROPIC_API_KEY", ""),
+        ];
+        assert!(configured_markers(AgentAdapter::ClaudeCode, &cleared, &[]).is_empty());
+
+        let set_later = [
+            var("ANTHROPIC_API_KEY", ""),
+            var("ANTHROPIC_API_KEY", "new-key"),
+        ];
+        assert_eq!(
+            configured_markers(AgentAdapter::ClaudeCode, &set_later, &[]),
+            ["ANTHROPIC_API_KEY"]
+        );
+
+        // A secret replaces a profile entry of the same name, even an empty one.
+        let secret = ["ANTHROPIC_API_KEY".to_owned()];
+        assert_eq!(
+            configured_markers(AgentAdapter::ClaudeCode, &cleared, &secret),
+            ["ANTHROPIC_API_KEY"]
         );
     }
 

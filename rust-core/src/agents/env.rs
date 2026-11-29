@@ -76,9 +76,19 @@ fn is_base_name(name: &str) -> bool {
 }
 
 /// The environment a child process is started with.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ChildEnv {
     vars: BTreeMap<String, OsString>,
+}
+
+// A derived `Debug` would print every value, including secrets. Names are enough to see what
+// an agent was given.
+impl std::fmt::Debug for ChildEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChildEnv")
+            .field("names", &self.vars.keys().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ChildEnv {
@@ -158,16 +168,26 @@ pub fn is_credential_name(name: &str) -> bool {
 }
 
 /// Removes secret values from text that came back from an agent, such as its error output.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Redactor {
     /// Longest first, so a value that contains another is removed whole.
     values: Vec<String>,
 }
 
+// The values are the secrets themselves, so `Debug` shows only how many there are.
+impl std::fmt::Debug for Redactor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Redactor")
+            .field("values", &self.values.len())
+            .finish()
+    }
+}
+
 impl Redactor {
     /// Covers every secret value, and the value of every profile variable whose name looks
-    /// like a credential. A multi-line value (such as custom request headers) is also covered
-    /// line by line and by the part after each colon, since an agent may print only part of it.
+    /// like a credential. The value of a header variable (such as custom request headers, one
+    /// or several lines) is also covered line by line and by the part after each colon, since
+    /// an agent may print only the header's value.
     pub fn new(profile_env: &[EnvVar], secret_env: &[EnvVar]) -> Self {
         let mut values: Vec<String> = Vec::new();
         let mut add = |value: &str| {
@@ -183,7 +203,8 @@ impl Redactor {
         );
         for var in sensitive {
             add(&var.value);
-            if var.value.contains('\n') {
+            let is_header = var.name.to_ascii_uppercase().contains("HEADER");
+            if is_header || var.value.contains('\n') {
                 for line in var.value.lines() {
                     add(line);
                     if let Some((_, rest)) = line.split_once(':') {
@@ -491,6 +512,59 @@ mod tests {
         );
         let out = redactor.redact("sent header-secret-1 and blue-team-77 and x-api-key");
         assert_eq!(out, "sent *** and *** and x-api-key");
+    }
+
+    #[test]
+    fn redaction_covers_the_value_of_a_single_line_header() {
+        let redactor = Redactor::new(
+            &[var(
+                "ANTHROPIC_CUSTOM_HEADERS",
+                "x-api-key: header-secret-1",
+            )],
+            &[],
+        );
+        assert_eq!(
+            redactor.redact("sent header-secret-1 as x-api-key: header-secret-1"),
+            "sent *** as ***"
+        );
+        // A secret that merely contains a colon is covered whole, and its parts only when it
+        // is a header, so ordinary words are not removed from output.
+        let plain = Redactor::new(&[], &[var("DB_PASSWORD", "user:passw0rd-long")]);
+        assert_eq!(
+            plain.redact("user:passw0rd-long and passw0rd-long"),
+            "*** and passw0rd-long"
+        );
+    }
+
+    #[test]
+    fn debug_output_of_the_environment_and_redactor_never_shows_values() {
+        let env = build_child_env(
+            &app_env(),
+            OsStr::new("/usr/bin"),
+            AgentAdapter::ClaudeCode,
+            &[var("ANTHROPIC_AUTH_TOKEN", "profile-token-value")],
+            &[var("ANTHROPIC_API_KEY", "sk-per-run-secret")],
+        )
+        .unwrap();
+        let printed = format!("{env:?}");
+        assert!(printed.contains("ANTHROPIC_AUTH_TOKEN"));
+        assert!(printed.contains("ANTHROPIC_API_KEY"));
+        for hidden in [
+            "profile-token-value",
+            "sk-per-run-secret",
+            "/Users/test",
+            "ghp_app_token",
+        ] {
+            assert!(!printed.contains(hidden), "{hidden} was printed: {printed}");
+        }
+
+        let redactor = Redactor::new(
+            &[var("ANTHROPIC_AUTH_TOKEN", "profile-token-value")],
+            &[var("ANTHROPIC_API_KEY", "sk-per-run-secret")],
+        );
+        let printed = format!("{redactor:?}");
+        assert!(!printed.contains("profile-token-value"));
+        assert!(!printed.contains("sk-per-run-secret"));
     }
 
     #[test]

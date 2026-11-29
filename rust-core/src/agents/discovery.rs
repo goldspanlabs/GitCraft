@@ -7,18 +7,20 @@
 //! shell and the version check start a process.
 
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::Duration,
 };
 
-use super::{build_child_env, quick::run_quick, AgentAdapter, AgentFoundVia, ChildEnv, EnvVar};
+use super::{
+    build_child_env, quick::run_quick, AgentAdapter, AgentFoundVia, ChildEnv, EnvVar, Redactor,
+};
 
 /// What the search needs to know about this machine. Passed in, not read from the process,
 /// so tests can point it at temporary folders.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DiscoveryEnv {
     /// `PATH` as the app should search it.
     pub path: OsString,
@@ -32,6 +34,30 @@ pub struct DiscoveryEnv {
     pub shell_timeout: Duration,
     pub version_timeout: Duration,
     pub status_timeout: Duration,
+}
+
+// `app_env` is the app's whole environment, which can hold tokens, so `Debug` shows only the
+// names in it.
+impl std::fmt::Debug for DiscoveryEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiscoveryEnv")
+            .field("path", &self.path)
+            .field("home", &self.home)
+            .field("shell", &self.shell)
+            .field("system_dirs", &self.system_dirs)
+            .field(
+                "app_env",
+                &self
+                    .app_env
+                    .iter()
+                    .map(|(name, _)| name)
+                    .collect::<Vec<_>>(),
+            )
+            .field("shell_timeout", &self.shell_timeout)
+            .field("version_timeout", &self.version_timeout)
+            .field("status_timeout", &self.status_timeout)
+            .finish()
+    }
 }
 
 impl DiscoveryEnv {
@@ -64,6 +90,41 @@ impl DiscoveryEnv {
     ) -> Result<ChildEnv, super::AgentError> {
         build_child_env(&self.app_env, &self.path, adapter, profile_env, &[])
     }
+
+    /// Like [`Self::child_env`] for running the agent program at `program`: the folder that
+    /// holds it is put first on `PATH`. A tool installed through npm and a version manager
+    /// (nvm, Volta, asdf) is a script that starts `node` through `/usr/bin/env`, and `node`
+    /// sits beside it, in a folder a Dock-launched app does not have on its `PATH`. A `PATH`
+    /// set in the profile still replaces this, since the user chose it.
+    pub fn child_env_for(
+        &self,
+        adapter: AgentAdapter,
+        profile_env: &[EnvVar],
+        program: &Path,
+    ) -> Result<ChildEnv, super::AgentError> {
+        let path = path_with_program_dir(&self.path, program);
+        build_child_env(&self.app_env, &path, adapter, profile_env, &[])
+    }
+}
+
+/// `base` with the folders that hold `program` put first. That is the folder it was found in,
+/// and the folder of the file a symbolic link points to when that differs. Only the program's
+/// own folders are added, nothing else from the user's shell.
+pub fn path_with_program_dir(base: &OsStr, program: &Path) -> OsString {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut add = |dir: Option<&Path>| {
+        if let Some(dir) = dir.filter(|dir| dir.is_absolute()) {
+            if !dirs.iter().any(|known| known == dir) {
+                dirs.push(dir.to_path_buf());
+            }
+        }
+    };
+    add(program.parent());
+    if let Ok(resolved) = fs::canonicalize(program) {
+        add(resolved.parent());
+    }
+    dirs.extend(std::env::split_paths(base));
+    std::env::join_paths(dirs).unwrap_or_else(|_| base.to_owned())
 }
 
 /// Where an agent's program was found.
@@ -239,11 +300,16 @@ pub fn find_binary(
 }
 
 /// The first non-empty line of `<program> --version`, shortened if very long.
+///
+/// Credential-looking values from the profile are removed from the line **before** it is
+/// shortened. Shortening first could cut a secret in half, and the leftover start of it would
+/// no longer match anything that can be removed.
 pub fn read_version(
     program: &Path,
     child_env: &ChildEnv,
     cwd: &Path,
     timeout: Duration,
+    redactor: &Redactor,
 ) -> Result<String, String> {
     let output = run_quick(program, &["--version"], child_env, cwd, timeout)
         .map_err(|err| format!("Asking for the version {err}."))?;
@@ -254,7 +320,9 @@ pub fn read_version(
         .map(str::trim)
         .find(|line| !line.is_empty());
     match line {
-        Some(line) if output.status.success() => Ok(line.chars().take(200).collect()),
+        Some(line) if output.status.success() => {
+            Ok(redactor.redact(line).chars().take(200).collect())
+        }
         _ => Err("The program did not report a version.".to_owned()),
     }
 }
@@ -562,7 +630,14 @@ mod tests {
             "echo; echo '2.1.332 (Claude Code)'; echo more",
         );
         let env = m.env.child_env(AgentAdapter::ClaudeCode, &[]).unwrap();
-        let version = read_version(&script, &env, m.root.path(), Duration::from_secs(5)).unwrap();
+        let version = read_version(
+            &script,
+            &env,
+            m.root.path(),
+            Duration::from_secs(5),
+            &Redactor::default(),
+        )
+        .unwrap();
         assert_eq!(version, "2.1.332 (Claude Code)");
     }
 
@@ -573,7 +648,14 @@ mod tests {
         for body in ["exit 2", "true", "echo broken >&2; exit 1"] {
             let script = write_script(&m.bin(), "claude", body);
             assert!(
-                read_version(&script, &env, m.root.path(), Duration::from_secs(5)).is_err(),
+                read_version(
+                    &script,
+                    &env,
+                    m.root.path(),
+                    Duration::from_secs(5),
+                    &Redactor::default()
+                )
+                .is_err(),
                 "{body}"
             );
         }
@@ -585,8 +667,14 @@ mod tests {
         let env = m.env.child_env(AgentAdapter::ClaudeCode, &[]).unwrap();
         let script = write_script(&m.bin(), "claude", "sleep 30");
         let started = Instant::now();
-        let err =
-            read_version(&script, &env, m.root.path(), Duration::from_millis(300)).unwrap_err();
+        let err = read_version(
+            &script,
+            &env,
+            m.root.path(),
+            Duration::from_millis(300),
+            &Redactor::default(),
+        )
+        .unwrap_err();
         assert!(err.contains("did not finish in time"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(5));
     }
@@ -596,7 +684,14 @@ mod tests {
         let m = Machine::new();
         let env = m.env.child_env(AgentAdapter::ClaudeCode, &[]).unwrap();
         let script = write_script(&m.bin(), "claude", &format!("echo {}", "v".repeat(500)));
-        let version = read_version(&script, &env, m.root.path(), Duration::from_secs(5)).unwrap();
+        let version = read_version(
+            &script,
+            &env,
+            m.root.path(),
+            Duration::from_secs(5),
+            &Redactor::default(),
+        )
+        .unwrap();
         assert_eq!(version.chars().count(), 200);
     }
 }

@@ -5,12 +5,15 @@
 //! have started helpers. Long-running agent runs use the supervisor instead.
 
 use std::{
-    io::Read,
-    os::unix::process::CommandExt,
+    io::{self, Read},
+    os::{fd::AsRawFd, unix::process::CommandExt},
     path::Path,
     process::{Command, ExitStatus, Stdio},
-    sync::mpsc,
-    thread,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -50,12 +53,44 @@ impl std::fmt::Display for QuickError {
     }
 }
 
-fn spawn_reader<R: Read + Send + 'static>(mut pipe: R) -> mpsc::Receiver<Vec<u8>> {
-    let (tx, rx) = mpsc::sync_channel(1);
+/// How often a reader thread looks up from waiting for output to see whether it was told to
+/// stop. A stopped reader ends within about this long.
+const READ_POLL_MS: i32 = 50;
+
+/// Reads `pipe` on its own thread until it closes or `stop` is set, keeping at most
+/// `OUTPUT_CAP` bytes and dropping the rest so a chatty command cannot block on a full pipe.
+///
+/// A helper that escapes the command's process group can keep the pipe open after the command
+/// is gone, so a plain blocking read could wait forever and leave a thread (and a file
+/// descriptor) behind on every call. This waits for output with a short timeout instead, so
+/// the thread can always be stopped and joined.
+fn spawn_reader<R: Read + AsRawFd + Send + 'static>(
+    mut pipe: R,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<Vec<u8>> {
     thread::spawn(move || {
+        let fd = pipe.as_raw_fd();
         let mut kept = Vec::new();
         let mut chunk = [0u8; 8192];
-        loop {
+        while !stop.load(Ordering::Acquire) {
+            let mut poll_fd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `poll_fd` is a valid `pollfd` that lives for the whole call, and the
+            // count of 1 matches it.
+            let ready = unsafe { libc::poll(&mut poll_fd, 1, READ_POLL_MS) };
+            if ready < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if ready == 0 {
+                continue;
+            }
+            // Something is readable, or the other end closed, which reads as zero bytes.
             match pipe.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
@@ -64,9 +99,29 @@ fn spawn_reader<R: Read + Send + 'static>(mut pipe: R) -> mpsc::Receiver<Vec<u8>
                 }
             }
         }
-        let _ = tx.send(kept);
-    });
-    rx
+        kept
+    })
+}
+
+/// Waits up to `grace` for the readers to reach the end of their pipes, then tells any that
+/// are still waiting to stop, and joins them all. Every thread started by `run_quick` ends
+/// here, whatever way the command ended.
+fn finish_readers(
+    stop: &AtomicBool,
+    readers: [Option<JoinHandle<Vec<u8>>>; 2],
+    grace: Duration,
+) -> [Vec<u8>; 2] {
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline && readers.iter().flatten().any(|reader| !reader.is_finished())
+    {
+        thread::sleep(Duration::from_millis(5));
+    }
+    stop.store(true, Ordering::Release);
+    readers.map(|reader| {
+        reader
+            .map(|reader| reader.join().unwrap_or_default())
+            .unwrap_or_default()
+    })
 }
 
 /// Signals every process in the group led by `leader`.
@@ -80,6 +135,9 @@ fn kill_group(leader: u32) {
 
 /// Runs `program` with `args` in `cwd`, with exactly the environment `env` and no standard
 /// input, and waits at most `timeout`.
+///
+/// When this returns, the command and everything in its process group are stopped and the
+/// reader threads have ended.
 pub fn run_quick(
     program: &Path,
     args: &[&str],
@@ -101,8 +159,17 @@ pub fn run_quick(
         .spawn()
         .map_err(|err| QuickError::Spawn(err.to_string()))?;
     let leader = child.id();
-    let stdout_rx = child.stdout.take().map(spawn_reader);
-    let stderr_rx = child.stderr.take().map(spawn_reader);
+    let stop = Arc::new(AtomicBool::new(false));
+    let readers = [
+        child
+            .stdout
+            .take()
+            .map(|pipe| spawn_reader(pipe, Arc::clone(&stop))),
+        child
+            .stderr
+            .take()
+            .map(|pipe| spawn_reader(pipe, Arc::clone(&stop))),
+    ];
 
     let started = Instant::now();
     let deadline = started + timeout;
@@ -113,32 +180,28 @@ pub fn run_quick(
             Err(err) => {
                 kill_group(leader);
                 let _ = child.wait();
+                finish_readers(&stop, readers, Duration::from_millis(250));
                 return Err(QuickError::Spawn(err.to_string()));
             }
         }
         if Instant::now() >= deadline {
             kill_group(leader);
             let _ = child.wait();
+            finish_readers(&stop, readers, Duration::from_millis(250));
             return Err(QuickError::TimedOut);
         }
         thread::sleep(
             (started.elapsed() / 8).clamp(Duration::from_micros(500), Duration::from_millis(15)),
         );
     };
-    // Stop anything the command left running in its group.
+    // Stop anything the command left running in its group. That closes the pipes, so the
+    // readers normally reach the end at once. If something escaped the group and still holds
+    // a pipe, they are stopped after a short wait and the rest of its output is dropped.
     kill_group(leader);
-
-    let collect = |rx: Option<mpsc::Receiver<Vec<u8>>>| -> Vec<u8> {
-        let Some(rx) = rx else { return Vec::new() };
-        // The pipe closes once the group is gone, so this is normally instant. If something
-        // escaped the group and holds it open, give up on the rest of the output.
-        let wait = deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(250));
-        rx.recv_timeout(wait).unwrap_or_default()
-    };
-    let stdout = collect(stdout_rx);
-    let stderr = collect(stderr_rx);
+    let grace = deadline
+        .saturating_duration_since(Instant::now())
+        .clamp(Duration::from_millis(250), Duration::from_secs(2));
+    let [stdout, stderr] = finish_readers(&stop, readers, grace);
     Ok(QuickOutput {
         status,
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
@@ -350,6 +413,75 @@ mod tests {
         assert_eq!(output.stdout.len(), OUTPUT_CAP);
         assert_eq!(output.stderr, "end\n");
         assert!(output.status.success());
+    }
+
+    #[test]
+    fn a_reader_stops_when_asked_even_though_the_pipe_stays_open() {
+        let (reader, _writer) = std::io::pipe().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = spawn_reader(reader, Arc::clone(&stop));
+        thread::sleep(Duration::from_millis(120));
+        assert!(
+            !handle.is_finished(),
+            "the reader gave up while the pipe was still open"
+        );
+        stop.store(true, Ordering::Release);
+        let started = Instant::now();
+        let kept = handle.join().unwrap();
+        assert!(kept.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_reader_keeps_what_arrived_before_it_was_stopped() {
+        use std::io::Write;
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = spawn_reader(reader, Arc::clone(&stop));
+        writer.write_all(b"partial output").unwrap();
+        thread::sleep(Duration::from_millis(200));
+        stop.store(true, Ordering::Release);
+        assert_eq!(handle.join().unwrap(), b"partial output");
+    }
+
+    #[test]
+    fn a_helper_that_escapes_the_group_and_holds_the_pipe_cannot_hold_the_command() {
+        if Command::new("perl").arg("-e").arg("1").status().is_err() {
+            return; // needs perl to start a helper in a new session
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("escaped.pid");
+        let script = write_script(
+            dir.path(),
+            "escapes",
+            &format!(
+                "perl -MPOSIX -e 'POSIX::setsid(); exec \"sleep\", \"30\"' &\necho $! > {}\necho visible",
+                pid_file.display()
+            ),
+        );
+        let started = Instant::now();
+        let output = run_quick(
+            &script,
+            &[],
+            &env_with(&[]),
+            dir.path(),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        // The helper outlives the command and keeps its output pipe open for 30 seconds, but
+        // the call returns after a short wait with what was printed, and its readers have ended.
+        assert_eq!(output.stdout, "visible\n");
+        assert!(elapsed < Duration::from_secs(5), "waited {elapsed:?}");
+        // Clean up the helper this test deliberately left running.
+        let pid: i32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
     }
 
     #[test]
