@@ -339,6 +339,78 @@ Available when GitHub is connected and the branch has a change request. It uses 
 
 When the branch gains new commits, the next review covers only the incremental diff. Comments the new commits resolved are marked `fixed`, and comments that can no longer be mapped are marked `stale`, never dropped.
 
+## UX
+
+### Where review lives
+
+Review lives **in place, in a new Review tab in the bottom pane.** The bottom pane already has a tab strip (the Commit and Changes tabs in `BottomPaneBar`, `Inspector/CommitInspectorView.swift`), a draggable divider, collapse, and a maximize toggle, all provided by `PersistentVSplit`. A third tab reuses all of that and keeps the graph visible above.
+
+- **The tab stays bound to its review.** Selecting other commits in the graph keeps changing the Commit and Changes tabs as usual, but the Review tab keeps showing the review that was opened, much as compare mode keeps its state until closed. The user can browse the graph while reviewing.
+- **Opening a review expands the pane.** Review needs more room than a commit view, so opening it maximizes the bottom pane (the existing maximize mode, as clicking Working Changes already expands it). The user can drag it back down to see the graph.
+- **Several reviews, one tab.** A switcher at the left of the tab's header lists the reviews in this repository with their status. With nothing selected, the tab shows the **reviews list** (the multi-branch board in its simplest form), so the board is the tab's landing view rather than a separate place.
+- **When the tab appears.** It is present whenever the repository has at least one review, or the selected commit carries a branch head (the tab then shows a "Review this branch" prompt). Otherwise it stays out of the way.
+
+### Entry points
+
+There is **no toolbar button** in the first version. Revisit once the board exists.
+
+1. **Graph context menu.** Right-clicking a commit row that carries a branch head adds `Review 'feature-x'…`. The graph menu is built per commit row (`menuNeedsUpdate` in `Graph/CommitTableView.swift`), and a row can carry several branches, so when there is more than one head the entries go in a submenu, the same pattern the menu already uses for "Remove Worktree…". Remote-tracking branches (`origin/feature-x`) are included, since reviewing someone else's fetched work is a main use. Tags are not.
+2. **Sidebar branch rows.** The same entry on local and remote branches in the sidebar's context menu. If the sidebar supports multi-selecting branches, `Review N Branches…` queues them with a shared context and agent.
+3. **A menu bar command** (in `App/RepositoryCommands.swift`) for the selected branch, for discoverability and a keyboard shortcut. The shortcut must be checked against existing ones.
+
+A refinement for later: make the branch chip itself right-clickable, so a specific chip on a multi-branch row can be targeted directly.
+
+### Starting a review
+
+Choosing "Review…" never starts an agent immediately, because a run uses the user's subscription or gateway. It opens the Review tab on a **draft review** with the setup form inline in the tab (no modal, so the expanding Context field has room and does not open a sheet from a sheet):
+
+- **Branch and base.** The base is picked automatically (the upstream, else the default branch) and can be changed from a picker. Show the merge-base and the commit count.
+- **Diff size,** for example "12 files, +340 −90", with a warning when it is very large.
+- **Agent and profile,** with its status from discovery. A signed-out or missing agent shows the fix (the sign-in instructions, or a link to the Agents pane) right there, so a run never fails because setup was skipped.
+- **Context field** (expandable) and the focus toggles.
+- A one-line note that the review runs in a separate worktree and does not touch the working copy or the checked-out branch.
+- **Start Review.** Holding ⌥ while choosing the menu entry, or a setting, starts immediately with the last-used settings.
+
+First use with no agent configured: the draft leads with "Set up an agent" and opens the Agents pane.
+
+### The Review tab
+
+The tab has three areas, all inside the maximized bottom pane:
+
+```
+┌ header: [feature-x ▾]  base main · 12 files +340 -90 · ● Reviewing…  [Start/Re-review] ┐
+├ files (riskiest first) ┬ diff with comment annotations ┬ comments and conversation ────┤
+│ ● auth/token.swift  ⚠  │                               │ ⚠ 2 high · 3 suggested         │
+│ ○ db/migrate.sql    ⚠  │  (the existing diff view)     │ ──────────────────────────── │
+│ ○ tests/...            │                               │ comment cards: accept /        │
+│                        │                               │ dismiss / edit / ask           │
+│ [All changes | By commit]                              │ ──────────────────────────── │
+│                        │                               │ conversation + composer        │
+└────────────────────────┴───────────────────────────────┴──────────────────────────────┘
+```
+
+- **Files** are ordered by the reviewer focus map. A toggle switches between the whole diff (merge base to head) and per-commit views.
+- **The diff** reuses the existing diff view. It needs support for inline annotation rows, which has to be checked against the current implementation of the diff table.
+- **Comments and conversation** share the right column: the comment list on top and the conversation below it with its composer (the expanding text area from *Context input*).
+- **Footer or header actions** for the endings: Copy as Markdown, Copy as prompt, and Post to GitHub when connected (see *Review flow*).
+- Narrow windows: the right column collapses to a drawer.
+
+### Background status
+
+Reviews keep running when the user leaves the tab or selects other commits.
+
+- **Badges** on branch rows in the sidebar and branch chips in the graph: a spinner while running, a count when comments are waiting, a check when done.
+- The Review tab label shows a dot or count when something needs attention.
+- A macOS notification fires when a run finishes while GitCraft is not frontmost.
+
+### Multiple branches
+
+Multi-select in the sidebar leads to one shared start form (agent, context, focus) and creates a review per branch, with the reviews list as the landing view. The concurrency cap decides how many run at once, and the rest wait in the queue with visible status.
+
+### UI testing
+
+Elements get accessibility identifiers following the existing convention (for example `review-tab`, `review-start`, `review-context`, `review-comment-accept`). UI tests for this run only on macOS and under the `run-ui-tests` label, so they must not be claimed as passing from a Linux session.
+
 ## Worktrees
 
 Each review run gets its own detached linked worktree, which gives isolation and lets runs execute in parallel. The Rust core already lists and manages worktrees (`worktree.rs`, `ops/worktrees.rs`), so the run supervisor builds on those.
@@ -523,7 +595,7 @@ src/host/      mod.rs (trait, models, registry), github.rs
 ### macOS app (`macos-app/Sources/`)
 
 - Commit composer: the Generate button and preset menu in the existing commit fields, reusing the commit draft state.
-- A new `Review/` feature folder: the multi-branch board, the run detail view, and the findings triage UI.
+- A new `Review/` feature folder: the Review tab (reviews list, draft form, files, comments, conversation) and its state. The tab is added to the bottom pane's tab strip (`BottomPaneBar` and the `CommitPaneTab` enum), and the entry points are added to the graph and sidebar context menus and the menu bar commands.
 - Review comments appear as annotations in the existing diff view, with accept, dismiss, edit, add-comment, and ask-the-reviewer actions, and a conversation panel beneath the comment list (see *Review flow*).
 - The Context field described in *Review context* reuses the expanding-editor pattern from the commit description (`ExpandedDescriptionSheet`, generalized with a title parameter) but not its line-joining inline editor.
 - State follows the existing `RepoTab` pattern, with review state in its own extension file.
@@ -534,8 +606,8 @@ src/host/      mod.rs (trait, models, registry), github.rs
 Each phase should ship and be useful on its own.
 
 1. **Agent foundation and AI commit messages.** Agent definitions with presets for Claude Code and Codex, discovery (known locations plus the login shell, custom path), version and status checks, the Agents settings pane at the Tower baseline (state, how-to-sign-in instructions, Re-check, Test agent, API key and gateway profiles in the Keychain), the supervisor, and the first adapters. Commit message generation is the first consumer: the Generate button, presets and custom prompts, the off switch, and the privacy notice. No review UI yet. This phase is the smallest useful thing that proves discovery, status, supervision, and parsing end to end.
-2. **Single-branch AI review.** Pick a branch and a base and get a review, with no connection or ticket needed. Worktree per run with agent config stripped, schema-in-prompt findings (or native schema output where the agent supports it), annotations in the diff view, the inferred context bundle (diff, commit messages, branch name, conventions), the Context text area for pasted ticket text, links, and notes, the intent-vs-diff check, and local storage. The first slice of the review flow: triage (accept, dismiss with reason, edit, add your own comments), a review conversation with post-run follow-up turns and agent proposals, Copy as Markdown, and Copy as prompt. No GitHub.
-3. **Multi-branch board.** Review queue with concurrency cap, cost estimates, cancel and retry, the reviewer focus map, and cross-branch conflict warnings using `git merge-tree`.
+2. **Single-branch AI review.** Pick a branch and a base (graph or sidebar context menu, or the menu bar command) and get a review in the new Review tab, with no connection or ticket needed. Worktree per run with agent config stripped, schema-in-prompt findings (or native schema output where the agent supports it), annotations in the diff view, the inferred context bundle (diff, commit messages, branch name, conventions), the Context text area for pasted ticket text, links, and notes, the intent-vs-diff check, and local storage. The first slice of the review flow: triage (accept, dismiss with reason, edit, add your own comments), a review conversation with post-run follow-up turns and agent proposals, Copy as Markdown, and Copy as prompt. No GitHub.
+3. **Multi-branch reviews.** Sidebar multi-select, the reviews list as the tab's landing view, background badges and notifications, review queue with concurrency cap, cost estimates, cancel and retry, the reviewer focus map, and cross-branch conflict warnings using `git merge-tree`.
 4. **Incremental re-review and steering.** Re-review only what changed since the last reviewed commit, with comment re-mapping across new commits and rebases. Steering gets fuller here: queued messages while a run is active, stop and restart with a new message, session resume where agents support it, and standing instructions promoted to a per-repository list.
 5. **GitHub.** The `GitHost` interface and GitHub implementation, login flows, post accepted comments as a pending review, pull in existing threads and replies, check status, and open a change request. Also: ticket-link detection in PR text and fetching linked GitHub issues as review context.
 6. **Polish.** In-app sign-in for agents whose terms allow it (see *In-app sign-in*), the local MCP `report_finding` server, reviewer scorecards, commit message generation for amend and squash, and more adapters.
@@ -586,5 +658,7 @@ The `GitHost` interface and contract tests are defined in phase 2's design work,
 9. A verified read-only configuration for Gemini CLI, and whether Codex's `codex review` supports structured output.
 10. Whether any of the three agents accepts input mid-run, and each agent's resume command. The review conversation is designed to work without either, so this only improves it.
 11. Whether per-repository standing instructions can be shared with a team (for example through a committed file), and if so where it lives. For now they are local and never committed.
-12. Whether posted comments carry an "AI-assisted" label by default, off by default, or ask each time.
-13. How findings should be shared with teammates who do not use GitCraft, beyond Markdown export.
+12. Whether the Review tab is always visible or appears only when a review exists or the selected commit has a branch head (this design assumes the latter), and whether the setup form should be inline in the tab (assumed) or a sheet like the app's other operations.
+13. Whether a toolbar button is worth adding once the reviews list exists. It is left out of the first version.
+14. Whether posted comments carry an "AI-assisted" label by default, off by default, or ask each time.
+15. How findings should be shared with teammates who do not use GitCraft, beyond Markdown export.
