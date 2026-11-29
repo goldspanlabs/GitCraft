@@ -1683,6 +1683,67 @@ fn discard_all_leaves_submodule_changes_even_when_git_recurses_submodules() {
 }
 
 #[test]
+fn discard_all_refuses_to_overwrite_an_ignored_file_staged_for_removal() {
+    let dir = init_repo_with_commit();
+    run_git(dir.path(), &["rm", "-q", "--cached", "a.txt"]);
+    write(dir.path(), ".gitignore", "a.txt\n");
+    write(dir.path(), "a.txt", "local data\n");
+    write(dir.path(), "untracked.txt", "untracked\n");
+
+    let error = open(dir.path()).discard_all().unwrap_err();
+
+    assert!(error.to_string().contains("Ignored local files"), "{error}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "local data\n"
+    );
+    assert!(
+        dir.path().join("untracked.txt").exists(),
+        "nothing is discarded when the discard is refused"
+    );
+}
+
+/// Adds a submodule at `lib` and leaves a modified, an untracked and an ignored file in it.
+fn add_dirty_submodule(dir: &Path, library: &Path) {
+    let url = library.to_str().unwrap();
+    run_git(
+        dir,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            url,
+            "lib",
+        ],
+    );
+    write(dir, "lib/a.txt", "unsaved submodule work\n");
+    write(dir, "lib/new.txt", "untracked\n");
+}
+
+#[test]
+fn discard_all_keeps_the_checkout_of_a_submodule_that_is_only_staged() {
+    let library = init_repo_with_commit();
+    for dir in [init_repo_with_commit(), init_repo()] {
+        add_dirty_submodule(dir.path(), library.path());
+        write(dir.path(), "staged.txt", "staged\n");
+        run_git(dir.path(), &["add", "staged.txt"]);
+
+        open(dir.path()).discard_all().unwrap();
+
+        assert_eq!(
+            fs::read_to_string(dir.path().join("lib/a.txt")).unwrap(),
+            "unsaved submodule work\n"
+        );
+        assert!(dir.path().join("lib/new.txt").exists());
+        assert!(!dir.path().join("staged.txt").exists());
+        assert!(!dir.path().join(".gitmodules").exists());
+        assert!(!run_git(dir.path(), &["ls-files"]).contains("lib"));
+    }
+}
+
+#[test]
 fn discard_all_if_idle_leaves_a_merge_another_session_started() {
     let dir = repo_with_conflicting_branch();
     let discarding = open(dir.path());

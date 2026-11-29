@@ -1,5 +1,7 @@
 use std::io;
 
+use super::ignored_paths::IgnoredPaths;
+
 use crate::{
     diff, git_cli,
     validation::{has_head, ignore_rule, is_tracked},
@@ -93,19 +95,46 @@ impl RepoSession {
 
     /// The caller holds the mutation lock.
     fn discard_all_locked(&self) -> Result<(), GitCraftError> {
+        let has_head = has_head(&self.path);
+        if has_head {
+            // A path staged for removal and now ignored survives the clean, but the reset
+            // would write the committed file over it. Refuse before changing anything.
+            IgnoredPaths::read(&self.path)?.check_tree(&self.path, "HEAD", "discard")?;
+        }
         // Clean first, while the working tree's ignore rules still apply: a reset can take
         // away an uncommitted `.gitignore` rule, and cleaning after it would delete the files
         // that rule protected.
         git_cli::mutate(&self.path, &["clean", "-fd"])?;
-        if has_head(&self.path) {
+        if has_head {
             // Overrides `submodule.recurse`, which would reset submodules too.
             git_cli::mutate(
                 &self.path,
                 &["reset", "--hard", "--no-recurse-submodules", "HEAD"],
             )?;
         } else {
+            // A forced `git rm` deletes a submodule's checkout with whatever is in it, so
+            // take submodules out of the index only.
+            self.unstage_submodules()?;
             git_cli::mutate(&self.path, &["rm", "-rf", "--ignore-unmatch", "--", "."])?;
         }
+        Ok(())
+    }
+
+    /// Removes every submodule entry from the index, leaving its folder alone.
+    fn unstage_submodules(&self) -> Result<(), GitCraftError> {
+        let index = git_cli::run(&self.path, &["ls-files", "--stage", "-z"])?;
+        // Each entry is "<mode> <oid> <stage>\t<path>"; mode 160000 is a submodule.
+        let submodules: Vec<&str> = index
+            .split('\0')
+            .filter(|entry| entry.starts_with("160000 "))
+            .filter_map(|entry| entry.split_once('\t').map(|(_, path)| path))
+            .collect();
+        if submodules.is_empty() {
+            return Ok(());
+        }
+        let mut args = vec!["update-index", "--force-remove", "--"];
+        args.extend(submodules);
+        git_cli::mutate(&self.path, &args)?;
         Ok(())
     }
 
