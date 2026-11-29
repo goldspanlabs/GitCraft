@@ -361,7 +361,13 @@ impl RepoSession {
                 )));
             }
             let before = self.head_position();
-            let mut args = vec!["merge"];
+            let mut args = if matches!(merge_type, MergeType::Squash) {
+                vec!["merge"]
+            } else {
+                // An undo record must describe a completed merge, even when local
+                // branch configuration requests --no-commit or --squash.
+                vec!["merge", "--no-squash", "--commit"]
+            };
             match merge_type {
                 MergeType::Default => {}
                 MergeType::NoFastForward => args.push("--no-ff"),
@@ -417,7 +423,8 @@ impl RepoSession {
     /// Rebases the checked-out branch onto `commit`.
     pub fn rebase_onto(&self, commit: String) -> Result<Option<HeadMove>, GitCraftError> {
         let commit = validate_ref_arg(&commit)?;
-        self.mutate_tracking_head(&["rebase", &commit])
+        // Only HEAD is captured in HeadMove; other branch refs must stay untouched.
+        self.mutate_tracking_head(&["rebase", "--no-update-refs", &commit])
     }
 
     pub fn abort_rebase(&self) -> Result<(), GitCraftError> {
@@ -494,6 +501,7 @@ impl RepoSession {
                     "The branch has changed since then, so there's nothing to undo.",
                 ));
             }
+            self.check_existing_head_locks(&expected)?;
             // `reset --keep` resets the index even for files the move doesn't touch, which
             // would quietly unstage them.
             if mode == ResetMode::Keep
@@ -502,6 +510,9 @@ impl RepoSession {
                 return Err(GitCraftError::message(
                     "Commit or unstage your staged changes first: this would unstage them.",
                 ));
+            }
+            if mode == ResetMode::Keep {
+                self.check_untracked_collisions(&target)?;
             }
             git_cli::mutate(&self.path, &["reset", reset_flag(mode), &target])
         })
@@ -514,12 +525,19 @@ impl RepoSession {
         expected: HeadPosition,
         target: HeadPosition,
     ) -> Result<(), GitCraftError> {
+        // Validate before any query: diff accepts options such as --output that write files.
+        validate_ref_arg(&target.oid)?;
+        if let Some(branch) = target.branch.as_deref() {
+            validate_ref_arg(branch)?;
+        }
         self.with_mutation_lock(|| {
             if self.head_position().as_ref() != Some(&expected) {
                 return Err(GitCraftError::message(
                     "HEAD has changed since then, so there's nothing to undo.",
                 ));
             }
+            self.check_existing_head_locks(&expected)?;
+            self.check_untracked_collisions(&target.oid)?;
             if let Some(branch_ref) = target.branch.as_deref() {
                 if self.ref_oid(branch_ref.to_owned()).as_deref() != Some(target.oid.as_str()) {
                     return Err(GitCraftError::message(
@@ -534,6 +552,147 @@ impl RepoSession {
                 git_cli::mutate(&self.path, &["checkout", "--detach", &oid, "--"])
             }
         })
+    }
+
+    /// Reset can change the index/worktree before discovering a ref lock. Refuse
+    /// locks that already exist before starting. Git still acquires its own locks;
+    /// this is not an atomic transaction with unrelated external Git processes.
+    fn check_existing_head_locks(&self, expected: &HeadPosition) -> Result<(), GitCraftError> {
+        let branch_lock = expected
+            .branch
+            .as_ref()
+            .map(|branch| format!("{branch}.lock"));
+        let mut names = vec!["HEAD.lock", "index.lock"];
+        if let Some(ref lock) = branch_lock {
+            names.push(lock);
+        }
+        for lock in self.git_paths(&names)? {
+            match std::fs::symlink_metadata(lock) {
+                Ok(_) => return Err(GitCraftError::message(
+                    "Another Git operation has locked this checkout. Retry undo or redo when it finishes.",
+                )),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Probe only paths Git will materialize. Collapse wholly untracked directories,
+    /// so ignored caches are not enumerated unless a restored path enters them.
+    /// Filesystem identities retain case/normalization alias protection; tracked
+    /// leaves are owned by Git, so unrelated hard links do not cause false conflicts.
+    fn check_untracked_collisions(&self, target: &str) -> Result<(), GitCraftError> {
+        use std::{
+            collections::{HashMap, HashSet},
+            ffi::OsStr,
+            io::ErrorKind,
+            os::unix::{ffi::OsStrExt, fs::MetadataExt},
+            path::Path,
+        };
+        let target = validate_ref_arg(target)?;
+        let incoming = git_cli::run_bytes(
+            &self.path,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-renames",
+                "--ignore-submodules=none",
+                "--name-only",
+                "--diff-filter=ACMT",
+                "-z",
+                "HEAD",
+                &target,
+                "--",
+            ],
+        )?;
+        if incoming.is_empty() {
+            return Ok(());
+        }
+        let local = git_cli::run_bytes(
+            &self.path,
+            &[
+                "ls-files",
+                "--others",
+                "--directory",
+                "--no-empty-directory",
+                "-z",
+            ],
+        )?;
+        if local.is_empty() {
+            return Ok(());
+        }
+        let index = git_cli::run_bytes(&self.path, &["ls-files", "-z"])?;
+        let tracked: HashSet<_> = index.split(|byte| *byte == 0).collect();
+        let identity = |metadata: &std::fs::Metadata| (metadata.dev(), metadata.ino());
+        let mut files = HashSet::new();
+        let mut directories = HashSet::new();
+        let mut collapsed = HashSet::new();
+        let mut visited = HashSet::new();
+        for name in local.split(|byte| *byte == 0).filter(|p| !p.is_empty()) {
+            let path = Path::new(OsStr::from_bytes(name.strip_suffix(b"/").unwrap_or(name)));
+            let metadata = std::fs::symlink_metadata(self.path.join(path))?;
+            if metadata.is_dir() {
+                collapsed.insert(identity(&metadata));
+                directories.insert(identity(&metadata));
+            } else {
+                files.insert(identity(&metadata));
+            }
+            for parent in path
+                .ancestors()
+                .skip(1)
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                if visited.insert(parent) {
+                    directories.insert(identity(&std::fs::symlink_metadata(
+                        self.path.join(parent),
+                    )?));
+                }
+            }
+        }
+        let mut cache = HashMap::new();
+        for name in incoming.split(|byte| *byte == 0).filter(|p| !p.is_empty()) {
+            let path = Path::new(OsStr::from_bytes(name));
+            let prefixes: Vec<_> = path
+                .ancestors()
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect();
+            let mut inside_untracked = false;
+            for prefix in prefixes.into_iter().rev() {
+                let entry = if let Some(entry) = cache.get(prefix) {
+                    *entry
+                } else {
+                    let entry = match std::fs::symlink_metadata(self.path.join(prefix)) {
+                        Ok(metadata) => Some((metadata.is_dir(), identity(&metadata))),
+                        Err(error) if error.kind() == ErrorKind::NotFound => None,
+                        Err(error) => return Err(error.into()),
+                    };
+                    cache.insert(prefix, entry);
+                    entry
+                };
+                let Some((is_dir, id)) = entry else {
+                    break;
+                };
+                let leaf = prefix == path;
+                // A tracked file may be replaced by another tracked file or by a
+                // directory. Git protects its edits; a backup hard link is separate.
+                if !is_dir && tracked.contains(prefix.as_os_str().as_bytes()) {
+                    break;
+                }
+                let collision = if is_dir {
+                    leaf && directories.contains(&id)
+                } else {
+                    inside_untracked || files.contains(&id)
+                };
+                if collision {
+                    return Err(GitCraftError::message(format!(
+                        "Move or stash the untracked or ignored data at '{}' first: this would overwrite it.", prefix.display()
+                    )));
+                }
+                inside_untracked |= collapsed.contains(&id);
+            }
+        }
+        Ok(())
     }
 
     /// Resolves `full_ref` (e.g. `refs/heads/main` or `refs/tags/v1.0`) to its direct object OID,

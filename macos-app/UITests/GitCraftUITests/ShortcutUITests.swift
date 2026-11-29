@@ -229,6 +229,65 @@ final class ShortcutUITests: XCTestCase {
         XCTAssertTrue(title.waitForNonExistence(timeout: 10), "Escape closes the details")
     }
 
+    func testCommandZAndShiftCommandZUndoAndRedoARepositoryCommit() throws {
+        try launch(fixture: FixtureRepository.make(stagedChange: true))
+        let summary = app.textFields["commit-summary"]
+        XCTAssertTrue(summary.waitForExistence(timeout: 60))
+        let before = try fixture.commitID("HEAD")
+        summary.click()
+        summary.typeText("keyboard undo commit")
+        app.buttons["commit-button"].click()
+        XCTAssertTrue(waitUntil(timeout: 30) { (try? self.fixture.commitID("HEAD")) != before })
+        let committed = try fixture.commitID("HEAD")
+        XCTAssertTrue(app.tables.staticTexts["keyboard undo commit"].firstMatch.waitForExistence(timeout: 20))
+
+        // Select the graph row to move focus out of the commit text fields.
+        app.tables.staticTexts["keyboard undo commit"].firstMatch.click()
+        app.typeKey("z", modifierFlags: .command)
+        XCTAssertTrue(waitUntil(timeout: 30) { (try? self.fixture.commitID("HEAD")) == before },
+                      "⌘Z undoes the repository commit")
+        XCTAssertFalse(try fixture.stagedFiles().isEmpty, "undo keeps the committed changes staged")
+
+        // HEAD changes before the main actor records redo. Wait for that completion too.
+        let undid = app.staticTexts.matching(NSPredicate(format: "value BEGINSWITH 'Undid Commit.'")).firstMatch
+        XCTAssertTrue(undid.waitForExistence(timeout: 20))
+        app.typeKey("z", modifierFlags: [.command, .shift])
+        XCTAssertTrue(waitUntil(timeout: 30) { (try? self.fixture.commitID("HEAD")) == committed },
+                      "⇧⌘Z restores the exact commit")
+        XCTAssertTrue(try fixture.stagedFiles().isEmpty)
+    }
+
+    func testSheetTextUndoDoesNotConsumeAPendingRepositoryUndo() throws {
+        try launch(fixture: FixtureRepository.make(stagedChange: true))
+        let before = try fixture.commitID("HEAD")
+        let summary = app.textFields["commit-summary"]
+        XCTAssertTrue(summary.waitForExistence(timeout: 60))
+        summary.click()
+        summary.typeText("pending repository undo")
+        app.buttons["commit-button"].click()
+        let row = app.tables.staticTexts["pending repository undo"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 30))
+        let committed = try fixture.commitID("HEAD")
+        XCTAssertNotEqual(committed, before)
+        row.click()
+        app.typeKey("g", modifierFlags: [.command, .shift])
+        let name = app.sheets.textFields.firstMatch
+        XCTAssertTrue(name.waitForExistence(timeout: 10))
+        name.click()
+        name.typeText("pending-tag")
+        app.typeKey("z", modifierFlags: .command)
+        XCTAssertTrue(waitUntil(timeout: 10) { (name.value as? String) != "pending-tag" })
+        XCTAssertEqual(try fixture.commitID("HEAD"), committed)
+        app.typeKey("z", modifierFlags: [.command, .shift])
+        XCTAssertTrue(wait(for: name, toSatisfy: "value == %@", argument: "pending-tag", timeout: 10))
+        XCTAssertEqual(try fixture.commitID("HEAD"), committed)
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(name.waitForNonExistence(timeout: 10))
+        row.click()
+        app.typeKey("z", modifierFlags: .command)
+        XCTAssertTrue(waitUntil(timeout: 30) { (try? self.fixture.commitID("HEAD")) == before })
+    }
+
     // MARK: Undo in text
 
     func testCommandZUndoesTypingInTheCommitDescription() throws {

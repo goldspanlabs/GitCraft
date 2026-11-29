@@ -68,7 +68,14 @@ fn continued_rebase_with_other_ref_updates_does_not_offer_head_only_undo() {
     run_git(p, &["config", "rebase.updateRefs", "true"]);
     let original_other = rev(p, "saved-B");
     let s = open(p);
-    assert!(s.rebase_onto(source).is_err());
+    // Start outside the app: all app rebase entry points now disable update-refs.
+    let result = std::process::Command::new("git")
+        .args(["rebase", &source])
+        .current_dir(p)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(s.status().unwrap().is_rebasing);
     write(p, "a.txt", "resolved\n");
     run_git(p, &["add", "a.txt"]);
     let movement = s.continue_rebase_with_move().unwrap();

@@ -187,6 +187,13 @@ final class UndoStackTests: XCTestCase {
         XCTAssertEqual(try porcelain(), [" M README.md", "?? staged.txt"])
         XCTAssertEqual(try read("README.md"), "unstaged edit\n")
         XCTAssertEqual(try read("staged.txt"), "staged\n")
+        tab.redo()
+        try await waitFor("the mixed reset to be redone") {
+            try self.rev("main") == first && !tab.isBusy
+        }
+        XCTAssertEqual(try porcelain(), [" M README.md", "?? staged.txt"])
+        XCTAssertEqual(try read("README.md"), "unstaged edit\n")
+        XCTAssertEqual(try read("staged.txt"), "staged\n")
     }
 
     @MainActor
@@ -201,10 +208,17 @@ final class UndoStackTests: XCTestCase {
         try await waitFor("the revert") { tab.latestUndo != nil && !tab.isBusy }
         XCTAssertEqual(try read("README.md"), "hello\n")
         XCTAssertEqual(tab.undoMenuTitle, "Undo Revert")
+        let reverted = try rev("main")
 
         tab.undo()
         try await waitFor("the undo") { try self.rev("main") == change && tab.undoStack.isEmpty && !tab.isBusy }
         XCTAssertEqual(try read("README.md"), "changed\n")
+        XCTAssertEqual(try porcelain(), [])
+        tab.redo()
+        try await waitFor("the revert to be redone") {
+            try self.rev("main") == reverted && !tab.isBusy
+        }
+        XCTAssertEqual(try read("README.md"), "hello\n")
         XCTAssertEqual(try porcelain(), [])
     }
 
@@ -647,12 +661,19 @@ final class UndoStackTests: XCTestCase {
         try await waitFor("the amend to be recorded") {
             tab.latestUndo?.actionName == "Amend" && !tab.isBusy
         }
-        XCTAssertNotEqual(try rev("main"), committed)
+        let amended = try rev("main")
+        XCTAssertNotEqual(amended, committed)
 
         tab.undo()
         try await waitFor("the amend to be undone") {
             try self.rev("main") == committed && !tab.isBusy
         }
+
+        tab.redo()
+        try await waitFor("the amend to be redone") {
+            try self.rev("main") == amended && !tab.isBusy
+        }
+        XCTAssertEqual(try porcelain(), [])
     }
 
     @MainActor
@@ -701,6 +722,14 @@ final class UndoStackTests: XCTestCase {
         try await waitFor("the rebase to be undone") {
             try self.rev("main") == beforeRebase && !tab.isBusy
         }
+
+        tab.redo()
+        try await waitFor("the rebase to be redone") {
+            try self.rev("main") == rebased && !tab.isBusy
+        }
+        XCTAssertEqual(try read("main.txt"), "main\n")
+        XCTAssertEqual(try read("picked.txt"), "picked\n")
+        XCTAssertEqual(try porcelain(), [])
     }
 
     @MainActor
@@ -758,6 +787,11 @@ final class UndoStackTests: XCTestCase {
             tab.session.refOid(fullRef: "refs/heads/temp-branch") == mainTip && !tab.isBusy
         }
 
+        tab.redo()
+        try await waitFor("delete branch to be redone") {
+            tab.session.refOid(fullRef: "refs/heads/temp-branch") == nil && !tab.isBusy
+        }
+
         // Create and delete a local annotated tag.
         tab.createTag(name: "v1.0", target: nil, message: "Release 1.0", pushToRemote: false)
         try await waitFor("create tag to be recorded") {
@@ -785,5 +819,312 @@ final class UndoStackTests: XCTestCase {
         try await waitFor("delete tag to be undone") {
             tab.session.refOid(fullRef: "refs/tags/v1.0") != nil && !tab.isBusy
         }
+
+        tab.redo()
+        try await waitFor("delete tag to be redone") {
+            tab.session.refOid(fullRef: "refs/tags/v1.0") == nil && !tab.isBusy
+        }
+    }
+
+    @MainActor
+    func testFastForwardCanBeUndoneAndRedoneWithoutChangingTheCheckout() async throws {
+        let before = try rev("main")
+        let upstream = try rev("other")
+        try git(["update-ref", "refs/remotes/origin/main", upstream], in: repo)
+        try git(["checkout", "-q", "other"], in: repo)
+        try write("README.md", "local edit\n")
+        let tab = try RepoTab(url: repo)
+        defer { tab.stopWatcher() }
+
+        tab.fastForwardBranch("main")
+        try await waitFor("the fast-forward") {
+            try self.rev("main") == upstream && tab.latestUndo?.actionName == "Fast-Forward" && !tab.isBusy
+        }
+        tab.undo()
+        try await waitFor("the fast-forward undo") {
+            try self.rev("main") == before && tab.canRedo && !tab.isBusy
+        }
+        XCTAssertEqual(try rev("HEAD"), upstream)
+        XCTAssertEqual(try read("README.md"), "local edit\n")
+        XCTAssertEqual(try porcelain(), [" M README.md"])
+
+        tab.redo()
+        try await waitFor("the fast-forward redo") {
+            try self.rev("main") == upstream && tab.latestUndo?.actionName == "Fast-Forward" && !tab.isBusy
+        }
+        XCTAssertEqual(try git(["symbolic-ref", "--short", "HEAD"], in: repo).trimmed, "other")
+        XCTAssertEqual(try read("README.md"), "local edit\n")
+        XCTAssertEqual(try porcelain(), [" M README.md"])
+    }
+
+    @MainActor
+    func testRedoRefusalPreservesTheEntryAndLocalBytesUntilRetry() async throws {
+        try git(["checkout", "-q", "other"], in: repo)
+        try write("README.md", "picked readme\n")
+        try git(["commit", "-q", "-am", "change readme"], in: repo)
+        try git(["checkout", "-q", "main"], in: repo)
+        let tab = try RepoTab(url: repo)
+        defer { tab.stopWatcher() }
+        try await cherryPickOther(tab)
+        let picked = try rev("HEAD")
+        tab.undo()
+        try await waitFor("undo") { tab.canRedo && !tab.isBusy }
+        let entry = try XCTUnwrap(tab.latestRedo?.id)
+
+        for staged in [false, true] {
+            try write("README.md", "valuable edit\n")
+            if staged { try git(["add", "README.md"], in: repo) }
+            let index = try git(["ls-files", "--stage"], in: repo)
+            tab.redo()
+            try await waitFor("refused redo") { tab.errorMessage != nil && !tab.isBusy }
+            XCTAssertEqual(tab.latestRedo?.id, entry)
+            XCTAssertEqual(try read("README.md"), "valuable edit\n")
+            XCTAssertEqual(try git(["ls-files", "--stage"], in: repo), index)
+            try git(["reset", "-q", "--", "README.md"], in: repo)
+            try git(["checkout", "--", "README.md"], in: repo)
+            tab.errorMessage = nil
+        }
+        tab.redo()
+        try await waitFor("redo retry") { try self.rev("HEAD") == picked && !tab.isBusy }
+        XCTAssertTrue(tab.redoStack.isEmpty)
+    }
+
+    @MainActor
+    func testRedoAfterAnIndexLockFailureRemainsRetryable() async throws {
+        let tab = try RepoTab(url: repo)
+        defer { tab.stopWatcher() }
+        try await cherryPickOther(tab)
+        let picked = try rev("HEAD")
+        tab.undo()
+        try await waitFor("undo") { tab.canRedo && !tab.isBusy }
+        let entry = try XCTUnwrap(tab.latestRedo?.id)
+        let lock = repo.appendingPathComponent(".git/index.lock")
+        try Data().write(to: lock)
+        defer { try? FileManager.default.removeItem(at: lock) }
+        tab.redo()
+        try await waitFor("lock refusal") { tab.errorMessage != nil && !tab.isBusy }
+        XCTAssertEqual(tab.latestRedo?.id, entry)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: repo.appendingPathComponent("picked.txt").path))
+        try FileManager.default.removeItem(at: lock)
+        tab.redo()
+        try await waitFor("redo retry") { try self.rev("HEAD") == picked && !tab.isBusy }
+    }
+
+    @MainActor
+    func testMixedActionsUndoAllAndRedoAllRepeatedly() async throws {
+        let tab = try RepoTab(url: repo)
+        defer { tab.stopWatcher() }
+        let before = try rev("HEAD")
+        try await cherryPickOther(tab)
+        tab.revertCommit(try rev("HEAD"))
+        try await waitFor("revert") { tab.undoStack.count == 2 && !tab.isBusy }
+        let after = try rev("HEAD")
+        for _ in 0..<3 {
+            for remaining in [1, 0] {
+                tab.undo()
+                try await waitFor("undo step") { tab.undoStack.count == remaining && !tab.isBusy }
+            }
+            XCTAssertEqual(try rev("HEAD"), before)
+            XCTAssertEqual(try porcelain(), [])
+            for remaining in [1, 0] {
+                tab.redo()
+                try await waitFor("redo step") { tab.redoStack.count == remaining && !tab.isBusy }
+            }
+            XCTAssertEqual(try rev("HEAD"), after)
+            XCTAssertEqual(try porcelain(), [])
+        }
+    }
+
+    @MainActor
+    func testBusyRedoAndUndoLeaveBothStacksAndTheRepositoryAlone() async throws {
+        let tab = try RepoTab(url: repo)
+        defer { tab.stopWatcher() }
+        try await cherryPickOther(tab)
+        tab.undo()
+        try await waitFor("undo") { tab.canRedo && !tab.isBusy }
+        let before = try rev("HEAD")
+        let redo = tab.redoStack.map(\.id)
+        tab.isBusy = true
+        tab.redo()
+        tab.undo()
+        XCTAssertEqual(try rev("HEAD"), before)
+        XCTAssertEqual(tab.redoStack.map(\.id), redo)
+        XCTAssertTrue(tab.undoStack.isEmpty)
+        tab.isBusy = false
+        tab.redo()
+        try await waitFor("redo after busy") { tab.redoStack.isEmpty && !tab.isBusy }
+    }
+
+    @MainActor
+    func testStackCapacitySurvivesUndoAllAndRedoAll() async throws {
+        let tab = try RepoTab(url: repo)
+        defer { tab.stopWatcher() }
+        for index in 0..<(RepoTab.maxUndoSteps + 1) {
+            try write("cycle.txt", "\(index)\n")
+            tab.stagePath("cycle.txt")
+            try await waitFor("stage") { !tab.stagedFiles.isEmpty && !tab.isBusy }
+            tab.commitSummary = "step \(index)"
+            let before = try rev("HEAD")
+            tab.commitChanges()
+            try await waitFor("commit") { try self.rev("HEAD") != before && !tab.isBusy }
+        }
+        let final = try rev("HEAD")
+        XCTAssertEqual(tab.undoStack.count, RepoTab.maxUndoSteps)
+        for remaining in stride(from: RepoTab.maxUndoSteps - 1, through: 0, by: -1) {
+            tab.undo()
+            try await waitFor("undo") { tab.undoStack.count == remaining && !tab.isBusy }
+        }
+        XCTAssertEqual(tab.redoStack.count, RepoTab.maxUndoSteps)
+        for remaining in stride(from: RepoTab.maxUndoSteps - 1, through: 0, by: -1) {
+            tab.redo()
+            try await waitFor("redo") { tab.redoStack.count == remaining && !tab.isBusy }
+        }
+        XCTAssertEqual(try rev("HEAD"), final)
+        XCTAssertEqual(try read("cycle.txt"), "\(RepoTab.maxUndoSteps)\n")
+        XCTAssertEqual(try porcelain(), [])
+    }
+
+    @MainActor
+    func testFirstCommitAndCreateBranchWithCheckoutDoNotOfferUndo() async throws {
+        let unborn = root.appendingPathComponent("unborn", isDirectory: true)
+        try FileManager.default.createDirectory(at: unborn, withIntermediateDirectories: true)
+        try git(["init", "-b", "main"], in: unborn)
+        try git(["config", "user.name", "Tester"], in: unborn)
+        try git(["config", "user.email", "tester@example.com"], in: unborn)
+        let tab = try RepoTab(url: unborn)
+        defer { tab.stopWatcher() }
+        try "first\n".write(to: unborn.appendingPathComponent("first.txt"), atomically: true, encoding: .utf8)
+        tab.stagePath("first.txt")
+        try await waitFor("first staging") { tab.stagedFiles.count == 1 && !tab.isBusy }
+        tab.commitSummary = "first"
+        tab.commitChanges()
+        try await waitFor("first commit") { tab.session.headPosition() != nil && !tab.isBusy }
+        XCTAssertFalse(tab.canUndo, "there is no earlier HEAD position to restore")
+        tab.createBranch(name: "new", startPoint: nil, checkout: true)
+        try await waitFor("create and switch") { tab.currentBranch == "new" && !tab.isBusy }
+        XCTAssertFalse(tab.canUndo, "compound create-and-checkout has no undo record")
+        XCTAssertTrue(tab.toasts.allSatisfy { $0.action == nil })
+    }
+
+    @MainActor
+    func testConflictingOperationsAndAbortKeepLocalBytesWithoutRecordingUndo() async throws {
+        try git(["checkout", "-q", "other"], in: repo)
+        try write("README.md", "other side\n")
+        try git(["commit", "-q", "-am", "other side"], in: repo)
+        let other = try rev("HEAD")
+        try git(["checkout", "-q", "main"], in: repo)
+        try write("README.md", "main side\n")
+        try git(["commit", "-q", "-am", "main side"], in: repo)
+        let main = try rev("HEAD")
+        try write("untracked.txt", "keep me\n")
+        let tab = try RepoTab(url: repo)
+        defer { tab.stopWatcher() }
+        tab.createTag(name: "keep-undo", target: nil, message: nil, pushToRemote: false)
+        try await waitFor("undo tag") { tab.undoStack.count == 1 && !tab.isBusy }
+        tab.createTag(name: "keep-redo", target: nil, message: nil, pushToRemote: false)
+        try await waitFor("redo tag") { tab.undoStack.count == 2 && !tab.isBusy }
+        tab.undo()
+        try await waitFor("tag undo") { tab.canRedo && !tab.isBusy }
+        let undoIDs = tab.undoStack.map(\.id)
+        let redoIDs = tab.redoStack.map(\.id)
+        for operation in ["merge", "rebase", "pick", "revert"] {
+            switch operation {
+            case "merge": tab.mergeBranch("other")
+            case "rebase": tab.rebaseOnto(other)
+            case "pick": tab.cherryPick(other)
+            default:
+                // Reverting the base conflicts with the rewritten README.
+                tab.revertCommit(try rev("main~1"))
+            }
+            try await waitFor("conflict") { tab.errorMessage != nil && !tab.isBusy }
+            XCTAssertEqual(tab.undoStack.map(\.id), undoIDs)
+            switch operation {
+            case "merge": tab.abortMerge()
+            case "rebase": tab.abortRebase()
+            case "pick": tab.abortCherryPick()
+            default: tab.abortRevert()
+            }
+            try await waitFor("abort") { tab.errorMessage == nil && !tab.isBusy }
+            XCTAssertEqual(try rev("HEAD"), main)
+            XCTAssertEqual(try read("README.md"), "main side\n")
+            XCTAssertEqual(try read("untracked.txt"), "keep me\n")
+            XCTAssertEqual(tab.undoStack.map(\.id), undoIDs)
+            XCTAssertEqual(tab.redoStack.map(\.id), redoIDs)
+        }
+    }
+
+    @MainActor
+    func testContinuingAResolvedRebaseDoesNotOfferAnUndoEntry() async throws {
+        try git(["checkout", "-q", "other"], in: repo)
+        try write("README.md", "other side\n")
+        try git(["commit", "-q", "-am", "other side"], in: repo)
+        try git(["checkout", "-q", "main"], in: repo)
+        try write("README.md", "main side\n")
+        try git(["commit", "-q", "-am", "main side"], in: repo)
+        let tab = try RepoTab(url: repo)
+        defer { tab.stopWatcher() }
+        tab.rebaseOnto(try rev("other"))
+        try await waitFor("conflict") { tab.errorMessage != nil && !tab.isBusy }
+        try write("README.md", "resolved\n")
+        try git(["add", "README.md"], in: repo)
+        tab.continueRebase()
+        try await waitFor("continuation") {
+            !FileManager.default.fileExists(atPath: self.repo.appendingPathComponent(".git/rebase-merge").path) && !tab.isBusy
+        }
+        XCTAssertNil(tab.errorMessage)
+        XCTAssertFalse(tab.canUndo, "Continue has no pre-operation undo record")
+        XCTAssertEqual(try read("README.md"), "resolved\n")
+    }
+
+    @MainActor
+    func testContinuingResolvedCherryPickAndRevertDoesNotOfferUndo() async throws {
+        try git(["checkout", "-q", "other"], in: repo)
+        try write("README.md", "other side\n")
+        try git(["commit", "-q", "-am", "other side"], in: repo)
+        let other = try rev("HEAD")
+        try git(["checkout", "-q", "main"], in: repo)
+        try write("README.md", "main side\n")
+        try git(["commit", "-q", "-am", "main side"], in: repo)
+        let main = try rev("HEAD")
+        for reverting in [false, true] {
+            try git(["reset", "--hard", main], in: repo)
+            let tab = try RepoTab(url: repo)
+            defer { tab.stopWatcher() }
+            if reverting { tab.revertCommit(try rev("main~1")) }
+            else { tab.cherryPick(other) }
+            try await waitFor("conflict") { tab.errorMessage != nil && !tab.isBusy }
+            try write("README.md", "resolved\n")
+            try git(["add", "README.md"], in: repo)
+            if reverting { tab.continueRevert() } else { tab.continueCherryPick() }
+            try await waitFor("continuation") {
+                try self.rev("HEAD") != main && !tab.isBusy
+            }
+            XCTAssertNil(tab.errorMessage)
+            XCTAssertFalse(tab.canUndo)
+            XCTAssertEqual(try read("README.md"), "resolved\n")
+            tab.stopWatcher()
+        }
+    }
+
+    @MainActor
+    func testStashAndDiscardDoNotCreateUndoAndPreserveUnrelatedData() async throws {
+        let tab = try RepoTab(url: repo)
+        defer { tab.stopWatcher() }
+        let head = try rev("HEAD")
+        try write("README.md", "stash me\n")
+        try write("untracked.txt", "keep me\n")
+        tab.stashPush(message: "coverage", includeUntracked: false)
+        try await waitFor("stash") { !tab.stashes.isEmpty && !tab.isBusy }
+        XCTAssertEqual(try read("README.md"), "hello\n")
+        XCTAssertEqual(try read("untracked.txt"), "keep me\n")
+        XCTAssertFalse(tab.canUndo)
+        tab.stashApply(0)
+        try await waitFor("apply stash") { try self.read("README.md") == "stash me\n" && !tab.isBusy }
+        XCTAssertFalse(tab.canUndo)
+        tab.discardFile("README.md")
+        try await waitFor("discard") { try self.read("README.md") == "hello\n" && !tab.isBusy }
+        XCTAssertFalse(tab.canUndo)
+        XCTAssertEqual(try rev("HEAD"), head)
+        XCTAssertEqual(try read("untracked.txt"), "keep me\n")
     }
 }
