@@ -37,7 +37,8 @@ The same foundation also powers a much smaller feature that many Git clients now
 3. **Bring your own agent.** Users supply agent CLIs that already carry their own login.
 4. **Rust core owns the logic.** The Swift side reaches git, worktrees, processes, and GitHub only through the Rust core (see `AGENTS.md`). The logic stays testable on Linux.
 5. **Read-only, least privilege.** Every agent GitCraft launches is read-only and returns text or structured data. Agents never see service tokens, and never apply their own results.
-6. **One foundation.** Features add a task kind on top of shared agent definitions, discovery, profiles, and the supervisor. They do not add their own way of finding or authenticating agents.
+6. **You steer, the agent proposes.** The user decides what is accepted, what is posted, and the verdict. An agent's changes to its own output arrive as proposals the user accepts, never as silent edits.
+7. **One foundation.** Features add a task kind on top of shared agent definitions, discovery, profiles, and the supervisor. They do not add their own way of finding or authenticating agents.
 
 ## Concepts
 
@@ -46,7 +47,10 @@ The same foundation also powers a much smaller feature that many Git clients now
 | **Agent definition** | A user-configured way to run an agent CLI: command template, environment allowlist, output adapter, capabilities. |
 | **Agent task** | What a run is for. Today `review` (a branch diff, in a read-only worktree) and `commit_message` (staged changes, in an empty directory). Each task kind defines its input, prompt, and output format. |
 | **Agent run** | One execution of an agent definition for a task, with a prompt, an event stream, and a result. |
-| **Finding** | One structured review observation, pinned to a commit SHA, file, and line range. |
+| **Finding** | One structured review observation from an agent, pinned to a commit SHA, file, and line range. A finding is a kind of review comment. |
+| **Review comment** | A finding or a comment the user wrote, with a status and an optional thread. Comments are what get triaged, exported, and posted. See *Review flow*. |
+| **Review conversation** | The thread between the user and the review agent for one review: pasted context, steering messages, questions, and the agent's answers and proposals. |
+| **Standing instruction** | A durable rule the user gives the reviewer (for example "don't flag formatting"), kept with the review and optionally promoted to the whole repository. |
 | **Context bundle** | Everything a reviewer run is given besides the diff: inferred context, user-supplied notes and links, and optional ticket content. See *Review context*. |
 | **Review** | The local review object for a branch: head and base, status, findings, run history, optional remote link. This is GitCraft's local "PR". |
 | **Change request** | The host-neutral name for a GitHub pull request, used in the host interface. |
@@ -68,7 +72,7 @@ Needs review -> AI reviewing -> Findings to triage
 - **Needs review:** the branch has commits no reviewer has seen at its current head. New commits pushed by anyone, including the user's own coding agents, send a branch back here.
 - **AI reviewing:** a reviewer run is active.
 - **Findings to triage:** the run finished and has undecided findings.
-- **Changes requested:** at least one accepted finding has not been resolved. The user addresses the findings outside GitCraft (see *Acting on findings*). When the branch gains new commits it returns to *Needs review*, and the next reviewer run covers only the incremental diff.
+- **Changes requested:** at least one accepted finding has not been resolved. The user addresses the findings outside GitCraft (see *Review flow*). When the branch gains new commits it returns to *Needs review*, and the next reviewer run covers only the incremental diff.
 - **Ready:** no open accepted findings, and the user has marked it ready.
 - **Change request open / Merged:** only with a host link. A local-only review goes straight from *Ready* to a local merge.
 
@@ -256,16 +260,84 @@ A **✨ Generate** action in the commit composer drafts a summary and descriptio
 - **Privacy.** The staged diff goes to the user's agent and, from there, to that agent's provider or gateway. GitCraft sends it nowhere else. A one-time notice names the agent that will receive diffs when the user turns the feature on. Staged changes can contain secrets, so files that look secret (`.env` files, key and certificate files) are excluded by default and the exclusions are shown. The feature has an off switch in Settings, and while it is off the Generate button is not shown and nothing is sent.
 - **Identifiers for UI tests.** For example `generate-commit-message` and `commit-message-preset`.
 
-## Acting on findings
+## Review flow
 
-GitCraft does not fix anything. Once the user accepts findings, they act on them outside the app:
+A run returns findings. This section covers everything after that: how the user triages them, steers the agent, and decides where the result goes. The rule throughout: **the user is the reviewer, and the agent is an assistant.** Every comment that leaves GitCraft has been accepted by the user, and the verdict is always theirs.
 
-- **Copy as prompt:** accepted findings formatted as instructions for a coding agent (file, line, problem, suggestion), ready to paste into the user's own agent.
-- **Copy as Markdown:** the same findings as a readable report, for a PR description, a ticket, or a teammate.
-- **Open at location:** jump from a finding to the file and line in the user's editor.
-- **Suggested patches** are shown as text in the finding. Nothing applies them automatically. Whether the user can apply one with a click, as a normal working-tree change they then review and commit themselves, is an open question below.
+### Two endings, one pipeline
 
-When the branch gains new commits, the next review covers only the incremental diff, and findings the new commits resolved are marked `fixed`.
+Whether or not GitHub is connected, the review is the same set of review comments. The user curates the comments, then sends them somewhere. The send step is the only part that depends on a git service.
+
+```
+agent findings + user comments -> triage -> (conversation: steer and clarify) -> accepted comments -> ending
+                                                                                   ending: copy / export, or post to GitHub
+```
+
+### Triage
+
+Triage is fast and keyboard-driven, in the diff view with a comment list beside it.
+
+- **Accept** a suggested comment, **dismiss** it with an optional reason, or **edit** its wording. The user's wording is stored next to the agent's original.
+- **Add your own comment** on any line or range. It is a first-class comment and goes through the same endings.
+- **Dismissal reasons are steering.** They are saved and passed to later runs on this review (and to follow-up turns), so the agent does not raise the same point again.
+- **The reviewer focus map** (see *Findings*) orders files so the user looks at the riskiest first.
+- **Suggested keys:** J and K to move between comments, A to accept, D to dismiss, E to edit, C to add a comment, and a key to ask the reviewer about the current comment. Match the app's existing shortcut conventions when implementing.
+- **Verdict.** The agent may include a suggested verdict in its summary. It never sets one.
+
+### Review conversation (steering)
+
+Each review has one **review conversation**, a thread between the user and the review agent, with the diff and a read-only worktree behind it. Everything the user pastes or says lives in the thread, and every run and follow-up turn reads it. The Context field described in *Review context* is the thread's first message, not a separate mechanism.
+
+**Three places to steer:**
+
+1. **Before the first run.** The Context field (the expanding text area), plus quick focus toggles such as security, tests, API changes, and scope. Each toggle adds a line to the prompt.
+2. **After a run.** The main loop. The user sends a message ("this endpoint is intentionally public", "check how this migration interacts with the cache", a pasted ticket) and the agent takes a **follow-up turn** to answer or revise.
+3. **During a run.** The headless modes of these CLIs are mostly one-shot, and no mid-run input has been verified for any of them. So a message sent while a run is active is **queued** and delivered as the next turn when the run ends. A "stop and restart with this" action covers the case where the user sees the agent going the wrong way. Revisit if an agent proves to accept input mid-run.
+
+**What the user can send:**
+
+- Free text and **pasted text**: ticket content, design notes, a teammate's review comments. The composer reuses the expanding text-area pattern from *Context input*, including keeping line breaks on paste.
+- **A pointer:** a comment, a file, or a selected range in the diff, so "look at this more carefully" has a target.
+- **Standing instructions:** durable rules such as "don't flag formatting" or "this repo targets Swift 6". They are saved with the review and can be promoted to a per-repository list that applies to every future review there, so the user does not repeat them.
+- **Dismissal reasons** (see *Triage*).
+
+**What the agent sends back:**
+
+- **Answers,** shown in the thread.
+- **Proposed changes to its own comments:** revise (new text or severity), add, or withdraw. Each appears as a suggestion the user accepts or rejects. A chat message never silently changes the comment list. The user's own comments and edited wording are never changed by the agent.
+
+**Mechanics:**
+
+- **Session continuity.** Where a CLI can resume a session, follow-up turns resume it, which keeps context cheap. The definition's `resume` capability records this, and the resume command for each agent must be verified against its documentation. Where an agent cannot resume, GitCraft replays the diff, the standing instructions, the thread so far, and the current comments in a fresh run. That costs more but works for any agent.
+- **Worktree.** The throwaway read-only worktree is kept while the conversation is open and recreated at the reviewed commit if it was cleaned up. All of the safety rules for runs still apply, including stripping agent configuration from the worktree.
+- **Untrusted text.** Pasted content is delimited as data in every prompt, even when the user pasted it themselves, because tickets and comments can carry prompt injection.
+- **Cost.** Every follow-up is a run against the user's subscription or gateway. The thread shows running usage where the agent reports it, and follow-ups count toward the concurrency cap.
+- **Storage.** The conversation, standing instructions, and proposals are stored with the review under `.git/gitcraft/` and never leave the machine unless the user exports them. Per-repository standing instructions are stored there too and are not committed.
+
+### Ending one: copy and export (no connection needed)
+
+For users without GitHub, or whose review lives elsewhere:
+
+- **Copy as Markdown:** accepted comments, one or all, with file and line references, for pasting into any PR system, chat message, or ticket.
+- **Copy as prompt:** accepted comments formatted as instructions for the author's coding agent (file, line, problem, suggestion), ready to paste. This is the equivalent of posting a review when the author is an agent.
+- **Open at location:** jump from a comment to the file and line in the user's editor.
+- **Suggested patches** are shown as text in the comment. Nothing applies them automatically. Whether a click may apply one as an ordinary working-tree change is an open question below.
+- **State:** the branch moves to *Changes requested* locally and returns to *Needs review* when new commits arrive.
+
+### Ending two: post to GitHub (when connected)
+
+Available when GitHub is connected and the branch has a change request. It uses the `GitHost` interface, and nothing about it changes the local flow.
+
+- **A pending review, not instant comments.** Accepted comments become a **pending review** with inline comments. Nothing is public until the user submits it and chooses comment, request changes, or approve. Posting appears under the user's name and is outward-facing, so it is always an explicit step with a preview, and the agent never posts anything itself.
+- **Diff positions.** GitHub accepts inline comments only on lines inside the diff. Comments about unchanged code go into the review body or become file-level comments, and the preview shows which.
+- **Head check.** Before posting, confirm the change request's head is still the commit that was reviewed. If it moved, offer to re-map comments or re-review first, so comments do not land on the wrong lines.
+- **Duplicates.** Skip comments that repeat an existing thread, and show which were skipped.
+- **Disclosure.** An optional "AI-assisted" label on posted comments, as a setting. Some teams want it and some do not. The default is a decision for the user, listed under open questions.
+- **Round trip.** After posting, pull in replies and resolved status. When the author pushes new commits, run an incremental re-review. Comments GitHub marks outdated become `stale` locally. Local state stays authoritative when the two disagree.
+
+### After either ending
+
+When the branch gains new commits, the next review covers only the incremental diff. Comments the new commits resolved are marked `fixed`, and comments that can no longer be mapped are marked `stale`, never dropped.
 
 ## Worktrees
 
@@ -320,13 +392,15 @@ How links are used:
 
 ### Safety of context
 
-Pasted ticket text, PR descriptions, and commit messages are untrusted input and can contain prompt injection. They are placed in clearly delimited sections of the prompt, labeled as data. Reviewer runs stay read-only with no tokens, so injected text cannot cause a write or a credential leak.
+Pasted ticket text, PR descriptions, and commit messages are untrusted input and can contain prompt injection. They are placed in clearly delimited sections of the prompt, labeled as data, and the same applies to everything the user pastes into the review conversation. Reviewer runs stay read-only with no tokens, so injected text cannot cause a write or a credential leak.
 
 ### Intent
 
 The reviewer works out intent from the context bundle: commit messages, branch name, notes, and any ticket text. If the user wrote a task or prompt in the Context field, that explicit intent takes priority over the inferred one. The intent-vs-diff pass reports what intent it used, so the user can see and correct a wrong inference.
 
 ## Findings
+
+A finding is one kind of **review comment**. User-written comments share the same record (`origin = human`), and everything below about anchoring and status applies to both. See *Review flow* for what happens to comments after a run.
 
 ```
 Finding {
@@ -342,7 +416,10 @@ Finding {
   title:         string
   rationale:     string
   suggested_patch: Option<string>   // shown as text only; no agent or GitCraft step applies it
-  status:        open | accepted | dismissed | fixed | stale
+  origin:        agent | human     // a user-written comment has no run_id or confidence
+  status:        suggested | accepted | dismissed | posted | resolved | fixed | stale
+  edited_body:   Option<string>    // the user's wording, kept next to the agent's original
+  dismissal_reason: Option<string> // sent back to the agent as steering
   confidence:    Option<f32>
 }
 ```
@@ -354,7 +431,7 @@ Finding {
 
 ## Storage
 
-Review state lives under `.git/gitcraft/` in the repository: reviews, runs, findings, and event logs, in a format chosen during phase 2 (SQLite or JSON files). Rules:
+Review state lives under `.git/gitcraft/` in the repository: reviews, runs, comments, the review conversation, standing instructions, and event logs, in a format chosen during phase 2 (SQLite or JSON files). Rules:
 
 - Never committed, and never contains credentials.
 - Per repository, so it follows the repo and not the app.
@@ -438,7 +515,7 @@ src/host/      mod.rs (trait, models, registry), github.rs
 
 ### UniFFI interface
 
-- New dictionaries and enums for `AgentDefinition`, `AgentStatus`, `AgentTask`, `AgentRun`, `RunEvent`, `Review`, `Finding`, and the host models, in `gitcraft_core.udl`. Agent status and run events are task-agnostic, so the commit composer and the review board share them.
+- New dictionaries and enums for `AgentDefinition`, `AgentStatus`, `AgentTask`, `AgentRun`, `RunEvent`, `Review`, `ReviewComment`, `ConversationMessage`, `StandingInstruction`, and the host models, in `gitcraft_core.udl`. Agent status and run events are task-agnostic, so the commit composer and the review board share them.
 - A **callback interface** for run events, so Swift receives output and status changes without polling. This should be reconciled with however the existing file watcher currently reports changes to Swift, so there is one pattern for push-style updates.
 - A callback interface for credential lookup, so the core can request a token without storing one.
 - Regenerate bindings with `make bindings`. Never edit `Sources/Generated/`.
@@ -447,7 +524,7 @@ src/host/      mod.rs (trait, models, registry), github.rs
 
 - Commit composer: the Generate button and preset menu in the existing commit fields, reusing the commit draft state.
 - A new `Review/` feature folder: the multi-branch board, the run detail view, and the findings triage UI.
-- Findings appear as annotations in the existing diff view, with accept, dismiss, and copy actions (see *Acting on findings*).
+- Review comments appear as annotations in the existing diff view, with accept, dismiss, edit, add-comment, and ask-the-reviewer actions, and a conversation panel beneath the comment list (see *Review flow*).
 - The Context field described in *Review context* reuses the expanding-editor pattern from the commit description (`ExpandedDescriptionSheet`, generalized with a title parameter) but not its line-joining inline editor.
 - State follows the existing `RepoTab` pattern, with review state in its own extension file.
 - The **Agents** settings pane goes under `Settings/` (see *Agent accounts in Settings*). Keychain access and GitHub login UI live in the Swift layer, and embedded-terminal sign-in does too if it is built later. The Rust core runs the status and test commands and reports the results through the UDL.
@@ -457,10 +534,10 @@ src/host/      mod.rs (trait, models, registry), github.rs
 Each phase should ship and be useful on its own.
 
 1. **Agent foundation and AI commit messages.** Agent definitions with presets for Claude Code and Codex, discovery (known locations plus the login shell, custom path), version and status checks, the Agents settings pane at the Tower baseline (state, how-to-sign-in instructions, Re-check, Test agent, API key and gateway profiles in the Keychain), the supervisor, and the first adapters. Commit message generation is the first consumer: the Generate button, presets and custom prompts, the off switch, and the privacy notice. No review UI yet. This phase is the smallest useful thing that proves discovery, status, supervision, and parsing end to end.
-2. **Single-branch AI review.** Pick a branch and a base and get a review, with no connection or ticket needed. Worktree per run with agent config stripped, schema-in-prompt findings (or native schema output where the agent supports it), annotations in the diff view, the inferred context bundle (diff, commit messages, branch name, conventions), the Context text area for pasted ticket text, links, and notes, the intent-vs-diff check, and local storage. No GitHub.
+2. **Single-branch AI review.** Pick a branch and a base and get a review, with no connection or ticket needed. Worktree per run with agent config stripped, schema-in-prompt findings (or native schema output where the agent supports it), annotations in the diff view, the inferred context bundle (diff, commit messages, branch name, conventions), the Context text area for pasted ticket text, links, and notes, the intent-vs-diff check, and local storage. The first slice of the review flow: triage (accept, dismiss with reason, edit, add your own comments), a review conversation with post-run follow-up turns and agent proposals, Copy as Markdown, and Copy as prompt. No GitHub.
 3. **Multi-branch board.** Review queue with concurrency cap, cost estimates, cancel and retry, the reviewer focus map, and cross-branch conflict warnings using `git merge-tree`.
-4. **Incremental re-review.** Re-review only what changed since the last reviewed commit, with finding re-mapping across new commits and rebases, and export of accepted findings (see *Acting on findings*).
-5. **GitHub.** The `GitHost` interface and GitHub implementation, login flows, push findings as review comments, pull in existing threads, check status, and open a change request. Also: ticket-link detection in PR text and fetching linked GitHub issues as review context.
+4. **Incremental re-review and steering.** Re-review only what changed since the last reviewed commit, with comment re-mapping across new commits and rebases. Steering gets fuller here: queued messages while a run is active, stop and restart with a new message, session resume where agents support it, and standing instructions promoted to a per-repository list.
+5. **GitHub.** The `GitHost` interface and GitHub implementation, login flows, post accepted comments as a pending review, pull in existing threads and replies, check status, and open a change request. Also: ticket-link detection in PR text and fetching linked GitHub issues as review context.
 6. **Polish.** In-app sign-in for agents whose terms allow it (see *In-app sign-in*), the local MCP `report_finding` server, reviewer scorecards, commit message generation for amend and squash, and more adapters.
 
 The `GitHost` interface and contract tests are defined in phase 2's design work, even though the implementation lands in phase 5, so nothing in the pipeline hard-codes GitHub.
@@ -468,6 +545,7 @@ The `GitHost` interface and contract tests are defined in phase 2's design work,
 ## Testing
 
 - Rust integration tests (`rust-core/tests/`, runs on Linux) cover discovery against a fake `PATH` and fake CLIs, status parsing, the supervisor with a fake agent script, commit message input building and output parsing, the adapters with recorded output, finding anchoring across rebases, storage, and the host contract suite against a mock server.
+- Follow-up turns are tested with a fake agent: queued messages, resume versus replay, proposals accepted and rejected, and dismissal reasons reaching the next run.
 - The supervisor must be tested for timeouts, cancellation, large outputs, and children that ignore signals.
 - Swift unit tests cover state and view models. UI tests cover the board and triage flows.
 - Swift and UI tests only run on macOS. They must not be claimed as passing from a Linux session.
@@ -488,6 +566,9 @@ The `GitHost` interface and contract tests are defined in phase 2's design work,
 | Reviewing an untrusted branch runs its agent hooks, MCP servers, or env files | Strip agent config from the review worktree, pass guidance as data, user-level config only |
 | Provider terms restrict third-party sign-in (Claude) | Discover and use the user's existing sign-in, no GitCraft-initiated claude.ai login, API key and gateway profiles |
 | Staged diffs sent to a provider contain secrets | Secret-looking files excluded by default and shown, one-time notice naming the agent, off switch, empty-directory run |
+| Chat silently changes the user's review | Agent edits arrive as proposals the user accepts. The user's own comments and wording are never changed by the agent |
+| Pasted text in the conversation carries prompt injection | Delimited as data in every prompt, read-only runs, no tokens |
+| A comment posted to GitHub is wrong, misplaced, or posted by mistake | Pending review with a preview, explicit submit, head check before posting, the agent never posts |
 | Credential leakage | Keychain only, never persisted in Rust, excluded from agent environments, secret scanning |
 | Findings drift after rebases | Anchoring with explicit `stale` state, never silent loss |
 | A review agent writes to the repo despite read-only flags | Read-only flags required, throwaway detached worktree, post-run check that nothing changed |
@@ -503,4 +584,7 @@ The `GitHost` interface and contract tests are defined in phase 2's design work,
 7. Whether any of the three agents is reachable over ACP through a maintained wrapper, and if so which protocol version (v1 or v2) to target. Until then, the primary adapters use each CLI's documented headless interface.
 8. Whether Anthropic's terms allow GitCraft to start `claude auth login` on the user's behalf. Confirm before building that button for Claude Code.
 9. A verified read-only configuration for Gemini CLI, and whether Codex's `codex review` supports structured output.
-10. How findings should be shared with teammates who do not use GitCraft, beyond Markdown export.
+10. Whether any of the three agents accepts input mid-run, and each agent's resume command. The review conversation is designed to work without either, so this only improves it.
+11. Whether per-repository standing instructions can be shared with a team (for example through a committed file), and if so where it lives. For now they are local and never committed.
+12. Whether posted comments carry an "AI-assisted" label by default, off by default, or ask each time.
+13. How findings should be shared with teammates who do not use GitCraft, beyond Markdown export.
