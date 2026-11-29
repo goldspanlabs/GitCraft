@@ -385,7 +385,7 @@ New and changed files:
 | File | What it does |
 |---|---|
 | `State/AgentSettings.swift` | `Codable` model for `agents.json` (version, agents, profiles, defaults per task, prompt presets). Load, save atomically, migrate by `version`. Seeds defaults on first run. No secrets. |
-| `State/AgentKeychain.swift` | Store, read, and delete secret values in the macOS Keychain (service `GitCraft.Agents`, account `<profile id>/<variable name>`). Used only by the app, never by tests that run in CI. |
+| `Agents/AgentKeychain.swift` | Store, read, and delete secret values in the macOS Keychain (service `GitCraft.agent-secrets`, account `<profile id>/<variable name>`). One test uses a real Keychain under a service of its own, and is skipped where none can be written. |
 | `State/AgentModel.swift` | App-level `ObservableObject` that owns the `AgentSupervisor` and the discovery results. Polls events while a run is active (about every 250 ms) and stops when none are. Publishes `agentStates` and run state. |
 | `Settings/AgentsSettingsView.swift` | The Agents pane, described below. |
 | `Settings/SettingsView.swift` | Currently one `Form`. Wrap it in a `TabView` with **General** and **Agents** tabs, so the new pane does not make the form very long. |
@@ -462,7 +462,16 @@ Every command was run with the environment the app builds (empty, plus the base 
 
 **Login shell (item 5).** zsh (`.zprofile` and `.zshrc`) and bash (`.bash_profile` and `.profile`) were found with a profile that prints and takes 1 s. A profile that takes longer than the 5 s limit reports not found after one or two attempts (5 to 10 s). fish is not installed here and was **not checked**.
 
-**Keychain (item 6).** KEYCHAIN_FINDINGS
+**Keychain (item 6).** Tested with a small program built twice from `AgentKeychain.swift`, ad-hoc signed, under a test service name, with Keychain prompts disabled (a call that would prompt fails instead):
+
+- Save, read, replace, `hasSecret`, delete and removing a profile work.
+- The items go to the file-based login Keychain, which **ignores** `kSecAttrAccessible`. The attribute `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` was removed. The newer data protection Keychain needs an entitlement that an ad-hoc signed app cannot have.
+- After the program is replaced by a new build at the same path: `hasSecret` is still true without a prompt, reading needs the person's permission, and deleting works. **So each app update asks once per saved secret on first use.** If access is refused the run stops with an error naming the variable, and the agent is not started.
+- **Fixed:** saving again with an update kept the old permission list, so the new build still could not read what it had just saved. Saving now deletes and adds.
+- Deleting an item from a copy of the program at a **different path** failed with `errSecInvalidOwnerEdit` ("Invalid attempt to change the owner of this item"). GitCraft then keeps the variable and shows the error. If this happens after moving the app, the item can be removed in Keychain Access (service `GitCraft.agent-secrets`).
+- Not checked: the wording of the real permission prompt, and the delete case with prompts allowed.
+
+The layout (generic password, service `GitCraft.agent-secrets`, account `<profile id>/<variable>`) is suitable. A stable signing identity would remove the prompt after updates.
 
 ## 13. Tests
 

@@ -22,6 +22,11 @@ struct AgentKeychainError: Error, LocalizedError {
 
 /// Generic-password items in the login Keychain, one per profile variable. The core never
 /// stores these: the app reads them when a run starts and passes them with that run only.
+///
+/// The app is not sandboxed or signed with a team identity, so the items are in the file-based
+/// login Keychain. It ignores `kSecAttrAccessible`; the items are protected by the Keychain's
+/// lock and by each item's list of apps that may read it. An ad-hoc signed build is a new app
+/// to that list, so after an update the first read asks the person for permission.
 struct AgentKeychain: AgentSecretStore {
     var service = "GitCraft.agent-secrets"
 
@@ -55,24 +60,18 @@ struct AgentKeychain: AgentSecretStore {
         return SecItemCopyMatching(request as CFDictionary, nil) == errSecSuccess
     }
 
+    /// Saving replaces the item rather than updating it. An update keeps the old list of apps
+    /// that may read the item, so a key saved again after an app update would still not be
+    /// readable without asking.
     func setSecret(_ value: String?, profileID: String, name: String) throws {
         let base = query(account(profileID, name))
-        guard let value, !value.isEmpty else {
-            let status = SecItemDelete(base as CFDictionary)
-            if status != errSecSuccess && status != errSecItemNotFound { throw AgentKeychainError(status: status) }
-            return
-        }
-        let data = Data(value.utf8)
-        let status = SecItemUpdate(base as CFDictionary, [kSecValueData as String: data] as CFDictionary)
-        if status == errSecItemNotFound {
-            var add = base
-            add[kSecValueData as String] = data
-            add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-            let added = SecItemAdd(add as CFDictionary, nil)
-            if added != errSecSuccess { throw AgentKeychainError(status: added) }
-        } else if status != errSecSuccess {
-            throw AgentKeychainError(status: status)
-        }
+        let deleted = SecItemDelete(base as CFDictionary)
+        if deleted != errSecSuccess && deleted != errSecItemNotFound { throw AgentKeychainError(status: deleted) }
+        guard let value, !value.isEmpty else { return }
+        var add = base
+        add[kSecValueData as String] = Data(value.utf8)
+        let added = SecItemAdd(add as CFDictionary, nil)
+        if added != errSecSuccess { throw AgentKeychainError(status: added) }
     }
 
     func removeSecrets(profileID: String) throws {

@@ -150,6 +150,21 @@ enum AgentTest {
     }
 }
 
+/// The words on an agent's state badge.
+enum AgentBadge {
+    static func text(probe: AgentProbe?, isChecking: Bool) -> String {
+        // A changed path or profile drops the old result, and nothing is checked until asked.
+        guard let probe else { return isChecking ? "Checking…" : "Not checked" }
+        if probe.binaryPath == nil { return probe.problem == nil ? "Not installed" : "Can't use" }
+        switch probe.auth {
+        case .ready: return "Ready"
+        case .signedOut: return "Signed out"
+        case .configuredByProfile: return "Using key or endpoint"
+        case .cannotTell, .none: return "Can't tell"
+        }
+    }
+}
+
 private struct AgentRow: View {
     let adapter: AgentAdapter
     @ObservedObject var model: AgentModel
@@ -232,14 +247,7 @@ private struct AgentRow: View {
     }
 
     private var statusText: String {
-        guard let probe else { return "Checking…" }
-        if probe.binaryPath == nil { return probe.problem == nil ? "Not installed" : "Can't use" }
-        switch probe.auth {
-        case .ready: return "Ready"
-        case .signedOut: return "Signed out"
-        case .configuredByProfile: return "Using key or endpoint"
-        case .cannotTell, .none: return "Can't tell"
-        }
+        AgentBadge.text(probe: probe, isChecking: model.probing.contains(key))
     }
 
     private var statusColor: Color {

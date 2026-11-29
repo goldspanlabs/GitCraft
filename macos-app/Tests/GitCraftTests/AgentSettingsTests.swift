@@ -104,6 +104,30 @@ final class AgentSettingsTests: XCTestCase {
         }
     }
 
+    /// The real Keychain, under a service of its own. Skipped where there is none to write to.
+    func testTheKeychainSavesReadsReplacesAndRemovesASecret() throws {
+        let keychain = AgentKeychain(service: "GitCraft.tests.\(UUID().uuidString)")
+        do {
+            try keychain.setSecret("sk-test-value", profileID: "p1", name: "KEY")
+        } catch {
+            throw XCTSkip("No Keychain to write to: \(error.localizedDescription)")
+        }
+        defer { try? keychain.removeSecrets(profileID: "p1") }
+        XCTAssertTrue(keychain.hasSecret(profileID: "p1", name: "KEY"))
+        XCTAssertEqual(try keychain.secret(profileID: "p1", name: "KEY"), "sk-test-value")
+
+        try keychain.setSecret("sk-test-other", profileID: "p1", name: "KEY")
+        XCTAssertEqual(try keychain.secret(profileID: "p1", name: "KEY"), "sk-test-other")
+
+        // Removing one profile leaves the others, even one whose id starts the same way.
+        try keychain.setSecret("sk-test-value", profileID: "p10", name: "KEY")
+        defer { try? keychain.removeSecrets(profileID: "p10") }
+        try keychain.removeSecrets(profileID: "p1")
+        XCTAssertFalse(keychain.hasSecret(profileID: "p1", name: "KEY"))
+        XCTAssertNil(try keychain.secret(profileID: "p1", name: "KEY"))
+        XCTAssertTrue(keychain.hasSecret(profileID: "p10", name: "KEY"))
+    }
+
     func testAskingWhetherASecretIsSavedDoesNotNeedItsValue() throws {
         let secrets = InMemoryAgentSecretStore()
         XCTAssertFalse(secrets.hasSecret(profileID: "p1", name: "KEY"))
