@@ -1,6 +1,19 @@
-use std::io;
+use std::{collections::HashSet, ffi::OsStr, io, os::unix::ffi::OsStrExt, path::Path};
 
 use super::ignored_paths::IgnoredPaths;
+
+/// Whether `folder`, or any folder under it, holds a `.git`. Symlinks aren't followed.
+fn contains_repository(folder: &Path) -> io::Result<bool> {
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        if entry.file_name() == ".git"
+            || (entry.file_type()?.is_dir() && contains_repository(&entry.path())?)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 use crate::{
     diff, git_cli,
@@ -100,6 +113,8 @@ impl RepoSession {
             // A path staged for removal and now ignored survives the clean, but the reset
             // would write the committed file over it. Refuse before changing anything.
             IgnoredPaths::read(&self.path)?.check_tree(&self.path, "HEAD", "discard")?;
+            // The clean leaves nested repositories, which the reset would then replace.
+            self.check_nested_repositories()?;
         }
         // Clean first, while the working tree's ignore rules still apply: a reset can take
         // away an uncommitted `.gitignore` rule, and cleaning after it would delete the files
@@ -116,6 +131,51 @@ impl RepoSession {
             // take submodules out of the index only.
             self.unstage_submodules()?;
             git_cli::mutate(&self.path, &["rm", "-rf", "--ignore-unmatch", "--", "."])?;
+        }
+        Ok(())
+    }
+
+    /// Refuses if writing out HEAD's files would reach into a nested repository: one that
+    /// now stands where a file belongs, somewhere under it, or in place of a parent folder.
+    fn check_nested_repositories(&self) -> Result<(), GitCraftError> {
+        let tree = git_cli::run_bytes(&self.path, &["ls-tree", "--full-tree", "-r", "-z", "HEAD"])?;
+        let mut plain_folders = HashSet::new();
+        // Each entry is "<mode> <type> <oid>\t<path>"; submodules (commits) aren't written.
+        for entry in tree.split(|byte| *byte == 0) {
+            let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+                continue;
+            };
+            if entry.starts_with(b"160000 ") {
+                continue;
+            }
+            let path = Path::new(OsStr::from_bytes(&entry[tab + 1..]));
+            let mut prefixes: Vec<_> = path
+                .ancestors()
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect();
+            prefixes.reverse();
+            for prefix in prefixes {
+                if plain_folders.contains(prefix) {
+                    continue;
+                }
+                let full = self.path.join(prefix);
+                // Symlinks aren't followed: the reset replaces the link, not its target.
+                if !std::fs::symlink_metadata(&full).is_ok_and(|meta| meta.is_dir()) {
+                    break;
+                }
+                let nested = if prefix == path {
+                    contains_repository(&full)?
+                } else {
+                    std::fs::symlink_metadata(full.join(".git")).is_ok()
+                };
+                if nested {
+                    return Err(GitCraftError::warning(format!(
+                        "A nested Git repository at '{}' could be overwritten by this discard. Move it outside this repository before continuing.",
+                        prefix.display()
+                    )));
+                }
+                plain_folders.insert(prefix.to_owned());
+            }
         }
         Ok(())
     }

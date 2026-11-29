@@ -1743,6 +1743,74 @@ fn discard_all_keeps_the_checkout_of_a_submodule_that_is_only_staged() {
     }
 }
 
+/// Makes `path` a repository of its own holding one uncommitted file.
+fn init_nested_repo(dir: &Path, path: &str, file: &str) {
+    let nested = dir.join(path);
+    fs::create_dir_all(&nested).unwrap();
+    run_git(&nested, &["init", "-q"]);
+    write(&nested, file, "nested work\n");
+}
+
+fn assert_discard_refused_keeping_nested_repo(dir: &Path, repo: &str, file: &str) {
+    write(dir, "untracked.txt", "untracked\n");
+
+    let error = open(dir).discard_all().unwrap_err();
+
+    assert!(
+        error.to_string().contains("nested Git repository"),
+        "{error}"
+    );
+    assert!(dir.join(repo).join(".git").exists());
+    assert_eq!(
+        fs::read_to_string(dir.join(repo).join(file)).unwrap(),
+        "nested work\n"
+    );
+    assert!(
+        dir.join("untracked.txt").exists(),
+        "nothing is discarded when the discard is refused"
+    );
+}
+
+#[test]
+fn discard_all_refuses_to_replace_a_nested_repository_with_a_tracked_file() {
+    // At the file's own path, and further down inside a folder that took its place.
+    for repo in ["a.txt", "a.txt/deeper/repo"] {
+        let dir = init_repo_with_commit();
+        fs::remove_file(dir.path().join("a.txt")).unwrap();
+        init_nested_repo(dir.path(), repo, "work.txt");
+
+        assert_discard_refused_keeping_nested_repo(dir.path(), repo, "work.txt");
+    }
+}
+
+#[test]
+fn discard_all_refuses_to_write_tracked_files_into_a_nested_repository() {
+    let dir = init_repo_with_commit();
+    fs::create_dir(dir.path().join("folder")).unwrap();
+    write(dir.path(), "folder/file.txt", "tracked\n");
+    run_git(dir.path(), &["add", "folder"]);
+    run_git(dir.path(), &["commit", "-qm", "add folder"]);
+    fs::remove_dir_all(dir.path().join("folder")).unwrap();
+    init_nested_repo(dir.path(), "folder", "file.txt");
+
+    assert_discard_refused_keeping_nested_repo(dir.path(), "folder", "file.txt");
+}
+
+#[test]
+fn discard_all_keeps_a_nested_repository_over_a_staged_file_before_the_first_commit() {
+    let dir = init_repo();
+    write(dir.path(), "a.txt", "staged\n");
+    run_git(dir.path(), &["add", "a.txt"]);
+    fs::remove_file(dir.path().join("a.txt")).unwrap();
+    init_nested_repo(dir.path(), "a.txt", "work.txt");
+
+    // Refusing is as good as discarding, so long as the repository survives.
+    let _ = open(dir.path()).discard_all();
+
+    assert!(dir.path().join("a.txt/.git").exists());
+    assert!(dir.path().join("a.txt/work.txt").exists());
+}
+
 /// Starts a two-commit cherry-pick or revert that conflicts on the first commit, then
 /// resolves and commits that one with plain `git commit`. Git removes its `*_HEAD` marker
 /// but still has the second commit queued.
