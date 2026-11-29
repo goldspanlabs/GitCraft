@@ -9,7 +9,6 @@
 use std::{
     ffi::{OsStr, OsString},
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -143,11 +142,12 @@ pub enum FindOutcome {
     BadCustomPath(String),
 }
 
-/// Whether `path` is a file (after following symlinks) that someone may execute.
+/// Whether `path` is a file (after following symlinks) that the user running GitCraft may
+/// execute. The system is asked, because the mode bits alone do not say: an execute bit for
+/// another user, or a file only its owner can run, would pass a mode check and still fail to
+/// start, and the search would stop at a program that cannot be used.
 pub fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
+    fs::metadata(path).is_ok_and(|meta| meta.is_file()) && crate::git_cli::is_executable(path)
 }
 
 fn check_custom_path(path: &str) -> Result<PathBuf, String> {
@@ -392,6 +392,28 @@ mod tests {
             found(&claude, AgentFoundVia::Path)
         );
         assert_eq!(m.found(AgentAdapter::Codex), FindOutcome::NotFound);
+    }
+
+    #[test]
+    fn a_program_only_another_user_may_execute_is_not_found_and_the_search_goes_on() {
+        // Root may run any file that has an execute bit, so the check cannot tell here.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let mut m = Machine::new();
+        let unusable = m.root.path().join("first");
+        let unusable_program = write_script(&unusable, "claude", "true");
+        fs::set_permissions(
+            &unusable_program,
+            std::os::unix::fs::PermissionsExt::from_mode(0o001),
+        )
+        .unwrap();
+        let usable = write_script(&m.root.path().join("second"), "claude", "true");
+        m.env.path = std::env::join_paths([unusable, m.root.path().join("second")]).unwrap();
+        assert_eq!(
+            m.found(AgentAdapter::ClaudeCode),
+            found(&usable, AgentFoundVia::Path)
+        );
     }
 
     #[test]

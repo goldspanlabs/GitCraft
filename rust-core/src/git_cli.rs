@@ -393,7 +393,7 @@ fn resolve_git(path_env: &OsStr) -> Option<PathBuf> {
 
 /// Asks the system whether the effective user may execute `path`. The mode bits alone
 /// don't say: they depend on who owns the file, and access control lists can override them.
-fn is_executable(path: &Path) -> bool {
+pub(crate) fn is_executable(path: &Path) -> bool {
     let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };

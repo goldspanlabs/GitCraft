@@ -1,9 +1,9 @@
 //! Checks a [`RunRequest`] before it is queued, so a bad request fails at once with a clear
 //! message instead of failing inside a worker thread.
 
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{fs, path::Path};
 
-use super::{validate_env_var, AgentError, RunRequest};
+use super::{is_executable_file, validate_env_var, AgentError, RunRequest};
 
 /// The most standard input a run may be given (a diff and its context).
 pub const MAX_STDIN_BYTES: usize = 2 * 1024 * 1024;
@@ -36,7 +36,8 @@ fn check_binary(path: &str) -> Result<(), AgentError> {
     if !metadata.is_file() {
         return Err(not_usable("it is not a file."));
     }
-    if metadata.permissions().mode() & 0o111 == 0 {
+    // Asks the system, so a file that only another user may execute is refused too.
+    if !is_executable_file(Path::new(path)) {
         return Err(not_usable("it is not executable."));
     }
     Ok(())
@@ -87,6 +88,7 @@ pub fn validate_run_request(request: &RunRequest) -> Result<(), AgentError> {
 mod tests {
     use super::*;
     use crate::agents::{AgentAdapter, AgentTaskKind, EnvVar};
+    use std::os::unix::fs::PermissionsExt;
 
     fn request() -> RunRequest {
         RunRequest {
@@ -198,6 +200,24 @@ mod tests {
             validate_run_request(&directory),
             Err(AgentError::BinaryNotUsable(_))
         ));
+    }
+
+    #[test]
+    fn a_file_only_another_user_may_execute_is_refused() {
+        // Root may run any file that has an execute bit, so the check cannot tell here.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut other_only = request();
+        other_only.binary_path = Some(executable(&dir, "others-only", 0o001));
+        assert!(matches!(
+            validate_run_request(&other_only),
+            Err(AgentError::BinaryNotUsable(_))
+        ));
+        let mut owner_only = request();
+        owner_only.binary_path = Some(executable(&dir, "owner-only", 0o700));
+        assert_eq!(validate_run_request(&owner_only), Ok(()));
     }
 
     #[test]

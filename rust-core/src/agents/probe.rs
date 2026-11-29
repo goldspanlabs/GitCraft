@@ -94,7 +94,9 @@ pub fn probe_agent(
             let stdout = redactor.redact(&output.stdout);
             let reading = parse_status(adapter, output.code(), &stdout);
             probe.auth = Some(reading.state);
-            probe.auth_detail = reading.detail;
+            // Removed again from the decoded text: JSON can write a character in several ways
+            // (`\"` or `\u0022`), so a secret can reappear once the output is decoded.
+            probe.auth_detail = reading.detail.map(|detail| redactor.redact(&detail));
         }
         Err(err) => {
             probe.auth = Some(AgentAuthState::CannotTell);
@@ -440,6 +442,50 @@ mod tests {
         let version = probe.version.unwrap();
         assert_eq!(version, format!("{}***", "v".repeat(190)));
         assert!(!version.contains("s3cr3t"));
+    }
+
+    #[test]
+    fn a_secret_that_appears_only_after_the_status_is_decoded_is_still_removed() {
+        let root = tempfile::tempdir().unwrap();
+        // The agent writes the quote in the secret as \u0022, which no literal match on the raw
+        // text can see. Decoding the JSON turns it back into the secret.
+        let status = r#"{"loggedIn": true, "authMethod": "ab\u0022cd-123456"}"#;
+        write_script(
+            &root.path().join("bin"),
+            "claude",
+            &format!("case \"$1\" in --version) echo 1.0 ;; *) printf '%s\\n' '{status}' ;; esac"),
+        );
+        let profile = [var("PROXY_AUTH_TOKEN", "ab\"cd-123456")];
+        let probe = probe_agent(
+            AgentAdapter::ClaudeCode,
+            None,
+            &profile,
+            &[],
+            &machine(root.path()),
+        );
+        assert_eq!(probe.auth, Some(AgentAuthState::Ready));
+        assert_eq!(probe.auth_detail.as_deref(), Some("***"));
+    }
+
+    #[test]
+    fn a_secret_written_with_json_escapes_is_removed_from_the_status() {
+        let root = tempfile::tempdir().unwrap();
+        let status = r#"{"loggedIn": true, "authMethod": "ab\"cd\\ef-12345"}"#;
+        write_script(
+            &root.path().join("bin"),
+            "claude",
+            &format!("case \"$1\" in --version) echo 1.0 ;; *) printf '%s\\n' '{status}' ;; esac"),
+        );
+        let profile = [var("PROXY_AUTH_TOKEN", r#"ab"cd\ef-12345"#)];
+        let probe = probe_agent(
+            AgentAdapter::ClaudeCode,
+            None,
+            &profile,
+            &[],
+            &machine(root.path()),
+        );
+        assert_eq!(probe.auth, Some(AgentAuthState::Ready));
+        assert_eq!(probe.auth_detail.as_deref(), Some("***"));
     }
 
     #[test]

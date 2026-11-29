@@ -183,17 +183,44 @@ impl std::fmt::Debug for Redactor {
     }
 }
 
+/// Words that come before a credential in an authorization header (`Bearer abc123`). An agent
+/// may print the credential alone, so the part after the word is covered too.
+const AUTH_SCHEMES: [&str; 9] = [
+    "bearer", "basic", "token", "apikey", "api-key", "key", "bot", "digest", "ssws",
+];
+
+/// How `value` looks inside a JSON string: quotes, backslashes and control characters escaped.
+fn json_escaped(value: &str) -> String {
+    let quoted = serde_json::to_string(value).unwrap_or_default();
+    quoted
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or_default()
+        .to_owned()
+}
+
 impl Redactor {
     /// Covers every secret value, and the value of every profile variable whose name looks
-    /// like a credential. The value of a header variable (such as custom request headers, one
-    /// or several lines) is also covered line by line and by the part after each colon, since
-    /// an agent may print only the header's value.
+    /// like a credential. Each value is covered as written and as it looks inside JSON text
+    /// (some agents print their status as JSON). A value that starts with an authorization
+    /// scheme (`Bearer abc123`) is also covered without the scheme, and the value of a header
+    /// variable (such as custom request headers, one or several lines) is also covered line by
+    /// line and by the part after each colon, since an agent may print only part of it.
     pub fn new(profile_env: &[EnvVar], secret_env: &[EnvVar]) -> Self {
         let mut values: Vec<String> = Vec::new();
         let mut add = |value: &str| {
             let value = value.trim();
-            if value.len() >= MIN_REDACTED_LEN && !values.iter().any(|known| known == value) {
-                values.push(value.to_owned());
+            let mut forms = vec![value.to_owned(), json_escaped(value)];
+            if let Some((scheme, rest)) = value.split_once(char::is_whitespace) {
+                if AUTH_SCHEMES.contains(&scheme.to_ascii_lowercase().as_str()) {
+                    forms.push(rest.trim().to_owned());
+                    forms.push(json_escaped(rest.trim()));
+                }
+            }
+            for form in forms {
+                if form.len() >= MIN_REDACTED_LEN && !values.contains(&form) {
+                    values.push(form);
+                }
             }
         };
         let sensitive = secret_env.iter().chain(
@@ -533,6 +560,38 @@ mod tests {
         assert_eq!(
             plain.redact("user:passw0rd-long and passw0rd-long"),
             "*** and passw0rd-long"
+        );
+    }
+
+    #[test]
+    fn redaction_covers_the_credential_after_an_authorization_scheme() {
+        let redactor = Redactor::new(
+            &[var(
+                "ANTHROPIC_CUSTOM_HEADERS",
+                "Authorization: Bearer gateway-secret-123",
+            )],
+            &[var("PROXY_AUTH_TOKEN", "basic dXNlcjpwYXNzd29yZA==")],
+        );
+        // The credential alone, as an agent may print it.
+        assert_eq!(
+            redactor.redact("rejected gateway-secret-123 and dXNlcjpwYXNzd29yZA=="),
+            "rejected *** and ***"
+        );
+        // The scheme word itself is ordinary text and stays.
+        assert_eq!(
+            redactor.redact("Bearer authentication is required"),
+            "Bearer authentication is required"
+        );
+    }
+
+    #[test]
+    fn redaction_covers_a_value_as_it_is_written_inside_json() {
+        let redactor = Redactor::new(&[], &[var("PROXY_AUTH_TOKEN", r#"ab"cd\ef-12345"#)]);
+        let json = r#"{"authMethod": "ab\"cd\\ef-12345"}"#;
+        assert_eq!(redactor.redact(json), r#"{"authMethod": "***"}"#);
+        assert_eq!(
+            redactor.redact(r#"plain ab"cd\ef-12345 text"#),
+            "plain *** text"
         );
     }
 
