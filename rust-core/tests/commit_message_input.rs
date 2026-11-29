@@ -79,7 +79,7 @@ fn files_that_should_not_be_sent_are_left_out_and_listed_with_the_reason() {
     write(
         dir.path(),
         "server.pem",
-        "-----BEGIN PRIVATE KEY-----\nSUPERSECRET-KEY\n",
+        "-----BEGIN PRIVATE KEY-----\nSUPERSECRET-KEY\n", // gitcraft-allow-secret
     );
     write(dir.path(), ".env.example", "API_KEY=changeme\n");
     fs::write(

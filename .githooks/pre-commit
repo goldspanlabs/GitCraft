@@ -1,12 +1,28 @@
 #!/bin/sh
-# Fast check before every commit: Rust formatting, only when Rust files are staged.
+# Fast checks before every commit:
+#   1. No credential-looking text in what is being added.
+#   2. Rust formatting, only when Rust files are staged.
 set -e
+
+cd "$(git rev-parse --show-toplevel)"
+
+# Scan only the lines being added. A line that really needs one of these patterns (a test of the
+# scanner, say) can carry the marker gitcraft-allow-secret.
+secret_pattern='(-----BEGIN [A-Z ]*PRIVATE KEY-----|sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{40,}|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{20,}|AIza[0-9A-Za-z_-]{35})'
+found=$(git diff --cached --no-color --unified=0 --diff-filter=AM \
+    | grep -E '^\+' | grep -vE '^\+\+\+' | grep -v 'gitcraft-allow-secret' \
+    | grep -E -e "$secret_pattern" || true)
+if [ -n "$found" ]; then
+    echo "pre-commit: staged changes contain what looks like a credential:" >&2
+    echo "$found" | sed -E 's/(.{0,12})[^ ]*/\1.../' | head -5 >&2
+    echo "pre-commit: remove it, or add the marker gitcraft-allow-secret to a deliberate fake" >&2
+    exit 1
+fi
 
 git diff --cached --name-only | grep -q '^rust-core/.*\.rs$' || exit 0
 
 # GUI apps launch git with a minimal PATH, so make sure cargo can be found.
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-cd "$(git rev-parse --show-toplevel)"
 
 echo "pre-commit: cargo fmt --check" >&2
 if ! cargo fmt --manifest-path rust-core/Cargo.toml --check >&2; then

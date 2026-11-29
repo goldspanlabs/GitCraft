@@ -43,7 +43,7 @@ CI (`.github/workflows/ci.yml`) is built around saving macOS runner minutes. A p
 
 `.githooks/` contains:
 
-- `pre-commit` — runs `cargo fmt --check` when staged files include Rust.
+- `pre-commit` — refuses staged additions that look like a credential (a line that is a deliberate fake can carry the marker `gitcraft-allow-secret`), then runs `cargo fmt --check` when staged files include Rust.
 - `pre-push` — runs `cargo fmt --check` and `cargo clippy -D warnings`.
 
 These only run after you enable them with `git config core.hooksPath .githooks`. This isn't set up automatically, so check it before assuming the hooks are active. Don't bypass hooks with `--no-verify`.
@@ -57,6 +57,8 @@ These only run after you enable them with `git config core.hooksPath .githooks`.
 - **Swift:** match the existing patterns in the file you're editing.
 
 ## Things to be careful about
+
+- **Secrets and the agent features.** Never put a real credential in the code, tests, fixtures, docs, or logs. Test secrets must be obvious fakes. Secrets reach the core only per run (`RunRequest.secret_env`, read from the Keychain by `AgentModel`) and are never stored by the core. Agent profile files (`agents.json`) hold no secret values. Service tokens (GitHub and the like) are never given to an agent. Where the Swift code needs a secret store in tests, use `InMemoryAgentSecretStore`.
 
 - Don't edit `Sources/Generated/` by hand. Change the UDL or the Rust code and regenerate.
 - Destructive Git operations (discard, hard reset, force push, amend on pushed commits) need explicit user confirmation and a clear test. Check the flow end to end, including staged and untracked state.
