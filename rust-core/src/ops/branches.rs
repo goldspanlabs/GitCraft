@@ -398,6 +398,11 @@ impl RepoSession {
         expected: HeadPosition,
         target: HeadPosition,
     ) -> Result<(), GitCraftError> {
+        // Validate before any query: diff accepts options such as --output that write files.
+        validate_ref_arg(&target.oid)?;
+        if let Some(branch) = target.branch.as_deref() {
+            validate_ref_arg(branch)?;
+        }
         self.with_mutation_lock(|| {
             if self.head_position().as_ref() != Some(&expected) {
                 return Err(GitCraftError::message(
@@ -453,28 +458,31 @@ impl RepoSession {
     fn check_untracked_collisions(&self, target: &str) -> Result<(), GitCraftError> {
         use std::{
             collections::{HashMap, HashSet},
+            ffi::OsStr,
             io::ErrorKind,
-            os::unix::fs::MetadataExt,
+            os::unix::{ffi::OsStrExt, fs::MetadataExt},
             path::Path,
         };
-        let incoming = git_cli::run(
+        let target = validate_ref_arg(target)?;
+        let incoming = git_cli::run_bytes(
             &self.path,
             &[
                 "diff",
                 "--no-ext-diff",
                 "--no-renames",
+                "--ignore-submodules=none",
                 "--name-only",
                 "--diff-filter=ACMT",
                 "-z",
                 "HEAD",
-                target,
+                &target,
                 "--",
             ],
         )?;
         if incoming.is_empty() {
             return Ok(());
         }
-        let local = git_cli::run(
+        let local = git_cli::run_bytes(
             &self.path,
             &[
                 "ls-files",
@@ -487,15 +495,15 @@ impl RepoSession {
         if local.is_empty() {
             return Ok(());
         }
-        let index = git_cli::run(&self.path, &["ls-files", "-z"])?;
-        let tracked: HashSet<_> = index.split('\0').collect();
+        let index = git_cli::run_bytes(&self.path, &["ls-files", "-z"])?;
+        let tracked: HashSet<_> = index.split(|byte| *byte == 0).collect();
         let identity = |metadata: &std::fs::Metadata| (metadata.dev(), metadata.ino());
         let mut files = HashSet::new();
         let mut directories = HashSet::new();
         let mut collapsed = HashSet::new();
         let mut visited = HashSet::new();
-        for name in local.split('\0').filter(|p| !p.is_empty()) {
-            let path = Path::new(name.trim_end_matches('/'));
+        for name in local.split(|byte| *byte == 0).filter(|p| !p.is_empty()) {
+            let path = Path::new(OsStr::from_bytes(name.strip_suffix(b"/").unwrap_or(name)));
             let metadata = std::fs::symlink_metadata(self.path.join(path))?;
             if metadata.is_dir() {
                 collapsed.insert(identity(&metadata));
@@ -516,8 +524,8 @@ impl RepoSession {
             }
         }
         let mut cache = HashMap::new();
-        for name in incoming.split('\0').filter(|p| !p.is_empty()) {
-            let path = Path::new(name);
+        for name in incoming.split(|byte| *byte == 0).filter(|p| !p.is_empty()) {
+            let path = Path::new(OsStr::from_bytes(name));
             let prefixes: Vec<_> = path
                 .ancestors()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -541,7 +549,7 @@ impl RepoSession {
                 let leaf = prefix == path;
                 // A tracked file may be replaced by another tracked file or by a
                 // directory. Git protects its edits; a backup hard link is separate.
-                if !is_dir && prefix.to_str().is_some_and(|p| tracked.contains(p)) {
+                if !is_dir && tracked.contains(prefix.as_os_str().as_bytes()) {
                     break;
                 }
                 let collision = if is_dir {

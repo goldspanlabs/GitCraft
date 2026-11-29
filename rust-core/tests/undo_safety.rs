@@ -821,3 +821,117 @@ fn unrelated_hard_links_and_ignored_caches_do_not_block_replay() {
         assert_eq!(fs::read(dir.path().join("cache/999")).unwrap(), b"cached\n");
     }
 }
+
+#[test]
+fn checkout_targets_are_validated_before_any_preflight_query() {
+    let dir = init_repo_with_commit();
+    let session = open(dir.path());
+    let expected = session.head_position().unwrap();
+    write(dir.path(), "local-file", "valuable bytes\n");
+    let before = state(dir.path());
+    for branch in [None, Some("refs/heads/main".to_owned())] {
+        let target = gitcraft_core::HeadPosition {
+            oid: "--output=local-file".to_owned(),
+            branch,
+        };
+        assert!(session.undo_checkout(expected.clone(), target).is_err());
+        assert_eq!(
+            fs::read(dir.path().join("local-file")).unwrap(),
+            b"valuable bytes\n"
+        );
+        assert_eq!(state(dir.path()), before);
+    }
+}
+
+#[test]
+fn ignored_submodule_configuration_cannot_hide_a_destination_collision() {
+    for checkout in [false, true] {
+        let dir = init_repo_with_commit();
+        let gitlink = format!("160000,{},module", head(dir.path()));
+        run_git(dir.path(), &["checkout", "-b", "source"]);
+        run_git(
+            dir.path(),
+            &["update-index", "--add", "--cacheinfo", &gitlink],
+        );
+        run_git(dir.path(), &["commit", "-m", "add gitlink"]);
+        let target = head(dir.path());
+        run_git(dir.path(), &["checkout", "main"]);
+        let session = open(dir.path());
+        let moved = if checkout {
+            session.checkout_branch("source".into()).unwrap().unwrap()
+        } else {
+            session.cherry_pick(target).unwrap().unwrap()
+        };
+        if checkout {
+            session
+                .undo_checkout(moved.after.clone(), moved.before.clone())
+                .unwrap();
+        } else {
+            replay(&session, &moved, false).unwrap();
+        }
+        let path = dir.path().join("module");
+        if path.exists() {
+            fs::remove_dir(&path).unwrap();
+        }
+        write(dir.path(), ".git/info/exclude", "module\n");
+        write(dir.path(), "module", "valuable local bytes\n");
+        run_git(dir.path(), &["config", "diff.ignoreSubmodules", "all"]);
+        let before = state(dir.path());
+        let result = if checkout {
+            session.undo_checkout(moved.before.clone(), moved.after.clone())
+        } else {
+            replay(&session, &moved, true)
+        };
+        assert!(result.is_err(), "checkout={checkout}");
+        assert_eq!(state(dir.path()), before);
+        assert_eq!(fs::read(path).unwrap(), b"valuable local bytes\n");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn non_utf8_paths_are_preserved_in_queries_and_collision_checks() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    for checkout in [false, true] {
+        let dir = init_repo_with_commit();
+        let raw = dir.path().join(OsStr::from_bytes(b"picked-\xff"));
+        let unrelated = dir.path().join(OsStr::from_bytes(b"local-\xfe"));
+        run_git(dir.path(), &["checkout", "-b", "source"]);
+        fs::write(&raw, b"committed\n").unwrap();
+        run_git(dir.path(), &["add", "-A"]);
+        run_git(dir.path(), &["commit", "-m", "raw path"]);
+        let target = head(dir.path());
+        run_git(dir.path(), &["checkout", "main"]);
+        fs::write(&unrelated, b"unrelated bytes\n").unwrap();
+        let session = open(dir.path());
+        let moved = if checkout {
+            session.checkout_branch("source".into()).unwrap().unwrap()
+        } else {
+            session.cherry_pick(target).unwrap().unwrap()
+        };
+        if checkout {
+            session
+                .undo_checkout(moved.after.clone(), moved.before.clone())
+                .unwrap();
+        } else {
+            replay(&session, &moved, false).unwrap();
+        }
+        fs::write(&raw, b"valuable local bytes\n").unwrap();
+        let before = state(dir.path());
+        let redo = || {
+            if checkout {
+                session.undo_checkout(moved.before.clone(), moved.after.clone())
+            } else {
+                replay(&session, &moved, true)
+            }
+        };
+        assert!(redo().is_err());
+        assert_eq!(state(dir.path()), before);
+        assert_eq!(fs::read(&raw).unwrap(), b"valuable local bytes\n");
+        fs::remove_file(&raw).unwrap();
+        redo().unwrap();
+        assert_eq!(head(dir.path()), moved.after.oid);
+        assert_eq!(fs::read(&raw).unwrap(), b"committed\n");
+        assert_eq!(fs::read(&unrelated).unwrap(), b"unrelated bytes\n");
+    }
+}

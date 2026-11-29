@@ -93,6 +93,37 @@ fn execute_raw(
     input: Option<Vec<u8>>,
     env: &[(&str, OsString)],
 ) -> Result<CommandOutput, crate::GitCraftError> {
+    Ok(decode_output(execute_capture(
+        repo, args, timeout, mutating, input, env,
+    )?))
+}
+
+/// Pathname queries use NUL-delimited raw bytes; UTF-8 replacement changes Unix paths.
+pub(crate) fn run_bytes(repo: &Path, args: &[&str]) -> Result<Vec<u8>, crate::GitCraftError> {
+    let output = execute_capture(repo, args, READ_TIMEOUT, false, None, &[])?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        successful_stdout(args, decode_output(output)).map(String::into_bytes)
+    }
+}
+
+fn decode_output(captured: Captured) -> CommandOutput {
+    CommandOutput {
+        status: captured.status,
+        stdout: String::from_utf8_lossy(&captured.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&captured.stderr).into_owned(),
+    }
+}
+
+fn execute_capture(
+    repo: &Path,
+    args: &[&str],
+    timeout: Duration,
+    mutating: bool,
+    input: Option<Vec<u8>>,
+    env: &[(&str, OsString)],
+) -> Result<Captured, crate::GitCraftError> {
     let path_env = augmented_path();
     let Some(git) = resolve_git(&path_env) else {
         // A missing repository folder is the more useful thing to report.
@@ -144,11 +175,7 @@ fn execute_raw(
         args.first().copied().unwrap_or("git"),
         mutating,
     )?;
-    Ok(CommandOutput {
-        status: captured.status,
-        stdout: String::from_utf8_lossy(&captured.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&captured.stderr).into_owned(),
-    })
+    Ok(captured)
 }
 
 /// A command that runs `git` with `path_env` as its `PATH` and its messages in English.
