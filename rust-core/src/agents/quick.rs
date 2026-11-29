@@ -8,7 +8,7 @@ use std::{
     io::{self, Read},
     os::{fd::AsRawFd, unix::process::CommandExt},
     path::Path,
-    process::{Command, ExitStatus, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -124,6 +124,30 @@ fn finish_readers(
     })
 }
 
+/// How many times to try again when the program is busy, and how long to wait between tries.
+const BUSY_RETRIES: u32 = 10;
+const BUSY_WAIT: Duration = Duration::from_millis(25);
+
+/// Starts `command`, trying again a few times if the system says the program file is busy.
+///
+/// "Text file busy" (`ETXTBSY`) means some process has the file open for writing. That happens
+/// for real when an agent updates itself while it is being started, and it also happens when
+/// another thread forks while the file is being written, because the child holds a copy of the
+/// open file until it starts its own program. Either way it passes within a moment, so a short
+/// wait and another try is the right answer, not an error shown to the user.
+fn spawn_retrying(command: &mut Command) -> io::Result<Child> {
+    let mut retries = 0;
+    loop {
+        match command.spawn() {
+            Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && retries < BUSY_RETRIES => {
+                retries += 1;
+                thread::sleep(BUSY_WAIT);
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Signals every process in the group led by `leader`.
 fn kill_group(leader: u32) {
     // SAFETY: killpg only sends a signal. The group was created by this module, and a stale
@@ -155,9 +179,8 @@ pub fn run_quick(
         .process_group(0);
     env.apply(&mut command);
 
-    let mut child = command
-        .spawn()
-        .map_err(|err| QuickError::Spawn(err.to_string()))?;
+    let mut child =
+        spawn_retrying(&mut command).map_err(|err| QuickError::Spawn(err.to_string()))?;
     let leader = child.id();
     let stop = Arc::new(AtomicBool::new(false));
     let readers = [
@@ -481,6 +504,59 @@ mod tests {
             .unwrap();
         unsafe {
             libc::kill(pid, libc::SIGKILL);
+        }
+    }
+
+    #[test]
+    fn a_program_that_is_briefly_open_for_writing_is_started_once_it_is_free() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("being-written");
+        let mut file = fs::File::create(&path).unwrap();
+        file.write_all(b"#!/bin/sh\necho started\n").unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o755))
+            .unwrap();
+        // The file stays open for writing for a moment, as when an update is installing.
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            drop(file);
+        });
+        let output = run_quick(
+            &path,
+            &[],
+            &env_with(&[]),
+            dir.path(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        release.join().unwrap();
+        assert_eq!(output.stdout, "started\n");
+    }
+
+    #[test]
+    fn a_program_that_stays_busy_is_reported_as_an_error_after_a_few_tries() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("always-busy");
+        let mut file = fs::File::create(&path).unwrap();
+        file.write_all(b"#!/bin/sh\necho started\n").unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let started = Instant::now();
+        let result = run_quick(
+            &path,
+            &[],
+            &env_with(&[]),
+            dir.path(),
+            Duration::from_secs(5),
+        );
+        drop(file);
+        // Where the system lets a file that is open for writing run, there is nothing to retry.
+        if let Err(err) = result {
+            assert!(matches!(err, QuickError::Spawn(_)), "{err:?}");
+            assert!(started.elapsed() < Duration::from_secs(3));
         }
     }
 
