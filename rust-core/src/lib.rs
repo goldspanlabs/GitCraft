@@ -1,6 +1,7 @@
 #![allow(clippy::empty_line_after_doc_comments)]
 
 mod agents;
+mod commit_message;
 mod compare;
 mod diff;
 mod git_cli;
@@ -14,6 +15,15 @@ mod validation;
 mod watcher;
 mod worktree;
 
+pub use agents::interface::{
+    agent_binary_name, agent_display_name, agent_effort_levels, agent_install_hint,
+    agent_model_presets, agent_sign_in_command, build_commit_message_request,
+    commit_message_presets, parse_commit_message_result, probe_agent,
+};
+pub use agents::tasks::commit_message::{
+    CommitMessageDraft, CommitMessageInput, CommitMessageOptions, CommitMessagePreset,
+};
+pub use agents::AgentSupervisor;
 pub use agents::{
     AgentAdapter, AgentAuthState, AgentError, AgentFoundVia, AgentProbe, AgentTaskKind, EnvVar,
     RunEvent, RunEventKind, RunRequest, RunSnapshot, RunState,

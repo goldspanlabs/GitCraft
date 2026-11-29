@@ -15,6 +15,7 @@ pub mod adapters;
 mod discovery;
 mod env;
 mod error;
+pub mod interface;
 mod probe;
 mod quick;
 mod runner;
@@ -22,6 +23,7 @@ mod status;
 mod supervisor;
 #[cfg(test)]
 mod supervisor_tests;
+pub mod tasks;
 mod types;
 mod validation;
 
