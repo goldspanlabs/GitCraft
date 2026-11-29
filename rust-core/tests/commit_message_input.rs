@@ -333,3 +333,104 @@ fn a_renamed_file_is_listed_as_a_new_and_an_old_path() {
     assert_eq!(got.files_changed, 2);
     assert_eq!(sections(&got.patch), 2);
 }
+
+#[test]
+fn a_file_replaced_by_a_folder_does_not_send_the_secret_below_it() {
+    let dir = init_repo_with_commit();
+    commit_file(dir.path(), "config", "plain\n", "Add config");
+    // `config` becomes a folder holding a secret. A diff of the path `config` also covers it.
+    fs::remove_file(dir.path().join("config")).unwrap();
+    fs::create_dir(dir.path().join("config")).unwrap();
+    write(dir.path(), "config/.env", "TOKEN=not-for-the-provider\n");
+    stage(dir.path());
+    let got = input(dir.path());
+    assert!(!got.patch.contains("not-for-the-provider"), "{}", got.patch);
+    assert!(!got.patch.contains("config/.env"), "{}", got.patch);
+    assert!(
+        got.excluded_paths
+            .iter()
+            .any(|p| p.starts_with("config/.env")),
+        "{:?}",
+        got.excluded_paths
+    );
+}
+
+#[test]
+fn files_in_secret_looking_folders_are_left_out_whatever_their_name() {
+    let dir = init_repo_with_commit();
+    fs::create_dir_all(dir.path().join("credentials")).unwrap();
+    fs::create_dir_all(dir.path().join(".ssh")).unwrap();
+    write(
+        dir.path(),
+        "credentials/service.json",
+        "{\"k\":\"folder-secret\"}\n",
+    );
+    write(dir.path(), ".ssh/config.sample", "Host folder-secret\n");
+    write(dir.path(), "ok.txt", "fine\n");
+    stage(dir.path());
+    let got = input(dir.path());
+    assert!(!got.patch.contains("folder-secret"), "{}", got.patch);
+    assert_eq!(sections(&got.patch), 1);
+    assert_eq!(got.excluded_paths.len(), 2, "{:?}", got.excluded_paths);
+}
+
+#[cfg(unix)]
+#[test]
+fn guidance_that_is_a_symbolic_link_is_not_read() {
+    let dir = init_repo_with_commit();
+    let outside = tempfile::tempdir().unwrap();
+    write(outside.path(), "creds.txt", "outside-secret\n");
+    write(dir.path(), ".env", "TOKEN=inside-secret\n");
+    std::os::unix::fs::symlink(
+        outside.path().join("creds.txt"),
+        dir.path().join("AGENTS.md"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(dir.path().join(".env"), dir.path().join("CONTRIBUTING.md"))
+        .unwrap();
+    write(dir.path(), "a.txt", "changed\n");
+    stage(dir.path());
+    let got = input(dir.path());
+    assert_eq!(got.guidance, None, "{:?}", got.guidance);
+}
+
+#[test]
+fn a_long_line_does_not_keep_later_small_changes_out() {
+    let dir = init_repo_with_commit();
+    // One changed line that is far too long for the limit, then a small two-line change.
+    write(
+        dir.path(),
+        "a-long.txt",
+        &format!("{}\n", "x".repeat(40_000)),
+    );
+    write(dir.path(), "z-small.txt", "one\ntwo\n");
+    stage(dir.path());
+    let got = open(dir.path())
+        .commit_message_input(options(2_000))
+        .unwrap();
+    assert!(got.truncated);
+    assert!(got.patch.contains("z-small.txt"), "{}", got.patch);
+    assert!(!got.patch.contains("a-long.txt"));
+    assert!(got
+        .excluded_paths
+        .iter()
+        .any(|p| p.starts_with("a-long.txt") && p.contains("size limit")));
+}
+
+#[test]
+fn a_huge_staged_file_is_left_out_without_being_held_in_memory() {
+    let dir = init_repo_with_commit();
+    // One 30 MB line. Nothing that size should be kept, and the small file still goes through.
+    write(
+        dir.path(),
+        "big.txt",
+        &format!("{}\n", "y".repeat(30 * 1024 * 1024)),
+    );
+    write(dir.path(), "small.txt", "tiny\n");
+    stage(dir.path());
+    let got = input(dir.path());
+    assert!(got.truncated);
+    assert!(got.patch.contains("small.txt"));
+    assert!(!got.patch.contains("big.txt"));
+    assert!(got.patch.len() < 100_000);
+}

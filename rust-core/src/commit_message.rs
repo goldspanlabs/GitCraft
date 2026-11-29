@@ -15,6 +15,8 @@ use crate::{
 const RECENT_SUBJECTS: &str = "10";
 const GUIDANCE_FILES: [&str; 2] = ["AGENTS.md", "CONTRIBUTING.md"];
 const GUIDANCE_MAX_CHARS: usize = 3000;
+/// How much of a guidance file is read. It is cut to `GUIDANCE_MAX_CHARS` after.
+const GUIDANCE_READ_BYTES: u64 = 64 * 1024;
 /// At most this many paths, and this many bytes of paths, on one `git diff` command line.
 const BATCH_MAX_PATHS: usize = 100;
 const BATCH_MAX_ARG_BYTES: usize = 32 * 1024;
@@ -35,6 +37,8 @@ const LOCKFILES: [&str; 11] = [
 const GENERATED_DIRS: [&str; 4] = ["node_modules", "vendor", "dist", "build"];
 const SECRET_SUFFIXES: [&str; 7] = [".pem", ".key", ".p12", ".pfx", ".keystore", ".jks", ".kdbx"];
 const SECRET_PREFIXES: [&str; 5] = ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "credentials"];
+/// A folder with one of these names is left out whole.
+const SECRET_DIRS: [&str; 6] = [".ssh", ".aws", ".gnupg", ".env", "secrets", "credentials"];
 /// A file like `.env.example` is meant to be committed, and holds no secrets.
 const TEMPLATE_SUFFIXES: [&str; 4] = [".example", ".sample", ".template", ".dist"];
 
@@ -45,25 +49,25 @@ struct StagedFile {
     binary: bool,
 }
 
-/// Why `path` looks like it holds a secret, if it does.
+/// Whether `path` looks like it holds a secret. Every folder in the path counts, not only the
+/// file's own name, so `credentials/service.json` and `.ssh/config.sample` are left out. Only
+/// the file's own name can be a template such as `.env.example`.
 fn secret_reason(path: &str) -> bool {
-    let components: Vec<&str> = path.split('/').collect();
-    let name = components
-        .last()
-        .copied()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let mut components: Vec<String> = path.split('/').map(str::to_ascii_lowercase).collect();
+    let name = components.pop().unwrap_or_default();
+    if components
+        .iter()
+        .any(|dir| SECRET_DIRS.contains(&dir.as_str()))
+    {
+        return true;
+    }
     if TEMPLATE_SUFFIXES
         .iter()
         .any(|suffix| name.ends_with(suffix))
     {
         return false;
     }
-    components
-        .iter()
-        .take(components.len().saturating_sub(1))
-        .any(|dir| *dir == ".ssh" || *dir == ".aws")
-        || name == ".env"
+    name == ".env"
         || name.starts_with(".env.")
         || name == "secrets"
         || name.starts_with("secrets.")
@@ -172,7 +176,106 @@ fn first_chars(text: &str, max_chars: usize) -> &str {
     }
 }
 
+/// What reading one file's patch gave.
+enum PatchRead {
+    /// Exactly this file's own patch.
+    Section(String),
+    /// Its patch is larger than the whole budget.
+    TooBig,
+    /// No patch for exactly this path was found, so nothing is sent for it.
+    Unmatched,
+}
+
+/// The section of `text` that is the patch of exactly `path`. Git's pathspecs are literal here,
+/// but a path still matches what is below it: if `config` was a file and is now a folder holding
+/// `.env`, a diff of `config` also holds the patch of `config/.env`. Only the section whose
+/// header names this exact path is taken.
+fn section_for(text: &str, path: &str) -> Option<String> {
+    let header = format!("diff --git a/{path} b/{path}\n");
+    split_sections(text)
+        .into_iter()
+        .find(|section| section.starts_with(&header))
+}
+
+/// Reads a guidance file as text. A symbolic link is not followed, since it could point at a
+/// file with secrets, and only a regular file is read, and only its start.
+fn read_guidance(path: &std::path::Path) -> Option<String> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(GUIDANCE_READ_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 impl RepoSession {
+    /// The patch of each file in `batch`, in the same order. At most about `budget` bytes of
+    /// any one read is kept in memory.
+    fn read_patches(
+        &self,
+        batch: &[&StagedFile],
+        budget: usize,
+    ) -> Result<Vec<PatchRead>, GitCraftError> {
+        let batch_cap = budget.saturating_mul(4).clamp(256 * 1024, 8 * 1024 * 1024);
+        let (text, truncated) =
+            self.capped_diff(batch.iter().map(|f| f.path.as_str()), batch_cap)?;
+        if !truncated {
+            return Ok(batch
+                .iter()
+                .map(|file| {
+                    section_for(&text, &file.path).map_or(PatchRead::Unmatched, PatchRead::Section)
+                })
+                .collect());
+        }
+        // Too much for one read, so one file at a time, to find which are too large.
+        batch
+            .iter()
+            .map(|file| {
+                let (text, truncated) = self.capped_diff([file.path.as_str()], budget + 1)?;
+                Ok(if truncated {
+                    PatchRead::TooBig
+                } else {
+                    section_for(&text, &file.path).map_or(PatchRead::Unmatched, PatchRead::Section)
+                })
+            })
+            .collect()
+    }
+
+    /// The staged diff of `paths`, matched literally, with at most `cap` bytes kept.
+    fn capped_diff<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a str>,
+        cap: usize,
+    ) -> Result<(String, bool), GitCraftError> {
+        // Paths are matched exactly: a file named `*.rs` or `:(top)x` must not select
+        // other files, including ones that were left out.
+        let mut args: Vec<&str> = vec![
+            "diff",
+            "--cached",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-renames",
+            "-U3",
+            "--",
+        ];
+        args.extend(paths);
+        let (bytes, truncated) = git_cli::run_capped(
+            &self.path,
+            &args,
+            &[("GIT_LITERAL_PATHSPECS", OsString::from("1"))],
+            cap,
+        )?;
+        Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
+    }
+
     /// Reads the staged changes for a commit message.
     ///
     /// Files that look like secrets, binary files, lock files, and generated or vendored files
@@ -224,14 +327,29 @@ impl RepoSession {
             }
         });
 
-        // The patch of each included file, in batches so that a command line never gets too long.
-        let mut pieces: Vec<(u32, String, String)> = Vec::new(); // (lines changed, path, patch)
-        let mut sorted: Vec<&StagedFile> = candidates.clone();
-        sorted.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+        // Smallest first, by lines changed, then by name. Files are taken whole or not at all
+        // until the budget is used up.
+        let budget = options.max_patch_bytes as usize;
+        let mut ordered: Vec<&StagedFile> = candidates.clone();
+        ordered.sort_by(|a, b| {
+            (a.added + a.deleted, a.path.as_bytes()).cmp(&(b.added + b.deleted, b.path.as_bytes()))
+        });
+        let mut patch = String::new();
+        let mut truncated = false;
+        let mut too_big = |path: &str, excluded: &mut Vec<String>| {
+            truncated = true;
+            excluded.push(format!("{path} (over the size limit)"));
+        };
         let mut batch: Vec<&StagedFile> = Vec::new();
         let mut batch_bytes = 0;
         let mut batches: Vec<Vec<&StagedFile>> = Vec::new();
-        for file in sorted {
+        for file in ordered {
+            // A changed line takes at least two bytes of patch, so this file cannot fit and
+            // need not be read at all.
+            if (file.added as usize + file.deleted as usize).saturating_mul(2) > budget {
+                too_big(&file.path, &mut excluded);
+                continue;
+            }
             if !batch.is_empty()
                 && (batch.len() >= BATCH_MAX_PATHS
                     || batch_bytes + file.path.len() > BATCH_MAX_ARG_BYTES)
@@ -246,52 +364,23 @@ impl RepoSession {
             batches.push(batch);
         }
         for batch in batches {
-            // Paths are matched exactly: a file named `*.rs` or `:(top)x` must not select
-            // other files, including ones that were left out.
-            let mut args: Vec<&str> = vec![
-                "diff",
-                "--cached",
-                "--no-color",
-                "--no-ext-diff",
-                "--no-renames",
-                "-U3",
-                "--",
-            ];
-            args.extend(batch.iter().map(|f| f.path.as_str()));
-            let text = git_cli::run_with_env(
-                &self.path,
-                &args,
-                &[("GIT_LITERAL_PATHSPECS", OsString::from("1"))],
-                None,
-            )?;
-            let sections = split_sections(&text);
-            if sections.len() == batch.len() {
-                for (file, section) in batch.iter().zip(sections) {
-                    pieces.push((file.added + file.deleted, file.path.clone(), section));
+            if patch.len() >= budget {
+                // Nothing more can fit, so the rest is not read.
+                for file in &batch {
+                    too_big(&file.path, &mut excluded);
                 }
-            } else {
-                // The sections cannot be matched to the files, so the batch is kept as one piece.
-                let lines = batch.iter().map(|f| f.added + f.deleted).sum();
-                let label = batch
-                    .iter()
-                    .map(|f| f.path.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                pieces.push((lines, label, text));
+                continue;
             }
-        }
-
-        pieces.sort_by(|a, b| (a.0, a.1.as_bytes()).cmp(&(b.0, b.1.as_bytes())));
-        let budget = options.max_patch_bytes as usize;
-        let mut patch = String::new();
-        let mut truncated = false;
-        for (_, path, piece) in pieces {
-            if !truncated && patch.len() + piece.len() <= budget {
-                patch.push_str(&piece);
-            } else {
-                // Larger pieces would not fit either, so everything from here is left out.
-                truncated = true;
-                excluded.push(format!("{path} (over the size limit)"));
+            for (file, read) in batch.iter().zip(self.read_patches(&batch, budget)?) {
+                match read {
+                    PatchRead::Section(section) if patch.len() + section.len() <= budget => {
+                        patch.push_str(&section);
+                    }
+                    PatchRead::Section(_) | PatchRead::TooBig => too_big(&file.path, &mut excluded),
+                    PatchRead::Unmatched => {
+                        excluded.push(format!("{} (could not be matched in the diff)", file.path));
+                    }
+                }
             }
         }
 
@@ -313,7 +402,7 @@ impl RepoSession {
                 _ => Vec::new(),
             };
         let guidance = GUIDANCE_FILES.iter().find_map(|name| {
-            let text = fs::read_to_string(self.path.join(name)).ok()?;
+            let text = read_guidance(&self.path.join(name))?;
             let text = first_chars(text.trim(), GUIDANCE_MAX_CHARS);
             (!text.is_empty()).then(|| format!("{name}:\n{text}"))
         });
@@ -364,6 +453,13 @@ mod tests {
             "home/.aws/credentials",
             "app.keystore",
             "vault.kdbx",
+            // A secret-looking folder anywhere in the path, and a template inside one.
+            "credentials/service.json",
+            ".env/private.txt",
+            "app/secrets/db.yml",
+            ".ssh/config.sample",
+            "home/.aws/config.example",
+            ".gnupg/pubring.kbx",
         ] {
             assert!(secret_reason(path), "{path}");
         }

@@ -216,7 +216,11 @@ fn clean_summary(raw: &str) -> String {
     let one_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut text = one_line.as_str();
     for label in ["summary:", "subject:", "title:"] {
-        if text.len() >= label.len() && text[..label.len()].eq_ignore_ascii_case(label) {
+        // `get` is None when the cut would fall inside a multi-byte character.
+        if text
+            .get(..label.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(label))
+        {
             text = text[label.len()..].trim_start();
         }
     }
@@ -291,6 +295,22 @@ pub fn parse_commit_message_result(text: &str) -> Result<CommitMessageDraft, Git
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answers_in_other_scripts_never_panic_the_parser() {
+        // The label check used to cut the text inside a multi-byte character.
+        for summary in ["修复登录问题", "ß修复", "é", "日本語のまとめ", "😀 fix"]
+        {
+            let json = format!(r#"{{"summary":"{summary}","description":""}}"#);
+            assert_eq!(parse_commit_message_result(&json).unwrap().summary, summary);
+            assert_eq!(
+                parse_commit_message_result(summary).unwrap().summary,
+                summary
+            );
+        }
+        let labelled = parse_commit_message_result("Summary: 修复登录问题\n\n说明").unwrap();
+        assert_eq!(labelled.summary, "修复登录问题");
+    }
 
     fn input() -> CommitMessageInput {
         CommitMessageInput {
