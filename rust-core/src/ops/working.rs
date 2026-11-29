@@ -4,11 +4,13 @@ use super::ignored_paths::IgnoredPaths;
 
 /// Whether `folder`, or any folder under it, holds a `.git`. Symlinks aren't followed.
 fn contains_repository(folder: &Path) -> io::Result<bool> {
+    // Asking for `.git` lets the filesystem match it, in any case on a case-insensitive one.
+    if std::fs::symlink_metadata(folder.join(".git")).is_ok() {
+        return Ok(true);
+    }
     for entry in std::fs::read_dir(folder)? {
         let entry = entry?;
-        if entry.file_name() == ".git"
-            || (entry.file_type()?.is_dir() && contains_repository(&entry.path())?)
-        {
+        if entry.file_type()?.is_dir() && contains_repository(&entry.path())? {
             return Ok(true);
         }
     }

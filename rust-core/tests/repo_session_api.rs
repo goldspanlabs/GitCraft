@@ -1783,6 +1783,23 @@ fn discard_all_refuses_to_replace_a_nested_repository_with_a_tracked_file() {
     }
 }
 
+/// A case-insensitive volume, the macOS default, opens `.GIT` as `.git`.
+#[cfg(target_os = "macos")]
+#[test]
+fn discard_all_finds_a_nested_repository_whose_git_folder_differs_in_case() {
+    let dir = init_repo_with_commit();
+    fs::remove_file(dir.path().join("a.txt")).unwrap();
+    let repo = "a.txt/deeper/repo";
+    init_nested_repo(dir.path(), repo, "work.txt");
+    let nested = dir.path().join(repo);
+    fs::rename(nested.join(".git"), nested.join(".GIT")).unwrap();
+    if !nested.join(".git").exists() {
+        return; // A case-sensitive volume: `.GIT` doesn't make a repository there.
+    }
+
+    assert_discard_refused_keeping_nested_repo(dir.path(), repo, "work.txt");
+}
+
 #[test]
 fn discard_all_refuses_to_write_tracked_files_into_a_nested_repository() {
     let dir = init_repo_with_commit();
