@@ -381,7 +381,7 @@ Review lives **in place, in a new Review tab in the bottom pane.** The bottom pa
 
 ### Entry points
 
-There is **no toolbar button** in the first version. Revisit once the board exists.
+The **toolbar button** is reserved for the *Review Conductor* (see below), which is a later phase. The first versions have no toolbar button, but they are built so the Conductor can be added without rework (see *Designing the first phases for the Conductor*).
 
 1. **Graph context menu.** Right-clicking a commit row that carries a branch head adds `Review 'feature-x'…`. The graph menu is built per commit row (`menuNeedsUpdate` in `Graph/CommitTableView.swift`), and a row can carry several branches, so when there is more than one head the entries go in a submenu, the same pattern the menu already uses for "Remove Worktree…". Remote-tracking branches (`origin/feature-x`) are included, since reviewing someone else's fetched work is a main use. Tags are not.
 2. **Sidebar branch rows.** The same entry on local and remote branches in the sidebar's context menu. If the sidebar supports multi-selecting branches, `Review N Branches…` queues them with a shared context and agent.
@@ -471,6 +471,40 @@ Multi-select in the sidebar leads to one shared start form (agent, context, focu
 ### UI testing
 
 Elements get accessibility identifiers following the existing convention (for example `review-tab`, `review-start`, `review-context`, `review-comment-accept`). UI tests for this run only on macOS and under the `run-ui-tests` label, so they must not be claimed as passing from a Linux session.
+
+## Review Conductor
+
+A later phase adds a **toolbar button that opens the Review Conductor**: a control-room view across all reviews and agent runs. It is the zoomed-out counterpart of the Review tab. The tab is where one review is read and triaged. The Conductor is where the user watches many reviews at once, starts and stops them, and decides which to open next.
+
+### What it shows
+
+- **A board of reviews grouped by lifecycle state:** Needs review, Reviewing, Findings to triage, Changes requested, Ready, and a collapsed Archived group. States are set by the app and the user's actions, so cards are not dragged between columns.
+- **A card per review:** branch and base, who authored the commits, diff size, the agent with its model and effort, status with elapsed time, a one-line **current activity** while running (for example "Reading auth/token.swift"), comment counts by status, usage where the agent reports it, and a warning icon if the branch overlaps another branch (see below).
+- **The queue:** the concurrency cap as a control, queued runs in order with reorder, cancel, and retry, and a pause-all switch.
+- **Live activity:** selecting a card shows a readable stream of what its run is doing, with the raw output collapsed beneath it. This is a monitor, not a terminal.
+- **Steering from the board:** a quick reply on a card queues a message for that review's conversation (see *Review conversation*) without opening it.
+- **Batch actions:** "Review all branches without a review", with filters such as branches ahead of the base or recently updated, and multi-select into the shared start sheet.
+- **Conflict radar:** pairwise overlap between the active branches using `git merge-tree`, so the user can order merges before reviewing.
+- **Totals:** how many reviews need attention, and usage across today's runs where it is reported. No cost figure unless the agent reports one.
+- **Open a review:** selecting a card's open action shows that review in the Review tab.
+
+### Where it appears
+
+The button sits in the toolbar's centre cluster (`ToolbarActionsView`) and shows a badge with the number of reviews needing attention. Where the view renders is undecided (see the open questions). The leading option is its own window, so it can sit on a second display while the user works in the main window. Rendering in place of the graph, as compare mode does, is the alternative.
+
+### Designing the first phases for the Conductor
+
+The Conductor is built later, but the earlier phases make choices that decide whether it is cheap or a rewrite. These are requirements on phases 1 to 3:
+
+1. **State lives in the core, not in views.** Reviews, runs, and queue state are owned by the Rust core and exposed through an observable store in the app. The Review tab is one consumer of it. The Conductor, badges, and notifications are others.
+2. **Cheap summaries.** The core exposes a summary query for reviews (id, branch, base, state, comment counts by status, agent, model, effort, timestamps, usage, last activity) that does not load comments, conversations, or diff snapshots. The reviews list in phase 3 uses it, and so does the Conductor.
+3. **A real queue from the start.** The supervisor has a queue with positions, a concurrency cap, cancel, and retry from the first release, even if the first UI shows little of it.
+4. **Lifecycle in the core.** The review states and the rules for moving between them are defined in Rust. The UI only displays them.
+5. **Run events carry activity and usage.** Run events are task-agnostic (see *UniFFI interface*) and include a short "current activity" line and usage fields where the agent reports them. Adapters fill these in from phase 1, so the Conductor does not need new adapter work.
+6. **Run records are complete from day one:** model, effort, agent, profile, start and end times, status, and usage are stored with every run, so totals never need a backfill.
+7. **Operations take lists.** The interface for starting, cancelling, and messaging accepts several reviews at once, even if the first screens use one at a time.
+8. **Attention is computed once.** The "needs attention" count behind tab dots, sidebar badges, and notifications comes from one place that the toolbar badge can reuse later.
+9. **Scope across repositories is open.** GitCraft can have several repositories open (`WorkspaceState`), and review data is stored per repository. If the Conductor spans repositories, it needs a small app-level index of repositories that have reviews. Phase 1 keeps storage per repository and adds no index. The summary query is per repository so an index can be added on top later.
 
 ## Worktrees
 
@@ -649,7 +683,7 @@ src/host/      mod.rs (trait, models, registry), github.rs
 
 ### UniFFI interface
 
-- New dictionaries and enums for `AgentDefinition`, `AgentStatus`, `AgentTask`, `AgentRun`, `RunEvent`, `Review`, `ReviewComment`, `ConversationMessage`, `StandingInstruction`, and the host models, in `gitcraft_core.udl`. Agent status and run events are task-agnostic, so the commit composer and the review board share them.
+- New dictionaries and enums for `AgentDefinition`, `AgentStatus`, `AgentTask`, `AgentRun`, `RunEvent`, `Review`, `ReviewComment`, `ConversationMessage`, `StandingInstruction`, and the host models, in `gitcraft_core.udl`. Agent status and run events are task-agnostic, so the commit composer and the review board share them. A `ReviewSummary` record and a summary query serve lists and the Conductor without loading full reviews.
 - A **callback interface** for run events, so Swift receives output and status changes without polling. This should be reconciled with however the existing file watcher currently reports changes to Swift, so there is one pattern for push-style updates.
 - A callback interface for credential lookup, so the core can request a token without storing one.
 - Regenerate bindings with `make bindings`. Never edit `Sources/Generated/`.
@@ -667,14 +701,15 @@ src/host/      mod.rs (trait, models, registry), github.rs
 
 Each phase should ship and be useful on its own.
 
-1. **Agent foundation and AI commit messages.** Agent definitions with presets for Claude Code and Codex, discovery (known locations plus the login shell, custom path), version and status checks, the Agents settings pane at the Tower baseline (state, how-to-sign-in instructions, Re-check, Test agent, API key and gateway profiles in the Keychain), the supervisor, and the first adapters. Commit message generation is the first consumer: the Generate button, presets and custom prompts, the off switch, and the privacy notice. No review UI yet. This phase is the smallest useful thing that proves discovery, status, supervision, and parsing end to end.
+1. **Agent foundation and AI commit messages.** Built to the Conductor requirements (see *Designing the first phases for the Conductor*), in particular the queue, run records, and activity and usage fields. Agent definitions with presets for Claude Code and Codex, discovery (known locations plus the login shell, custom path), version and status checks, the Agents settings pane at the Tower baseline (state, how-to-sign-in instructions, Re-check, Test agent, API key and gateway profiles in the Keychain), the supervisor, and the first adapters. Commit message generation is the first consumer: the Generate button, presets and custom prompts, the off switch, and the privacy notice. No review UI yet. This phase is the smallest useful thing that proves discovery, status, supervision, and parsing end to end.
 2. **Single-branch AI review.** Pick a branch and a base (graph or sidebar context menu, or the menu bar command) and get a review in the new Review tab, with no connection or ticket needed. Worktree per run with agent config stripped, schema-in-prompt findings (or native schema output where the agent supports it), annotations in the diff view, the inferred context bundle (diff, commit messages, branch name, conventions), the Context text area for pasted ticket text, links, and notes, the intent-vs-diff check, and local storage. Comments show as gutter markers and a side column, not inline cards (see *Diff view changes*). The first slice of the review flow: triage (accept, dismiss with reason, edit, add your own comments), a review conversation with post-run follow-up turns and agent proposals, Copy as Markdown, and Copy as prompt. No GitHub.
-3. **Multi-branch reviews.** Sidebar multi-select, the reviews list as the tab's landing view, background badges and notifications, review queue with concurrency cap, cost estimates, cancel and retry, the reviewer focus map, and cross-branch conflict warnings using `git merge-tree`.
-4. **Incremental re-review, steering, and inline cards.** Inline comment cards in the diff (see *Diff view changes*). Re-review only what changed since the last reviewed commit, with comment re-mapping across new commits and rebases. Steering gets fuller here: queued messages while a run is active, stop and restart with a new message, session resume where agents support it, and standing instructions promoted to a per-repository list.
-5. **GitHub.** The `GitHost` interface and GitHub implementation, login flows, post accepted comments as a pending review, pull in existing threads and replies, check status, and open a change request. Also: ticket-link detection in PR text and fetching linked GitHub issues as review context.
-6. **Polish.** In-app sign-in for agents whose terms allow it (see *In-app sign-in*), the local MCP `report_finding` server, reviewer scorecards, commit message generation for amend and squash, and more adapters.
+3. **Multi-branch reviews.** Built to the Conductor requirements (see *Designing the first phases for the Conductor*). Sidebar multi-select, the reviews list as the tab's landing view, background badges and notifications, review queue with concurrency cap, cost estimates, cancel and retry, the reviewer focus map, and cross-branch conflict warnings using `git merge-tree`.
+4. **Review Conductor.** The toolbar button and the Conductor view (see *Review Conductor*): the board, queue controls, live activity, steering from the board, batch review, the conflict radar, and totals. It reads the state and summary queries built in earlier phases.
+5. **Incremental re-review, steering, and inline cards.** Inline comment cards in the diff (see *Diff view changes*). Re-review only what changed since the last reviewed commit, with comment re-mapping across new commits and rebases. Steering gets fuller here: queued messages while a run is active, stop and restart with a new message, session resume where agents support it, and standing instructions promoted to a per-repository list.
+6. **GitHub.** The `GitHost` interface and GitHub implementation, login flows, post accepted comments as a pending review, pull in existing threads and replies, check status, and open a change request. Also: ticket-link detection in PR text and fetching linked GitHub issues as review context.
+7. **Polish.** In-app sign-in for agents whose terms allow it (see *In-app sign-in*), the local MCP `report_finding` server, reviewer scorecards, commit message generation for amend and squash, and more adapters.
 
-The `GitHost` interface and contract tests are defined in phase 2's design work, even though the implementation lands in phase 5, so nothing in the pipeline hard-codes GitHub.
+The `GitHost` interface and contract tests are defined in phase 2's design work, even though the implementation lands in phase 6, so nothing in the pipeline hard-codes GitHub.
 
 ## Testing
 
@@ -724,6 +759,6 @@ The `GitHost` interface and contract tests are defined in phase 2's design work,
 13. Gemini CLI's own docs say it was replaced by a different CLI for unpaid-tier and Google One users in June 2026, and that it is not optimized for newer Gemini models. Check this before investing in a Gemini adapter, and re-verify its model and thinking settings against the current docs.
 14. Whether to also pin reviewed commits with a hidden ref (for example under `refs/gitcraft/`) so they survive garbage collection and incremental re-review works after a branch is deleted, or to rely on the stored diff snapshot alone. A ref is a visible change inside the repository, while a snapshot is not. This design starts with snapshots.
 15. What retention default and limits to use for archived reviews, if any.
-16. Whether to add a toolbar button once the reviews list exists. It is left out of the first version and decided later.
+16. Where the Review Conductor renders (its own window, as leaned toward, or in place of the graph) and whether it spans all open repositories or only the current one. Spanning repositories needs the app-level index described in *Designing the first phases for the Conductor*.
 17. Whether posted comments carry an "AI-assisted" label by default, off by default, or ask each time.
 18. How findings should be shared with teammates who do not use GitCraft, beyond Markdown export.
