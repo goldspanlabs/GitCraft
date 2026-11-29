@@ -1,0 +1,101 @@
+import Foundation
+import Security
+
+/// Where secret profile values are kept. The real one is the Keychain; tests use memory.
+protocol AgentSecretStore {
+    func secret(profileID: String, name: String) -> String?
+    func setSecret(_ value: String?, profileID: String, name: String) throws
+    func removeSecrets(profileID: String) throws
+}
+
+struct AgentKeychainError: Error, LocalizedError {
+    let status: OSStatus
+    var errorDescription: String? {
+        (SecCopyErrorMessageString(status, nil) as String?) ?? "Keychain error \(status)."
+    }
+}
+
+/// Generic-password items in the login Keychain, one per profile variable. The core never
+/// stores these: the app reads them when a run starts and passes them with that run only.
+struct AgentKeychain: AgentSecretStore {
+    var service = "GitCraft.agent-secrets"
+
+    private func account(_ profileID: String, _ name: String) -> String { "\(profileID)/\(name)" }
+
+    private func query(_ account: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+    }
+
+    func secret(profileID: String, name: String) -> String? {
+        var request = query(account(profileID, name))
+        request[kSecReturnData as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(request as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data
+        else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    func setSecret(_ value: String?, profileID: String, name: String) throws {
+        let base = query(account(profileID, name))
+        guard let value, !value.isEmpty else {
+            let status = SecItemDelete(base as CFDictionary)
+            if status != errSecSuccess && status != errSecItemNotFound { throw AgentKeychainError(status: status) }
+            return
+        }
+        let data = Data(value.utf8)
+        let status = SecItemUpdate(base as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if status == errSecItemNotFound {
+            var add = base
+            add[kSecValueData as String] = data
+            add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            let added = SecItemAdd(add as CFDictionary, nil)
+            if added != errSecSuccess { throw AgentKeychainError(status: added) }
+        } else if status != errSecSuccess {
+            throw AgentKeychainError(status: status)
+        }
+    }
+
+    func removeSecrets(profileID: String) throws {
+        // Account names start with the profile id, so match them all by listing.
+        var request: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+        ]
+        request[kSecReturnData as String] = false
+        var items: CFTypeRef?
+        guard SecItemCopyMatching(request as CFDictionary, &items) == errSecSuccess,
+              let rows = items as? [[String: Any]]
+        else { return }
+        for row in rows {
+            guard let account = row[kSecAttrAccount as String] as? String,
+                  account.hasPrefix(profileID + "/")
+            else { continue }
+            let status = SecItemDelete(query(account) as CFDictionary)
+            if status != errSecSuccess && status != errSecItemNotFound { throw AgentKeychainError(status: status) }
+        }
+    }
+}
+
+/// For tests.
+final class InMemoryAgentSecretStore: AgentSecretStore {
+    private var values: [String: String] = [:]
+
+    func secret(profileID: String, name: String) -> String? { values["\(profileID)/\(name)"] }
+
+    func setSecret(_ value: String?, profileID: String, name: String) throws {
+        let key = "\(profileID)/\(name)"
+        if let value, !value.isEmpty { values[key] = value } else { values.removeValue(forKey: key) }
+    }
+
+    func removeSecrets(profileID: String) throws {
+        values = values.filter { !$0.key.hasPrefix(profileID + "/") }
+    }
+}

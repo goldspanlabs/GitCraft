@@ -1,0 +1,383 @@
+import AppKit
+import SwiftUI
+
+/// Settings ▸ Agents: turn AI features on, see which agents were found and whether they are
+/// signed in, choose models and environment profiles, and test an agent.
+struct AgentsSettingsView: View {
+    @ObservedObject private var model = AgentModel.shared
+    @State private var showPrivacyNotice = false
+    @State private var testResult: [String: String] = [:]
+    @State private var testing: Set<String> = []
+
+    private let adapters: [AgentAdapter] = [.claudeCode, .codex]
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Enable AI features", isOn: enabledBinding)
+                    .accessibilityIdentifier("agents-enable")
+                Text(
+                    "GitCraft runs the agent programs you already have installed, such as Claude Code or Codex, on this computer. They are only asked to read, never to change your files."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            } header: {
+                Text("AI features")
+            }
+
+            ForEach(adapters, id: \.self) { adapter in
+                AgentRow(
+                    adapter: adapter, model: model,
+                    testResult: testResult[AgentSettings.key(for: adapter)],
+                    isTesting: testing.contains(AgentSettings.key(for: adapter)),
+                    onTest: { test(adapter) })
+            }
+
+            Section {
+                Picker("Agent", selection: adapterBinding) {
+                    ForEach(adapters, id: \.self) { adapter in
+                        Text(agentDisplayName(adapter: adapter)).tag(AgentSettings.key(for: adapter))
+                    }
+                }
+                Picker("Style", selection: presetBinding) {
+                    ForEach(commitMessagePresets(), id: \.id) { preset in
+                        Text(preset.title).tag(preset.id)
+                    }
+                }
+            } header: {
+                Text("Commit messages")
+            }
+
+            ProfilesSection(model: model)
+
+            if let error = model.settingsError {
+                Section { Text(error).foregroundStyle(.red).font(.caption) }
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 520, height: 560)
+        .task {
+            for adapter in adapters where model.probe(for: adapter) == nil {
+                await model.recheck(adapter)
+            }
+        }
+        .alert("Before you turn this on", isPresented: $showPrivacyNotice) {
+            Button("Turn On") {
+                model.update {
+                    $0.privacyNoticeAcknowledged = true
+                    $0.enabled = true
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(
+                "To write a commit message, GitCraft sends your staged changes to the agent you choose, and that agent sends them to its provider under your own account or key. Files that look like secrets, binaries, and lock files are left out. Nothing is sent until you press Generate."
+            )
+        }
+    }
+
+    private var enabledBinding: Binding<Bool> {
+        Binding(
+            get: { model.settings.enabled },
+            set: { on in
+                if on && !model.settings.privacyNoticeAcknowledged {
+                    showPrivacyNotice = true
+                } else {
+                    model.update { $0.enabled = on }
+                }
+            })
+    }
+
+    private var adapterBinding: Binding<String> {
+        Binding(
+            get: { model.settings.commitMessageAdapter },
+            set: { value in model.update { $0.commitMessageAdapter = value } })
+    }
+
+    private var presetBinding: Binding<String> {
+        Binding(
+            get: { model.settings.commitMessagePresetID },
+            set: { value in model.update { $0.commitMessagePresetID = value } })
+    }
+
+    /// Runs a tiny commit message request so the person can see the agent work end to end.
+    private func test(_ adapter: AgentAdapter) {
+        let key = AgentSettings.key(for: adapter)
+        testing.insert(key)
+        testResult[key] = nil
+        Task {
+            let result = await AgentTest.run(adapter: adapter, model: model)
+            testResult[key] = result
+            testing.remove(key)
+        }
+    }
+}
+
+/// A fixed, harmless request used by the Test button.
+enum AgentTest {
+    @MainActor
+    static func run(adapter: AgentAdapter, model: AgentModel) async -> String {
+        let choice = model.settings.choice(for: adapter)
+        let env = model.environment(for: adapter)
+        let input = CommitMessageInput(
+            patch: "diff --git a/hello.txt b/hello.txt\n--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-hello\n+hello, world\n",
+            filesChanged: 1, insertions: 1, deletions: 1, truncated: false, excludedPaths: [],
+            branch: "main", recentSubjects: [], guidance: nil)
+        let request = buildCommitMessageRequest(
+            adapter: adapter, binaryPath: model.probe(for: adapter)?.binaryPath, input: input,
+            instruction: commitMessagePresets().first?.instruction ?? "", model: choice.model,
+            effort: choice.effort, profileEnv: env.profileEnv, secretEnv: env.secretEnv,
+            timeoutSecs: 120)
+        do {
+            let id = try model.startRun(request)
+            guard let snapshot = await model.finish(id) else { return "The test did not finish." }
+            switch snapshot.state {
+            case .succeeded:
+                if let text = snapshot.resultText, let draft = try? parseCommitMessageResult(resultText: text) {
+                    return "Worked. It wrote: \(draft.summary)"
+                }
+                return "The agent ran, but its answer could not be read."
+            case .cancelled: return "Cancelled."
+            case .timedOut: return "Timed out."
+            default: return snapshot.error ?? "The agent failed."
+            }
+        } catch {
+            return "Could not start: \(error.localizedDescription)"
+        }
+    }
+}
+
+private struct AgentRow: View {
+    let adapter: AgentAdapter
+    @ObservedObject var model: AgentModel
+    let testResult: String?
+    let isTesting: Bool
+    let onTest: () -> Void
+
+    private var key: String { AgentSettings.key(for: adapter) }
+    private var probe: AgentProbe? { model.probe(for: adapter) }
+    private var identifier: String { adapter == .codex ? "agent-row-codex" : "agent-row-claude" }
+
+    var body: some View {
+        Section {
+            HStack {
+                Text(statusText).foregroundStyle(statusColor)
+                Spacer()
+                if model.probing.contains(key) { ProgressView().controlSize(.small) }
+                Button("Re-check") { Task { await model.recheck(adapter) } }
+                    .accessibilityIdentifier("agent-recheck")
+                Button("Test agent", action: onTest)
+                    .disabled(isTesting || probe?.binaryPath == nil)
+                    .accessibilityIdentifier("agent-test")
+            }
+            if let path = probe?.binaryPath {
+                LabeledContent("Found", value: path + (probe?.version.map { " (\($0))" } ?? ""))
+                    .font(.caption)
+            }
+            if let detail = probe?.authDetail ?? probe?.problem {
+                Text(detail).font(.caption).foregroundStyle(.secondary)
+            }
+            if probe?.binaryPath == nil {
+                commandRow("Install", agentInstallHint(adapter: adapter))
+            }
+            if probe?.auth == .signedOut {
+                commandRow("Sign in", agentSignInCommand(adapter: adapter))
+            }
+            TextField("Custom path", text: customPathBinding, prompt: Text("Use the one found"))
+            Picker("Model", selection: modelBinding) {
+                Text("Default").tag("")
+                ForEach(agentModelPresets(adapter: adapter), id: \.self) { Text($0).tag($0) }
+            }
+            Picker("Effort", selection: effortBinding) {
+                Text("Default").tag("")
+                ForEach(agentEffortLevels(adapter: adapter), id: \.self) { Text($0).tag($0) }
+            }
+            Picker("Profile", selection: profileBinding) {
+                Text("None").tag("")
+                ForEach(model.settings.profiles) { Text($0.name).tag($0.id) }
+            }
+            if isTesting { ProgressView("Testing…").controlSize(.small) }
+            if let testResult { Text(testResult).font(.caption) }
+        } header: {
+            Text(agentDisplayName(adapter: adapter))
+        }
+        .accessibilityIdentifier(identifier)
+    }
+
+    private func commandRow(_ title: String, _ command: String) -> some View {
+        HStack {
+            Text(title).foregroundStyle(.secondary)
+            Text(command).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+            Spacer()
+            Button("Copy") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(command, forType: .string)
+            }
+        }
+    }
+
+    private var statusText: String {
+        guard let probe else { return "Checking…" }
+        if probe.binaryPath == nil { return probe.problem == nil ? "Not installed" : "Can't use" }
+        switch probe.auth {
+        case .ready: return "Ready"
+        case .signedOut: return "Signed out"
+        case .configuredByProfile: return "Using key or endpoint"
+        case .cannotTell, .none: return "Can't tell"
+        }
+    }
+
+    private var statusColor: Color {
+        switch probe?.auth {
+        case .ready, .configuredByProfile: return .green
+        case .signedOut: return .orange
+        default: return .secondary
+        }
+    }
+
+    private func change(_ edit: @escaping (inout AgentChoice) -> Void) {
+        model.update { settings in
+            var choice = settings.choice(for: adapter)
+            edit(&choice)
+            settings.setChoice(choice, for: adapter)
+        }
+    }
+
+    private var customPathBinding: Binding<String> {
+        Binding(
+            get: { model.settings.choice(for: adapter).customPath ?? "" },
+            set: { value in change { $0.customPath = value.isEmpty ? nil : value } })
+    }
+
+    private var modelBinding: Binding<String> {
+        Binding(
+            get: { model.settings.choice(for: adapter).model ?? "" },
+            set: { value in change { $0.model = value.isEmpty ? nil : value } })
+    }
+
+    private var effortBinding: Binding<String> {
+        Binding(
+            get: { model.settings.choice(for: adapter).effort ?? "" },
+            set: { value in change { $0.effort = value.isEmpty ? nil : value } })
+    }
+
+    private var profileBinding: Binding<String> {
+        Binding(
+            get: { model.settings.choice(for: adapter).profileID ?? "" },
+            set: { value in
+                change { $0.profileID = value.isEmpty ? nil : value }
+                Task { await model.recheck(adapter) }
+            })
+    }
+}
+
+/// Environment profiles, for example a proxy endpoint and key shared by Claude Code and Codex.
+private struct ProfilesSection: View {
+    @ObservedObject var model: AgentModel
+    @State private var newName = ""
+
+    var body: some View {
+        Section {
+            ForEach(model.settings.profiles) { profile in
+                ProfileEditor(model: model, profileID: profile.id)
+            }
+            HStack {
+                TextField("New profile", text: $newName)
+                Button("Add") {
+                    let name = newName.trimmingCharacters(in: .whitespaces)
+                    guard !name.isEmpty else { return }
+                    model.update { $0.profiles.append(AgentProfile(name: name)) }
+                    newName = ""
+                }
+                .disabled(newName.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            Text(
+                "A profile sets environment variables for an agent, such as a proxy address. Mark a variable secret to keep its value in the Keychain."
+            )
+            .font(.caption).foregroundStyle(.secondary)
+        } header: {
+            Text("Profiles")
+        }
+    }
+}
+
+private struct ProfileEditor: View {
+    @ObservedObject var model: AgentModel
+    let profileID: String
+    @State private var name = ""
+    @State private var isSecret = false
+    @State private var secretDrafts: [String: String] = [:]
+
+    private var profile: AgentProfile? { model.settings.profile(id: profileID) }
+
+    var body: some View {
+        if let profile {
+            DisclosureGroup(profile.name) {
+                ForEach(profile.variables) { variable in
+                    HStack {
+                        Text(variable.name).font(.system(.caption, design: .monospaced))
+                        if variable.isSecret {
+                            SecureField(
+                                model.hasSecret(profileID: profileID, name: variable.name) ? "Saved" : "Value",
+                                text: draft(variable.name)
+                            )
+                            .onSubmit { saveSecret(variable.name) }
+                            Button("Save") { saveSecret(variable.name) }
+                        } else {
+                            TextField("Value", text: valueBinding(variable.name))
+                        }
+                        Button(role: .destructive) { remove(variable) } label: { Image(systemName: "minus.circle") }
+                            .buttonStyle(.borderless)
+                    }
+                }
+                HStack {
+                    TextField("NAME", text: $name)
+                    Toggle("Secret", isOn: $isSecret)
+                    Button("Add") {
+                        let trimmed = name.trimmingCharacters(in: .whitespaces)
+                        guard !trimmed.isEmpty, !profile.variables.contains(where: { $0.name == trimmed }) else { return }
+                        model.update { settings in
+                            guard let index = settings.profiles.firstIndex(where: { $0.id == profileID }) else { return }
+                            settings.profiles[index].variables.append(
+                                AgentProfileVariable(name: trimmed, isSecret: isSecret))
+                        }
+                        name = ""
+                        isSecret = false
+                    }
+                }
+                Button("Delete profile", role: .destructive) { model.removeProfile(id: profileID) }
+            }
+        }
+    }
+
+    private func draft(_ variableName: String) -> Binding<String> {
+        Binding(get: { secretDrafts[variableName] ?? "" }, set: { secretDrafts[variableName] = $0 })
+    }
+
+    private func saveSecret(_ variableName: String) {
+        guard let value = secretDrafts[variableName], !value.isEmpty else { return }
+        model.setSecret(value, profileID: profileID, name: variableName)
+        secretDrafts[variableName] = nil
+    }
+
+    private func valueBinding(_ variableName: String) -> Binding<String> {
+        Binding(
+            get: { profile?.variables.first { $0.name == variableName }?.value ?? "" },
+            set: { value in
+                model.update { settings in
+                    guard let p = settings.profiles.firstIndex(where: { $0.id == profileID }),
+                          let v = settings.profiles[p].variables.firstIndex(where: { $0.name == variableName })
+                    else { return }
+                    settings.profiles[p].variables[v].value = value
+                }
+            })
+    }
+
+    private func remove(_ variable: AgentProfileVariable) {
+        if variable.isSecret { model.setSecret("", profileID: profileID, name: variable.name) }
+        model.update { settings in
+            guard let index = settings.profiles.firstIndex(where: { $0.id == profileID }) else { return }
+            settings.profiles[index].variables.removeAll { $0.name == variable.name }
+        }
+    }
+}
