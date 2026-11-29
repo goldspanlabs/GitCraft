@@ -1591,6 +1591,125 @@ fn discard_all_handles_unborn_head_with_staged_and_untracked_files() {
     assert!(!dir.path().join("only_untracked.txt").exists());
 }
 
+#[test]
+fn discard_all_keeps_files_ignored_only_by_uncommitted_gitignore_rules() {
+    let dir = init_repo_with_commit();
+    write(dir.path(), ".gitignore", "*.tmp\n");
+    run_git(dir.path(), &["add", ".gitignore"]);
+    run_git(dir.path(), &["commit", "-qm", "ignore tmp"]);
+    // A modified .gitignore ignores one more file, and an untracked one another.
+    write(dir.path(), ".gitignore", "*.tmp\nsecret.env\n");
+    write(dir.path(), "secret.env", "keep me\n");
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    write(dir.path(), "sub/.gitignore", "local.cfg\n");
+    write(dir.path(), "sub/local.cfg", "keep me too\n");
+
+    open(dir.path()).discard_all().unwrap();
+
+    assert!(dir.path().join("secret.env").exists());
+    assert!(dir.path().join("sub/local.cfg").exists());
+    assert!(!dir.path().join("sub/.gitignore").exists());
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".gitignore")).unwrap(),
+        "*.tmp\n"
+    );
+}
+
+#[test]
+fn discard_all_keeps_files_ignored_by_a_staged_new_gitignore() {
+    for dir in [init_repo_with_commit(), init_repo()] {
+        write(dir.path(), ".gitignore", "secret.env\n");
+        write(dir.path(), "secret.env", "keep me\n");
+        run_git(dir.path(), &["add", ".gitignore"]);
+
+        open(dir.path()).discard_all().unwrap();
+
+        assert!(dir.path().join("secret.env").exists());
+        assert!(!dir.path().join(".gitignore").exists());
+    }
+}
+
+#[test]
+fn discard_all_removes_intent_to_add_and_restores_uncached_files() {
+    let dir = init_repo_with_commit();
+    write(dir.path(), "intended.txt", "intent\n");
+    run_git(dir.path(), &["add", "-N", "intended.txt"]);
+    run_git(dir.path(), &["rm", "-q", "--cached", "a.txt"]);
+    write(dir.path(), "a.txt", "changed\n");
+    let session = open(dir.path());
+
+    session.discard_all().unwrap();
+
+    assert!(session.status().unwrap().is_clean);
+    assert!(!dir.path().join("intended.txt").exists());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "alpha\n"
+    );
+}
+
+#[test]
+fn discard_all_leaves_submodule_changes_even_when_git_recurses_submodules() {
+    let library = init_repo_with_commit();
+    let dir = init_repo_with_commit();
+    let url = library.path().to_str().unwrap();
+    run_git(
+        dir.path(),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            url,
+            "lib",
+        ],
+    );
+    run_git(dir.path(), &["commit", "-qm", "add lib"]);
+    run_git(dir.path(), &["config", "submodule.recurse", "true"]);
+    write(dir.path(), "lib/a.txt", "unsaved submodule work\n");
+    write(dir.path(), "a.txt", "changed\n");
+
+    open(dir.path()).discard_all().unwrap();
+
+    assert_eq!(
+        fs::read_to_string(dir.path().join("lib/a.txt")).unwrap(),
+        "unsaved submodule work\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "alpha\n"
+    );
+}
+
+#[test]
+fn discard_all_if_idle_leaves_a_merge_another_session_started() {
+    let dir = repo_with_conflicting_branch();
+    let discarding = open(dir.path());
+    let merging = open(dir.path());
+    let other = rev(dir.path(), "other");
+    // The merge stops on a conflict, which the session may report as an error.
+    let _ = merging.merge_commit(other, MergeType::Default);
+    assert!(merging.status().unwrap().is_merging);
+    write(dir.path(), "untracked.txt", "untracked\n");
+
+    assert!(!discarding.discard_all_if_idle().unwrap());
+
+    assert!(discarding.status().unwrap().is_merging);
+    assert!(dir.path().join("untracked.txt").exists());
+}
+
+#[test]
+fn discard_all_if_idle_discards_when_nothing_is_in_progress() {
+    let dir = init_repo_with_commit();
+    write(dir.path(), "a.txt", "changed\n");
+    let session = open(dir.path());
+
+    assert!(session.discard_all_if_idle().unwrap());
+
+    assert!(session.status().unwrap().is_clean);
+}
+
 /// A repo on `main` where `other` changes a.txt's line one way and main changes it another,
 /// so cherry-picking `other`'s tip, or reverting main's first change, conflicts.
 fn repo_with_conflicting_branch() -> tempfile::TempDir {

@@ -22,7 +22,7 @@ final class DiscardAllUITests: XCTestCase {
         try "ignored.log\n".write(to: file(".git/info/exclude"), atomically: true, encoding: .utf8)
         try "keep\n".write(to: file("ignored.log"), atomically: true, encoding: .utf8)
 
-        openDiscardAllItem().click()
+        openDiscardAllItem(changes: 3).click()
         let cancel = app.sheets.buttons["Cancel"]
         XCTAssertTrue(cancel.waitForExistence(timeout: 10), "discarding asks first")
         cancel.click()
@@ -32,7 +32,7 @@ final class DiscardAllUITests: XCTestCase {
         XCTAssertTrue(try fixture.isModified("main.txt"))
         XCTAssertTrue(exists(FixtureRepository.untrackedFileName))
 
-        openDiscardAllItem().click()
+        openDiscardAllItem(changes: 3).click()
         let confirm = app.sheets.buttons["Discard All"]
         XCTAssertTrue(confirm.waitForExistence(timeout: 10))
         confirm.click()
@@ -48,10 +48,7 @@ final class DiscardAllUITests: XCTestCase {
 
     func testDiscardAllIsDisabledDuringAMerge() throws {
         try launch(FixtureRepository.make(conflict: .merge))
-        // Wait for the status to load, so the item isn't disabled just for having no changes.
-        XCTAssertTrue(row("Working Changes (1 modified)").waitForExistence(timeout: 60))
-
-        let discard = openDiscardAllItem()
+        let discard = openDiscardAllItem(changes: 1)
         XCTAssertFalse(discard.isEnabled)
         app.typeKey(.escape, modifierFlags: [])
 
@@ -68,9 +65,10 @@ final class DiscardAllUITests: XCTestCase {
         app.launch()
     }
 
-    /// Right-clicks the working changes row and returns the menu item.
-    private func openDiscardAllItem() -> XCUIElement {
-        let workingChanges = row("Working Changes (")
+    /// Right-clicks the working changes row and returns the menu item. Waits for the row to
+    /// count `changes`, so the menu isn't opened before the status has loaded.
+    private func openDiscardAllItem(changes: Int) -> XCUIElement {
+        let workingChanges = row("Working Changes (\(changes) modified)")
         XCTAssertTrue(workingChanges.waitForExistence(timeout: 60))
         rightClick(workingChanges)
         let item = app.menuItems["Discard All Changes…"]

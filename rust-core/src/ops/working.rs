@@ -67,17 +67,46 @@ impl RepoSession {
     }
 
     /// Discards all staged, unstaged, and untracked local changes without altering
-    /// single-file `discard_file` semantics. Handles unborn HEAD explicitly.
+    /// single-file `discard_file` semantics. Ignored files and changes inside submodules are
+    /// kept. Handles unborn HEAD explicitly.
     pub fn discard_all(&self) -> Result<(), GitCraftError> {
+        self.with_mutation_lock(|| self.discard_all_locked())
+    }
+
+    /// `discard_all`, unless a merge, rebase, cherry-pick or revert is in progress, which a
+    /// hard reset would disturb. Checked under the mutation lock, so no other session can
+    /// start one in between. Returns whether the discard ran.
+    pub fn discard_all_if_idle(&self) -> Result<bool, GitCraftError> {
         self.with_mutation_lock(|| {
-            if has_head(&self.path) {
-                git_cli::mutate(&self.path, &["reset", "--hard", "HEAD"])?;
-            } else {
-                git_cli::mutate(&self.path, &["rm", "-rf", "--ignore-unmatch", "--", "."])?;
+            let status = self.status()?;
+            if status.is_merging
+                || status.is_rebasing
+                || status.is_cherry_picking
+                || status.is_reverting
+            {
+                return Ok(false);
             }
-            git_cli::mutate(&self.path, &["clean", "-fd"])?;
-            Ok(())
+            self.discard_all_locked()?;
+            Ok(true)
         })
+    }
+
+    /// The caller holds the mutation lock.
+    fn discard_all_locked(&self) -> Result<(), GitCraftError> {
+        // Clean first, while the working tree's ignore rules still apply: a reset can take
+        // away an uncommitted `.gitignore` rule, and cleaning after it would delete the files
+        // that rule protected.
+        git_cli::mutate(&self.path, &["clean", "-fd"])?;
+        if has_head(&self.path) {
+            // Overrides `submodule.recurse`, which would reset submodules too.
+            git_cli::mutate(
+                &self.path,
+                &["reset", "--hard", "--no-recurse-submodules", "HEAD"],
+            )?;
+        } else {
+            git_cli::mutate(&self.path, &["rm", "-rf", "--ignore-unmatch", "--", "."])?;
+        }
+        Ok(())
     }
 
     /// Adds `path` to `.gitignore` (shared) or `.git/info/exclude` (local only).

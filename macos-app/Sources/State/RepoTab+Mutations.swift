@@ -83,15 +83,9 @@ extension RepoTab {
     }
 
     func discardAll() {
-        performMutation { session in
-            // The tab's flags can lag behind the disk, and `reset --hard` would silently end a
-            // merge started elsewhere. The refresh that follows shows the new state.
-            let status = try session.status()
-            if status.isMerging || status.isRebasing || status.isCherryPicking || status.isReverting {
-                return
-            }
-            try session.discardAll()
-        }
+        // The tab's flags can lag behind the disk, so the core checks again. If an operation
+        // has started, nothing is discarded and the refresh that follows shows it.
+        performMutation { _ = try $0.discardAllIfIdle() }
     }
 
     func ignorePath(_ path: String, localOnly: Bool) {
