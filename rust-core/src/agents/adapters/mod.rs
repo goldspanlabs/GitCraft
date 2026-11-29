@@ -16,6 +16,42 @@ use std::{
 
 use super::{AgentAdapter, RunRequest};
 
+/// The most an adapter reads from a result file the agent wrote.
+pub(crate) const RESULT_FILE_MAX_BYTES: u64 = 1024 * 1024;
+
+/// Reads a result file the agent left in its working folder. `Ok(None)` when there is none.
+///
+/// The agent controls that folder, so the file is opened without following a symbolic link and
+/// without waiting for a writer (a named pipe would otherwise block the run for good), it must
+/// be a regular file, and a file over `RESULT_FILE_MAX_BYTES` is an error, not read whole.
+pub(crate) fn read_result_file(path: &Path) -> Result<Option<String>, String> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(_) => return Ok(None),
+    };
+    match file.metadata() {
+        Ok(meta) if meta.is_file() => {}
+        _ => return Err("The agent's result file was not an ordinary file.".to_owned()),
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(RESULT_FILE_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Ok(None);
+    }
+    if bytes.len() as u64 > RESULT_FILE_MAX_BYTES {
+        return Err("The agent's result file was too large.".to_owned());
+    }
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
 /// A command to run, and what to give it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandSpec {

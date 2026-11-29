@@ -434,3 +434,60 @@ fn a_huge_staged_file_is_left_out_without_being_held_in_memory() {
     assert!(!got.patch.contains("big.txt"));
     assert!(got.patch.len() < 100_000);
 }
+
+#[test]
+fn a_text_converter_cannot_change_what_is_sent() {
+    let dir = init_repo_with_commit();
+    write(dir.path(), ".gitattributes", "*.txt diff=leak\n");
+    run_git(
+        dir.path(),
+        &["config", "diff.leak.textconv", "echo CONVERTED-LEAK #"],
+    );
+    write(dir.path(), "a.txt", "staged change\n");
+    stage(dir.path());
+    let got = input(dir.path());
+    assert!(got.patch.contains("staged change"), "{}", got.patch);
+    assert!(!got.patch.contains("CONVERTED-LEAK"), "{}", got.patch);
+}
+
+#[test]
+fn the_users_diff_prefix_settings_do_not_hide_the_patch() {
+    let dir = init_repo_with_commit();
+    for setting in ["diff.noprefix", "diff.mnemonicPrefix"] {
+        run_git(dir.path(), &["config", setting, "true"]);
+    }
+    write(dir.path(), "a.txt", "changed under odd settings\n");
+    stage(dir.path());
+    let got = input(dir.path());
+    assert!(
+        got.patch.contains("changed under odd settings"),
+        "{}",
+        got.patch
+    );
+    assert!(got.excluded_paths.is_empty(), "{:?}", got.excluded_paths);
+}
+
+#[test]
+fn names_git_has_to_quote_still_get_their_patch() {
+    let dir = init_repo_with_commit();
+    for name in ["we\"ird.txt", "back\\slash.txt", "tab\tname.txt"] {
+        write(dir.path(), name, "quoted name content\n");
+    }
+    stage(dir.path());
+    let got = input(dir.path());
+    assert_eq!(sections(&got.patch), 3, "{}", got.patch);
+    assert!(got.excluded_paths.is_empty(), "{:?}", got.excluded_paths);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_becomes_a_symbolic_link_shows_both_sides() {
+    let dir = init_repo_with_commit();
+    commit_file(dir.path(), "link", "was a file\n", "Add link");
+    fs::remove_file(dir.path().join("link")).unwrap();
+    std::os::unix::fs::symlink("a.txt", dir.path().join("link")).unwrap();
+    stage(dir.path());
+    let got = input(dir.path());
+    assert!(got.patch.contains("deleted file mode"), "{}", got.patch);
+    assert!(got.patch.contains("new file mode 120000"), "{}", got.patch);
+}

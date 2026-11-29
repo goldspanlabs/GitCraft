@@ -70,8 +70,8 @@ impl Adapter for CodexAdapter {
             return Err(error_from_events(stdout)
                 .unwrap_or_else(|| "Codex stopped with an error.".to_owned()));
         }
-        match std::fs::read_to_string(work_dir.join(RESULT_FILE)) {
-            Ok(text) if !text.trim().is_empty() => Ok(Finished {
+        match super::read_result_file(&work_dir.join(RESULT_FILE))? {
+            Some(text) if !text.trim().is_empty() => Ok(Finished {
                 result_text: text.trim().to_owned(),
                 ..Finished::default()
             }),
@@ -229,6 +229,38 @@ mod tests {
             .finish(Some(0), "", dir.path())
             .unwrap_err()
             .contains("no answer"));
+    }
+
+    #[test]
+    fn a_result_file_that_is_a_pipe_a_link_or_too_large_fails_the_run_without_hanging() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("result.json");
+        // A named pipe with no writer would block a plain read for ever.
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let started = std::time::Instant::now();
+        let err = CodexAdapter.finish(Some(0), "", dir.path()).unwrap_err();
+        assert!(err.contains("ordinary file"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        std::fs::remove_file(&path).unwrap();
+
+        // A link to another file is not followed.
+        std::fs::write(dir.path().join("other"), "{\"summary\":\"x\"}").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("other"), &path).unwrap();
+        assert!(CodexAdapter.finish(Some(0), "", dir.path()).is_err());
+        std::fs::remove_file(&path).unwrap();
+
+        // A file over the limit is refused rather than read.
+        std::fs::write(
+            &path,
+            vec![b'x'; super::super::RESULT_FILE_MAX_BYTES as usize + 1],
+        )
+        .unwrap();
+        let err = CodexAdapter.finish(Some(0), "", dir.path()).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
     }
 
     #[test]

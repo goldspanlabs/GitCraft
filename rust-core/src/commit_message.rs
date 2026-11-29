@@ -186,15 +186,53 @@ enum PatchRead {
     Unmatched,
 }
 
-/// The section of `text` that is the patch of exactly `path`. Git's pathspecs are literal here,
-/// but a path still matches what is below it: if `config` was a file and is now a folder holding
-/// `.env`, a diff of `config` also holds the patch of `config/.env`. Only the section whose
-/// header names this exact path is taken.
+/// A name as Git writes it in a diff header: plain, unless it holds a character that Git
+/// quotes (a quote, a backslash, a control character), when it is wrapped in double quotes
+/// with C escapes. Other characters are left as they are, since the commands that read the
+/// diff turn `core.quotepath` off.
+fn git_quoted(name: &str) -> String {
+    let needs_quotes = name
+        .chars()
+        .any(|c| c == '"' || c == '\\' || c.is_ascii_control());
+    if !needs_quotes {
+        return name.to_owned();
+    }
+    let mut out = String::from("\"");
+    for c in name.chars() {
+        match c {
+            '\u{7}' => out.push_str("\\a"),
+            '\u{8}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{b}' => out.push_str("\\v"),
+            '\u{c}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_ascii_control() => out.push_str(&format!("\\{:03o}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The patch of exactly `path`: every section whose header names this path on both sides,
+/// joined. Git's pathspecs are literal here, but a path still matches what is below it: if
+/// `config` was a file and is now a folder holding `.env`, a diff of `config` also holds the
+/// patch of `config/.env`, and that section is not taken. A file that became a symbolic link
+/// (or the reverse) has two sections, a deletion and a creation, and both are taken.
 fn section_for(text: &str, path: &str) -> Option<String> {
-    let header = format!("diff --git a/{path} b/{path}\n");
-    split_sections(text)
+    let header = format!(
+        "diff --git {} {}\n",
+        git_quoted(&format!("a/{path}")),
+        git_quoted(&format!("b/{path}"))
+    );
+    let own: Vec<String> = split_sections(text)
         .into_iter()
-        .find(|section| section.starts_with(&header))
+        .filter(|section| section.starts_with(&header))
+        .collect();
+    (!own.is_empty()).then(|| own.concat())
 }
 
 /// Reads a guidance file as text. A symbolic link is not followed, since it could point at a
@@ -262,7 +300,13 @@ impl RepoSession {
             "--cached",
             "--no-color",
             "--no-ext-diff",
+            // A configured text converter could put other content in a file's patch.
+            "--no-textconv",
             "--no-renames",
+            // The headers are matched by name, so do not let the user's `diff.noprefix` or
+            // `diff.mnemonicPrefix` change them.
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "-U3",
             "--",
         ];
@@ -298,7 +342,15 @@ impl RepoSession {
 
         let numstat = git_cli::run_bytes(
             &self.path,
-            &["diff", "--cached", "--numstat", "-z", "--no-renames"],
+            &[
+                "diff",
+                "--cached",
+                "--numstat",
+                "-z",
+                "--no-renames",
+                "--no-textconv",
+                "--no-ext-diff",
+            ],
         )?;
         let (staged, unreadable) = parse_numstat(&numstat);
         let files_changed = (staged.len() + unreadable.len()) as u32;

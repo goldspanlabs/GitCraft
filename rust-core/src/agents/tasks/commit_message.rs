@@ -9,7 +9,7 @@ use crate::GitCraftError;
 use super::super::{AgentAdapter, AgentTaskKind, EnvVar, RunRequest};
 
 /// The shape of the answer, for agents that can check it.
-pub const OUTPUT_SCHEMA: &str = r#"{"type":"object","properties":{"summary":{"type":"string"},"description":{"type":"string"}},"required":["summary","description"]}"#;
+pub const OUTPUT_SCHEMA: &str = r#"{"type":"object","properties":{"summary":{"type":"string"},"description":{"type":"string"}},"required":["summary","description"],"additionalProperties":false}"#;
 
 /// How much of the staged patch is sent, unless the caller says otherwise.
 pub const DEFAULT_MAX_PATCH_BYTES: u32 = 60_000;
@@ -295,6 +295,23 @@ pub fn parse_commit_message_result(text: &str) -> Result<CommitMessageDraft, Git
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_output_schema_is_strict_for_agents_that_require_it() {
+        let schema: serde_json::Value = serde_json::from_str(OUTPUT_SCHEMA).unwrap();
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["additionalProperties"], false);
+        // Every property is required, as strict structured output demands.
+        let required: Vec<&str> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        for name in schema["properties"].as_object().unwrap().keys() {
+            assert!(required.contains(&name.as_str()), "{name}");
+        }
+    }
 
     #[test]
     fn answers_in_other_scripts_never_panic_the_parser() {
