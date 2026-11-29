@@ -510,3 +510,24 @@ fn files_with_unreadable_names_still_count_in_the_totals() {
         .iter()
         .any(|p| p.contains("not readable")));
 }
+
+#[test]
+fn an_unstaged_attributes_edit_cannot_bring_a_generated_file_back() {
+    let dir = init_repo_with_commit();
+    commit_file(
+        dir.path(),
+        ".gitattributes",
+        "gen.txt linguist-generated\n",
+        "Mark generated",
+    );
+    // The marking is removed in the working tree only.
+    write(dir.path(), ".gitattributes", "");
+    write(dir.path(), "gen.txt", "generated content\n");
+    run_git(dir.path(), &["add", "gen.txt"]);
+    let got = input(dir.path());
+    assert!(!got.patch.contains("generated content"), "{}", got.patch);
+    assert!(got
+        .excluded_paths
+        .iter()
+        .any(|p| p.starts_with("gen.txt") && p.contains("generated")));
+}
