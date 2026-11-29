@@ -21,7 +21,10 @@ use super::{
 /// so tests can point it at temporary folders.
 #[derive(Clone)]
 pub struct DiscoveryEnv {
-    /// `PATH` as the app should search it.
+    /// The app's own `PATH`, searched first. It does not have the folders added to `path`:
+    /// those come later, after the user's own install folders (see `known_locations`).
+    pub search_path: OsString,
+    /// The `PATH` an agent is run with.
     pub path: OsString,
     pub home: Option<PathBuf>,
     /// The user's login shell (`$SHELL`). `None` skips the login-shell lookup.
@@ -69,6 +72,7 @@ impl DiscoveryEnv {
                 .map(|(_, value)| PathBuf::from(value))
         };
         Self {
+            search_path: std::env::var_os("PATH").unwrap_or_default(),
             path: crate::git_cli::augmented_path(),
             home: lookup("HOME"),
             shell: lookup("SHELL"),
@@ -274,7 +278,7 @@ pub fn find_binary(
         };
     }
 
-    let path_dirs: Vec<PathBuf> = std::env::split_paths(&env.path).collect();
+    let path_dirs: Vec<PathBuf> = std::env::split_paths(&env.search_path).collect();
     if let Some(path) = find_in_dirs(name, &path_dirs) {
         return FindOutcome::Found(Found {
             path,
@@ -352,7 +356,10 @@ mod tests {
             fs::create_dir_all(&home).unwrap();
             let bin = root.path().join("bin");
             fs::create_dir_all(&bin).unwrap();
+            let search_path =
+                std::env::join_paths([bin.clone(), "/usr/bin".into(), "/bin".into()]).unwrap();
             let env = DiscoveryEnv {
+                search_path,
                 path: std::env::join_paths([bin, "/usr/bin".into(), "/bin".into()]).unwrap(),
                 home: Some(home.clone()),
                 shell: None,
@@ -389,6 +396,32 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_added_to_the_path_does_not_come_before_the_users_own_install() {
+        // An app opened from the Dock has a bare `PATH`. Homebrew's folder is added to it, and
+        // an old install left there must not win over the one under the user's home.
+        let mut m = Machine::new();
+        let local = m.home().join(".local/bin");
+        let homebrew = m.root.path().join("homebrew");
+        fs::create_dir_all(&local).unwrap();
+        fs::create_dir_all(&homebrew).unwrap();
+        let own = write_script(&local, "claude", "true");
+        write_script(&homebrew, "claude", "true");
+        m.env.system_dirs = vec![homebrew.clone()];
+        m.env.path = std::env::join_paths([m.bin(), homebrew.clone()]).unwrap();
+        m.env.search_path = std::env::join_paths([m.bin()]).unwrap();
+        assert_eq!(
+            m.found(AgentAdapter::ClaudeCode),
+            found(&own, AgentFoundVia::KnownLocation)
+        );
+        // A folder the user really has on `PATH` still comes first.
+        m.env.search_path = std::env::join_paths([homebrew.clone()]).unwrap();
+        assert_eq!(
+            m.found(AgentAdapter::ClaudeCode),
+            found(&homebrew.join("claude"), AgentFoundVia::Path)
+        );
+    }
+
+    #[test]
     fn finds_the_program_on_path() {
         let m = Machine::new();
         let claude = write_script(&m.bin(), "claude", "true");
@@ -414,7 +447,7 @@ mod tests {
         )
         .unwrap();
         let usable = write_script(&m.root.path().join("second"), "claude", "true");
-        m.env.path = std::env::join_paths([unusable, m.root.path().join("second")]).unwrap();
+        m.env.search_path = std::env::join_paths([unusable, m.root.path().join("second")]).unwrap();
         assert_eq!(
             m.found(AgentAdapter::ClaudeCode),
             found(&usable, AgentFoundVia::Path)
@@ -465,7 +498,7 @@ mod tests {
         // A file that is not executable, and a directory with the program's name.
         fs::write(m.bin().join("claude"), "x").unwrap();
         fs::create_dir_all(m.root.path().join("dir/claude")).unwrap();
-        m.env.path = std::env::join_paths([m.bin(), m.root.path().join("dir")]).unwrap();
+        m.env.search_path = std::env::join_paths([m.bin(), m.root.path().join("dir")]).unwrap();
         assert_eq!(m.found(AgentAdapter::ClaudeCode), FindOutcome::NotFound);
     }
 

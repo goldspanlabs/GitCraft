@@ -84,6 +84,9 @@ extension RepoTab {
                 let id = try model.startRun(request)
                 generation.phase = .running(queued: true)
                 let snapshot = await model.finish(id) { snapshot in
+                    // A cancelled draft is still polled while its run stops. By then the
+                    // composer is free, or belongs to a newer draft.
+                    guard generation.token == token else { return }
                     generation.phase = .running(queued: snapshot.state == .queued)
                 }
                 // Cancel may have come while the run was ending, when it was too late for the

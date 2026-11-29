@@ -180,8 +180,18 @@ final class CommitMessageGenerationTests: XCTestCase {
 
         XCTAssertFalse(tab.commitMessageGeneration.isActive)
         try await waitFor("the agent to end") { (try? agentIsRunning()) == false }
+        // The cancelled draft goes on until its run has stopped. It must not take the composer
+        // back while it does.
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        XCTAssertFalse(tab.commitMessageGeneration.isActive)
         XCTAssertEqual(tab.commitSummary, "")
         XCTAssertNil(tab.errorMessage)
+
+        // And a new draft can be made.
+        try letTheAgentAnswer()
+        tab.generateCommitMessage(model: model)
+        try await finished(tab)
+        XCTAssertEqual(tab.commitSummary, "Add notes")
     }
 
     func testClosingTheTabStopsTheAgent() async throws {
@@ -270,6 +280,38 @@ final class CommitMessageGenerationTests: XCTestCase {
         let message = try XCTUnwrap(tab.errorMessage)
         XCTAssertTrue(message.contains("ANTHROPIC_API_KEY"), message)
         XCTAssertTrue(message.contains("Access was refused."), message)
+    }
+
+    /// The real Claude Code with a profile: an address as a plain variable and a key kept in the
+    /// real Keychain. `GITCRAFT_TEST_GATEWAY` is a stand-in for the Anthropic API that answers
+    /// "From the fake gateway". Skipped without it.
+    func testTheRealClaudeUsesAProfileWithAKeychainSecret() async throws {
+        guard let gateway = ProcessInfo.processInfo.environment["GITCRAFT_TEST_GATEWAY"] else {
+            throw XCTSkip("Set GITCRAFT_TEST_GATEWAY to run this against the real claude program.")
+        }
+        let keychain = AgentKeychain(service: "GitCraft.tests.\(UUID().uuidString)")
+        defer { try? keychain.removeSecrets(profileID: "p1") }
+        let model = AgentModel(
+            store: AgentSettingsStore(url: root.appendingPathComponent("agents.json")),
+            secrets: keychain, supervisor: AgentSupervisor(maxConcurrent: 1))
+        model.update { settings in
+            settings.profiles = [
+                AgentProfile(
+                    id: "p1", name: "Gateway",
+                    variables: [
+                        AgentProfileVariable(name: "ANTHROPIC_BASE_URL", value: gateway),
+                        AgentProfileVariable(name: "ANTHROPIC_API_KEY", isSecret: true),
+                    ])
+            ]
+            settings.setChoice(AgentChoice(profileID: "p1", model: "haiku"), for: .claudeCode)
+        }
+        let key = "sk-fake-gateway-key"  // gitcraft-allow-secret
+        XCTAssertTrue(model.setSecret(key, profileID: "p1", name: "ANTHROPIC_API_KEY"))
+
+        let result = await AgentTest.run(adapter: .claudeCode, model: model)
+
+        XCTAssertEqual(result, "Worked. It wrote: From the fake gateway")
+        XCTAssertEqual(model.probe(for: .claudeCode)?.auth, .configuredByProfile)
     }
 
     func testTheImperativeStyleIsTheDefault() {

@@ -141,6 +141,8 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(root.join("bin")).unwrap();
         DiscoveryEnv {
+            search_path: std::env::join_paths([root.join("bin"), "/usr/bin".into(), "/bin".into()])
+                .unwrap(),
             path: std::env::join_paths([root.join("bin"), "/usr/bin".into(), "/bin".into()])
                 .unwrap(),
             home: Some(home.clone()),

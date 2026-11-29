@@ -57,8 +57,11 @@ struct AgentsSettingsView: View {
         .formStyle(.grouped)
         .frame(width: 520, height: 560)
         .task {
-            for adapter in adapters where model.probe(for: adapter) == nil {
-                await model.recheck(adapter)
+            // Both at once, so a slow check of one agent does not hold up the other.
+            await withTaskGroup(of: Void.self) { group in
+                for adapter in adapters where model.probe(for: adapter) == nil {
+                    group.addTask { await model.recheck(adapter) }
+                }
             }
         }
         .alert("Before you turn this on", isPresented: $showPrivacyNotice) {
@@ -71,9 +74,13 @@ struct AgentsSettingsView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(
-                "To write a commit message, GitCraft sends your staged changes to the agent you choose, and that agent sends them to its provider under your own account or key. Files that look like secrets, binaries, and lock files are left out. Nothing is sent until you press Generate."
+                "To write a commit message, GitCraft sends your staged changes to \(commitMessageAgentName) (you can choose another agent below), and that agent sends them to its provider under your own account or key. Files that look like secrets, binaries, and lock files are left out. Nothing is sent until you press Generate or Test agent."
             )
         }
+    }
+
+    private var commitMessageAgentName: String {
+        agentDisplayName(adapter: AgentSettings.adapter(forKey: model.settings.commitMessageAdapter))
     }
 
     private var enabledBinding: Binding<Bool> {
@@ -195,7 +202,8 @@ private struct AgentRow: View {
             if let detail = probe?.authDetail ?? probe?.problem {
                 Text(detail).font(.caption).foregroundStyle(.secondary)
             }
-            if probe?.binaryPath == nil {
+            // Only once a check has found nothing, not while one is still to come.
+            if let probe, probe.binaryPath == nil {
                 commandRow("Install", agentInstallHint(adapter: adapter))
             }
             if probe?.auth == .signedOut {

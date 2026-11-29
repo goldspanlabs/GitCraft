@@ -1,6 +1,6 @@
 # Phase 1 implementation spec: agent foundation and AI commit messages
 
-Status: draft for discussion. Nothing here is implemented yet.
+Status: implemented (M0 to M9). See "Status" at the end for what is still open.
 
 This is the build spec for phase 1 of [`agent-review-design.md`](agent-review-design.md). Read that document for the reasons behind the design. This one says what to build, in what order, and how to know it works.
 
@@ -193,7 +193,7 @@ Notes:
 Names: `claude` and `codex`. In order, stop at the first hit:
 
 1. **Custom path** from settings, if set. It must be an existing executable file. Report a clear problem if not.
-2. **`PATH`** as the app sees it (using the existing `augmented_path()` idea, which adds Homebrew and `/usr/local` locations). Make that function reachable from `agents/` (it is private to `git_cli.rs` today) and move it to a shared module.
+2. The app's own **`PATH`**, without the folders `augmented_path()` adds. Searching those here would let an old Homebrew install win over one under the user's home when the app is opened from the Dock (found on a real machine, where a broken `/opt/homebrew/bin/codex` hid the working one in `~/.local/bin`). The added folders are covered by step 3, and the augmented path is still what an agent runs with.
 3. **Known locations:** `~/.local/bin`, `~/.claude/local`, `/opt/homebrew/bin`, `/usr/local/bin`, and npm and version-manager bins found by listing: `~/.npm-global/bin`, `~/.volta/bin`, `~/.nvm/versions/node/*/bin` (newest), `~/.asdf/shims`, `~/.local/share/mise/shims`. Each is checked for an executable of the right name. Do not execute anything while searching.
 4. **Login shell**, last, because it is slow and sometimes noisy. Run `$SHELL -l -c 'printf "__GITCRAFT__%s\n" "$(command -v NAME)"'` with a 5-second timeout, no stdin, `TERM=dumb`, and read the last line starting with the marker. If that finds nothing, retry once with `-i -l -c`, because many people export `PATH` in `.zshrc`, which a non-interactive login shell does not read. Ignore all other output, since profile scripts may print anything. Never run it with a terminal attached.
 
@@ -460,6 +460,8 @@ Every command was run with the environment the app builds (empty, plus the base 
 
 **Models and effort.** `--model haiku` resolved to `claude-haiku-5-5`; `sonnet` and `opus` are listed aliases. Codex model names depend on the account (`codex debug models` lists them, but it is a debug command), so no presets are offered. The listed Codex models accept `low` to `max`, so `xhigh` and `max` were added. Some also accept `ultra`, which is not offered.
 
+**Discovery in the app.** Opened with a Dock-like `PATH`, the app found a broken Homebrew install of Codex before the working one in `~/.local/bin`. **Fixed** (see section 5).
+
 **Login shell (item 5).** zsh (`.zprofile` and `.zshrc`) and bash (`.bash_profile` and `.profile`) were found with a profile that prints and takes 1 s. A profile that takes longer than the 5 s limit reports not found after one or two attempts (5 to 10 s). fish is not installed here and was **not checked**.
 
 **Keychain (item 6).** Tested with a small program built twice from `AgentKeychain.swift`, ad-hoc signed, under a test service name, with Keychain prompts disabled (a call that would prompt fails instead):
@@ -504,9 +506,9 @@ Small pull requests, each leaving the project building and the existing tests pa
 | M3 | Supervisor | `adapters/mod.rs` (the `Adapter` trait and registry), `runner.rs`, `supervisor.rs`, `supervisor_tests.rs`, and two follow-ups from review of M2: an unfinished last line is dropped when a reader is stopped before its pipe closes, and a Codex status printed to standard error is read. **Done.** | Rust tests: supervisor (40 tests), including process groups, timeouts, SIGTERM-ignoring agents, cancel at every point, the cap, output limits, redaction, and shutdown. |
 | M4 | Adapters and commit message core | `adapters/claude.rs`, `adapters/codex.rs` (both **unverified against the real programs**, see below), `tasks/commit_message.rs` (prompt presets, request, parsing), `src/commit_message.rs` (`RepoSession::commit_message_input`). **Done.** | Rust tests: adapters, the task, input building on real temporary repositories (16 tests), and end-to-end runs through the supervisor with scripts standing in for the programs. |
 | M5 | UDL and bindings | The interface from section 4 in `gitcraft_core.udl`, with the functions the app calls in `agents/interface.rs`, and `RepoSession.commit_message_input`. Also exposed for the app's use: `agent_display_name`, `agent_binary_name`, `agent_sign_in_command`, `agent_install_hint`, `agent_model_presets`, `agent_effort_levels`, and `commit_message_presets`. **Done.** `AgentSupervisor.start_run` reports a refused request with `GitCraftError`. The generated Swift (checked by running `uniffi-bindgen` on Linux, not compiled) is `AgentSupervisor(maxConcurrent:)`, `startRun(request:)`, `pollEvents(runId:afterSeq:)`, `snapshot(runId:)`, `listRuns()`, `cancel(runId:)`, `shutdown()`, `probeAgent(adapter:customPath:profileEnv:secretNames:)`, `buildCommitMessageRequest(...)`, `parseCommitMessageResult(resultText:)`, and `RepoSession.commitMessageInput(options:)`. | `cargo build` runs the scaffolding generation, `uniffi-bindgen` generates Swift, and the Rust tests pass. `make test-swift` needs a Mac. |
-| M6 | Swift state | `AgentSettings`, `AgentKeychain`, `AgentModel`, `SettingsView` tabs. **Written, not compiled** (no Swift toolchain on the Linux machine it was written on). | Swift unit tests on macOS (`AgentSettingsTests`). |
-| M7 | Agents pane | `AgentsSettingsView` and its states. **Written, not compiled.** | Manual check on macOS and UI tests under the label. |
-| M8 | Generate button | `RepoTab+CommitMessage`, the composer button, presets, privacy notice. **Written, not compiled.** | UI tests and a manual run with a real agent. |
+| M6 | Swift state | `AgentSettings`, `AgentKeychain`, `AgentModel`, `SettingsView` tabs. **Done.** | Swift unit tests on macOS (`AgentSettingsTests`). |
+| M7 | Agents pane | `AgentsSettingsView` and its states. **Done.** | Manual check on macOS and UI tests under the label. |
+| M8 | Generate button | `RepoTab+CommitMessage`, the composer button, presets, privacy notice. **Done.** | UI tests and a manual run with a real agent. |
 | M9 | Wrap-up | A note in `AGENTS.md` about secrets and fixtures, a secret-scanning step in `.githooks/pre-commit`, the README feature note. **Done.** | The hooks run, CI is green. |
 
 ## 15. Acceptance criteria for phase 1
@@ -526,12 +528,23 @@ Small pull requests, each leaving the project building and the existing tests pa
 - `claude` also supports `--input-format stream-json` ("realtime streaming input", from its `--help`). That may be a way to send messages to a running agent, which matters for the review conversation in a later phase. It is not used in phase 1 and was not tested.
 - Phase 2 will reuse the supervisor, so keep `RunRequest` and `RunSnapshot` general (the `task` field and optional fields exist for that).
 
-## Status after the implementation pass
+## Status
 
-All of M1 to M9 are written. Rust (M1 to M5) is tested on Linux. The Swift in M6 to M8 (`macos-app/Sources/Agents/`, `State/RepoTab+CommitMessage.swift`, the composer button, `SettingsView` tabs) has **never been compiled or run**, so expect compile fixes on the first `make test-swift`. Still to do on a Mac, in this order:
+The Rust and Swift code builds and its tests pass on macOS. The spike and the Keychain check are recorded in section 12. The Swift written without a toolchain needed no further compile fixes at this point.
 
-1. The spike (M0): run real Claude Code and Codex, and compare their output with what `adapters/claude.rs` and `adapters/codex.rs` assume (flags, the JSON shape, status commands). Record the findings in section 12.
-2. `make bindings` and `make test-swift`, then fix compile errors.
-3. Check the Keychain behavior of `AgentKeychain` (access prompts, `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`).
-4. Run the Settings ▸ Agents pane and the Generate button by hand with a real agent, then add UI tests for the accessibility ids `generate-commit-message`, `commit-message-preset`, `agents-settings`, `agent-row-claude`, `agent-row-codex`, `agent-recheck`, and `agent-test`.
-5. The Settings window is now a tab view, so any existing UI test that opens Settings may need the General tab selected.
+**Checked by hand** in a copy of the app with its own settings folder, against Claude Code and Codex: discovery and the *Ready* badge with path and version; Re-check; a missing custom path (*Can't use*); the privacy notice; Test agent for both; Generate from staged changes; the question before replacing typed text; the note naming a staged `.env`, a lockfile and an oversized file; Cancel; turning AI features off during a run (Cancel stays); quitting during a run and a sign-in check (no processes left).
+
+**Checked by unit tests only** (`CommitMessageGenerationTests`, with a script standing in for the agent): a draft not applied after typing or after the staged content changed, closing a tab and switching worktree during a run, an unreadable secret, and a profile with a plain variable and a Keychain secret (against the real Claude Code and a stand-in gateway).
+
+**Found and fixed on a Mac**, beyond section 12: Cancel left the composer stuck on the spinner; the badge said *Checking…* when nothing was being checked, and the install command showed before a check had finished; the default style was Conventional Commits instead of the imperative one; the privacy notice did not name the agent; the two agents were checked one after the other.
+
+**Still open:**
+
+- UI tests for the accessibility ids `generate-commit-message`, `commit-message-preset`, `agents-settings`, `agent-row-claude`, `agent-row-codex`, `agent-recheck` and `agent-test`, and any existing UI test that opens Settings now needing the General tab. Being done separately.
+- Section 11 says Generate is shown disabled with a tooltip when AI features are off or nothing is staged. It is hidden when AI features are off, and with nothing staged it shows a note when pressed.
+- Section 11 says the existing undo still applies to a generated draft. Replacing the text clears the description field's undo history. The app asks before replacing typed text. Restoring it would need undo that covers both fields.
+- Return in the custom path field could not be checked by hand (the test drove the app in the background). Re-check works.
+- The profile editor's own controls (add a variable, mark it secret, Save, delete) were not clicked through.
+- The Test agent result stays on screen after the path or profile changes.
+- The limits listed under "Codex could act" in section 12, and whether to run Claude Code with `--safe-mode`.
+- fish in the login-shell lookup, and the real Keychain permission prompt after an update.
