@@ -131,12 +131,13 @@ impl RepoSession {
         // One worktree scan per plan, reused for the base and every replay tree.
         let mut ignored = IgnoredPaths::read(&self.path)?;
         if !ignored.is_empty() {
-            if let Some(base) = rows[first].get(1) {
-                ignored.check_tree(&self.path, base, "reorder")?;
-            }
-            for oid in &before[first..] {
-                ignored.check_tree(&self.path, oid, "reorder")?;
-            }
+            let base = match rows[first].get(1) {
+                Some(base) => (*base).to_owned(),
+                None => git_cli::mutate_with(&self.path, &["mktree"], &[], Vec::new())?
+                    .trim()
+                    .to_owned(),
+            };
+            ignored.check_replay(&self.path, &base, &after[first..], "reorder")?;
         }
         let repo = self.sync_repo.to_thread_local();
         let metadata = |oid: &String| -> Result<SquashCommit, GitCraftError> {
@@ -205,6 +206,7 @@ impl RepoSession {
                 "core.editor=true",
                 "rebase",
                 "--interactive",
+                "--strategy=ort",
                 "--force-rebase",
                 "--no-update-refs",
                 "--no-autosquash",
@@ -258,11 +260,29 @@ impl RepoSession {
                     }
                 }
             }
+            let mut ignored = IgnoredPaths::read(&self.path)?;
+            if !ignored.is_empty() {
+                self.preflight_rebase_continue(&mut ignored)?;
+            }
+            let todo = std::fs::read_to_string(self.git_path("rebase-merge/git-rebase-todo")?)
+                .unwrap_or_default();
+            let todo_updates_refs = todo
+                .lines()
+                .filter_map(|line| line.split_whitespace().next())
+                .any(|command| matches!(command, "update-ref" | "u"));
+            // Git's update-refs plan can move other branches. A HEAD-only undo cannot
+            // restore those refs, so do not advertise that undo for such a rebase.
+            let updates_other_refs = std::fs::metadata(self.git_path("rebase-merge/update-refs")?)
+                .map(|meta| meta.len() > 0)
+                .unwrap_or(false);
             git_cli::mutate(
                 &self.path,
                 &["-c", "core.editor=true", "rebase", "--continue"],
             )?;
             if self.git_path("rebase-merge")?.exists() || self.git_path("rebase-apply")?.exists() {
+                return Ok(None);
+            }
+            if updates_other_refs || todo_updates_refs {
                 return Ok(None);
             }
             match (before, self.head_position()) {
@@ -275,5 +295,56 @@ impl RepoSession {
                 _ => Ok(None),
             }
         })
+    }
+    /// A first invocation stops at conflicts; protect every later Continue separately using
+    /// the resolved index as its starting tree and Git's persisted remaining todo list.
+    fn preflight_rebase_continue(&self, ignored: &mut IgnoredPaths) -> Result<(), GitCraftError> {
+        let refuse = || {
+            GitCraftError::warning("This custom rebase step cannot be safely previewed while ignored files are present. Move those files outside the repository before continuing.")
+        };
+        let directory = self.git_path("rebase-merge")?;
+        if !directory.exists() {
+            return Err(refuse());
+        }
+        let strategy = std::fs::read_to_string(directory.join("strategy")).unwrap_or_default();
+        let options = std::fs::read_to_string(directory.join("strategy_opts")).unwrap_or_default();
+        if (!strategy.trim().is_empty() && strategy.trim() != "ort") || !options.trim().is_empty() {
+            return Err(refuse());
+        }
+        let todo = std::fs::read_to_string(directory.join("git-rebase-todo"))
+            .map_err(GitCraftError::from)?;
+        let mut commits = Vec::new();
+        for line in todo.lines() {
+            let mut words = line.split_whitespace();
+            let Some(command) = words.next() else {
+                continue;
+            };
+            if command.starts_with('#') {
+                continue;
+            }
+            match command {
+                "break" | "b" => break,
+                "noop" | "update-ref" | "u" => continue,
+                "pick" | "p" | "reword" | "r" | "edit" | "e" | "squash" | "s" | "fixup" | "f" => {
+                    let revision = words
+                        .find(|word| !matches!(*word, "-C" | "-c"))
+                        .ok_or_else(refuse)?;
+                    if revision.is_empty() || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(refuse());
+                    }
+                    let oid = git_cli::run(
+                        &self.path,
+                        &["rev-parse", "--verify", &format!("{revision}^{{commit}}")],
+                    )?;
+                    commits.push(oid.trim().to_owned());
+                    if matches!(command, "edit" | "e") {
+                        break;
+                    }
+                }
+                _ => return Err(refuse()),
+            }
+        }
+        let index = git_cli::run(&self.path, &["write-tree"])?;
+        ignored.check_replay(&self.path, index.trim(), &commits, "rebase")
     }
 }

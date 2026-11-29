@@ -91,6 +91,74 @@ impl IgnoredPaths {
         Ok(id)
     }
 
+    /// Preview an ort merge without checking out files. The resulting tree includes
+    /// directory-rename destinations and conflict paths absent from either input tree.
+    pub(super) fn check_merge(
+        &mut self,
+        repo: &Path,
+        ours: &str,
+        theirs: &str,
+        operation: &str,
+    ) -> Result<(String, bool), GitCraftError> {
+        let output =
+            git_cli::run_status(repo, &["merge-tree", "--write-tree", "-z", ours, theirs])?;
+        if !matches!(output.status.code(), Some(0 | 1)) {
+            return Err(GitCraftError::message(output.stderr.trim()));
+        }
+        let tree = output.stdout.split(['\0', '\n']).next().unwrap_or_default();
+        gix::ObjectId::from_hex(tree.as_bytes()).map_err(GitCraftError::from_display)?;
+        self.check_tree(repo, tree, operation)?;
+        Ok((tree.to_owned(), !output.status.success()))
+    }
+
+    /// Replay individual changes with their original parent as the three-way base.
+    /// Synthetic commits only write unreachable objects; refs/index/worktree stay intact.
+    pub(super) fn check_replay(
+        &mut self,
+        repo: &Path,
+        initial: &str,
+        commits: &[String],
+        operation: &str,
+    ) -> Result<(), GitCraftError> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        let mut current = git_cli::run(repo, &["rev-parse", &format!("{initial}^{{tree}}")])?
+            .trim()
+            .to_owned();
+        self.check_tree(repo, &current, operation)?;
+        for commit in commits {
+            let parents = git_cli::run(repo, &["show", "-s", "--format=%P", commit])?;
+            let parents: Vec<_> = parents.split_whitespace().collect();
+            if parents.len() > 1 {
+                return Err(GitCraftError::warning(
+                    "Select a mainline parent before replaying a merge commit",
+                ));
+            }
+            let base = match parents.first() {
+                Some(parent) => (*parent).to_owned(),
+                None => {
+                    let empty = git_cli::mutate_with(repo, &["mktree"], &[], Vec::new())?;
+                    preview_commit(repo, empty.trim(), None)?
+                }
+            };
+            let ours = preview_commit(repo, &current, Some(&base))?;
+            let theirs = if parents.is_empty() {
+                let tree = git_cli::run(repo, &["rev-parse", &format!("{commit}^{{tree}}")])?;
+                preview_commit(repo, tree.trim(), Some(&base))?
+            } else {
+                commit.clone()
+            };
+            let (tree, conflict) = self.check_merge(repo, &ours, &theirs, operation)?;
+            current = tree;
+            // Git stops at this conflict too; later steps require a new Continue action.
+            if conflict {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn check_tree(
         &mut self,
         repo: &Path,
@@ -190,4 +258,31 @@ fn hard_link_entry_id(path: &Path, meta: &fs::Metadata) -> io::Result<EntryId> {
     }
     let link = u64::from_ne_bytes(buffer[24..32].try_into().unwrap());
     Ok(EntryId::Link(meta.dev(), link))
+}
+
+fn preview_commit(repo: &Path, tree: &str, parent: Option<&str>) -> Result<String, GitCraftError> {
+    use std::ffi::OsString;
+    let env = [
+        ("GIT_AUTHOR_NAME", OsString::from("GitCraft Preview")),
+        (
+            "GIT_AUTHOR_EMAIL",
+            OsString::from("preview@gitcraft.invalid"),
+        ),
+        ("GIT_COMMITTER_NAME", OsString::from("GitCraft Preview")),
+        (
+            "GIT_COMMITTER_EMAIL",
+            OsString::from("preview@gitcraft.invalid"),
+        ),
+        ("GIT_AUTHOR_DATE", OsString::from("2000-01-01T00:00:00Z")),
+        ("GIT_COMMITTER_DATE", OsString::from("2000-01-01T00:00:00Z")),
+    ];
+    let mut args = vec!["-c", "commit.gpgsign=false", "commit-tree", tree];
+    if let Some(parent) = parent {
+        args.extend(["-p", parent]);
+    }
+    Ok(
+        git_cli::mutate_with(repo, &args, &env, b"GitCraft operation preview\n".to_vec())?
+            .trim()
+            .to_owned(),
+    )
 }

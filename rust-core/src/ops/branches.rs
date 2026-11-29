@@ -76,29 +76,52 @@ impl RepoSession {
                     format_ref_display(&oid)
                 )));
             }
-            if action != crate::DropIntegration::CherryPick {
-                let mut ignored = IgnoredPaths::read(&self.path)?;
-                ignored.check_tree(&self.path, &oid, command)?;
-                if action == crate::DropIntegration::Rebase && !ignored.is_empty() {
-                    let range = format!("{oid}..{}", expected.oid);
-                    let replay = git_cli::run(&self.path, &["rev-list", &range])?;
-                    for commit in replay.lines() {
-                        ignored.check_tree(&self.path, commit, "rebase")?;
+            let mut ignored = IgnoredPaths::read(&self.path)?;
+            if !ignored.is_empty() {
+                match action {
+                    crate::DropIntegration::Merge => {
+                        // The preview uses ort. Do not let custom branch strategies/options
+                        // select a different result when ignored data needs protection.
+                        let branch = expected.branch.as_deref().unwrap_or_default();
+                        let name = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+                        let key = format!("branch.{name}.mergeOptions");
+                        let options = git_cli::run_status(&self.path, &["config", "--get", &key])?;
+                        let safe = [
+                            "--squash", "--no-squash", "--commit", "--no-commit",
+                            "--overwrite-ignore", "--no-overwrite-ignore",
+                            "--ff", "--no-ff", "--ff-only",
+                        ];
+                        if options.stdout.split_whitespace().any(|option| !safe.contains(&option)) {
+                            return Err(GitCraftError::warning("Custom merge options cannot be safely previewed while ignored files are present. Move those files outside the repository before merging."));
+                        }
+                        ignored.check_merge(&self.path, "HEAD", &oid, command)?;
+                    }
+                    crate::DropIntegration::Rebase => {
+                        let range = format!("{oid}..{}", expected.oid);
+                        let replay = git_cli::run(&self.path, &["rev-list", "--reverse", "--topo-order", "--no-merges", &range])?;
+                        let commits = replay.lines().map(str::to_owned).collect::<Vec<_>>();
+                        ignored.check_replay(&self.path, &oid, &commits, command)?;
+                    }
+                    crate::DropIntegration::CherryPick => {
+                        ignored.check_replay(&self.path, &expected.oid, std::slice::from_ref(&oid), command)?;
                     }
                 }
             }
             let mut args = vec![command];
             // Undo records only HEAD; never move other branch refs through user config.
             match action {
-                crate::DropIntegration::Rebase => args.push("--no-update-refs"),
+                crate::DropIntegration::Rebase => args.extend([
+                    "--merge", "--strategy=ort", "--no-update-refs", "--no-rebase-merges", "--no-fork-point",
+                    "--reapply-cherry-picks", "--empty=keep", "--no-autosquash", "--no-autostash",
+                ]),
                 // A confirmed Merge must complete and produce an undoable HEAD move even
                 // when branch.<name>.mergeOptions requests --squash or --no-commit.
                 crate::DropIntegration::Merge => {
                     // Ignored local files are absent from status and HEAD-only Undo cannot
                     // recover them. Refuse a collision rather than Git's default overwrite.
-                    args.extend(["--no-squash", "--commit", "--no-overwrite-ignore"]);
+                    args.extend(["--strategy=ort", "--no-squash", "--commit", "--no-overwrite-ignore"]);
                 }
-                crate::DropIntegration::CherryPick => {}
+                crate::DropIntegration::CherryPick => args.push("--strategy=ort"),
             }
             args.push(&oid);
             git_cli::mutate(&self.path, &args)?;
