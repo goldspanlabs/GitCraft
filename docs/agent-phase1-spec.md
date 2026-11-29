@@ -31,7 +31,7 @@ The foundation must still meet the Conductor requirements in the design doc (sta
 | D1 | **Run events are polled, not pushed.** The core keeps a numbered event log per run, and Swift polls it with a cursor. | The app already works this way: `RepoTab` polls `take_dirty()`, `take_graph_dirty()`, and `take_worktrees_dirty()` from the core. The UDL has no callback interfaces today, and this avoids introducing the first one. |
 | D2 | **The core is stateless about configuration.** Swift reads and writes the agent settings file and the Keychain, and passes what a run needs in each request. | Keeps files, Keychain, and secrets out of the core, and keeps the core testable on Linux. |
 | D3 | **Agent settings are JSON** in `Application Support/GitCraft/agents.json`, versioned. Simple switches (such as "AI features enabled") stay in `UserDefaults` like the app's other preferences. | JSON needs no TOML dependency, `Codable` handles it, and the core already needs a JSON parser (D4). The TOML in the design doc was illustrative. |
-| D4 | **Add `serde` and `serde_json` to `rust-core`.** No async runtime. | `Cargo.toml` has no JSON support today, and agent output is JSON. Supervision uses threads, like `git_cli.rs`. Check the new dependencies against the project's license generation (`scripts/generate_licenses.py`). |
+| D4 | **Add `serde` and `serde_json` to `rust-core`, in the milestone that first parses JSON (M4).** No async runtime. | `Cargo.toml` has no JSON support today, and agent output is JSON. Supervision uses threads, like `git_cli.rs`. `scripts/generate_licenses.py` reads the resolved dependencies from `cargo metadata`, so it needs no change, but run it when the dependencies are added to confirm. M1 adds no dependency because it parses no JSON. |
 | D5 | **Agents are app-level, not per repository.** A new UDL interface `AgentSupervisor` is created once by Swift, separate from `RepoSession`. | Runs must survive switching tabs and repositories, and the Conductor needs one place to look. |
 | D6 | **Adapters are Rust code, not configuration.** Each adapter owns its argument lists, status check, output parsing, and prompt delivery. | Fewer ways to launch the wrong thing, easy to test, and easy to update when a CLI changes. |
 | D7 | **Commit-message runs use an empty temporary directory as their working directory**, and the diff goes in on standard input. | Repository-level agent configuration cannot load, there is no argument-length limit, and the diff does not appear in the process list. |
@@ -232,7 +232,7 @@ Checked on this machine (Claude Code 2.1.332, a Linux sandbox that is already si
 6. **Output cap:** if the total stdout exceeds 8 MiB, stop the run and fail it with "the agent produced too much output".
 7. **Timeout:** the request's `timeout_secs` (default for commit messages: 90). On timeout, or on cancel, send `SIGTERM` to the process group, wait 2 seconds, then send `SIGKILL` to the group. Always `wait()` on the child so no zombie remains.
 8. When the child exits, the adapter extracts `result_text` from the collected output and a model name and token counts if present. A zero exit with no usable result fails the run with a message.
-9. Redact before storing or returning anything: replace every secret value (from `secret_env`) and every `profile_env` value whose name looks like a credential with `***` in `error`, `stderr_tail`, `result_text`, and events.
+9. Redact before storing or returning anything: replace every secret value (from `secret_env`) and every `profile_env` value whose name looks like a credential (ends in `_KEY`, `_TOKEN`, `_SECRET`, `_PASSWORD`, `_PASSPHRASE`, or `_PASS`, or contains `CREDENTIAL`, `AUTHORIZATION`, or `HEADER`) with `***` in `error`, `stderr_tail`, `result_text`, and events. Values shorter than 4 characters are not replaced, and multi-line values (such as custom request headers) are also replaced line by line and by the part after each colon.
 
 ### Concurrency and safety details
 
@@ -249,7 +249,7 @@ The child starts from an **empty** environment. Add, in order, with later entrie
 3. **Profile variables** (`profile_env`): the non-secret values from the selected profile.
 4. **Secrets** (`secret_env`): the Keychain values, for this run only.
 
-`HOME` stays, because the agent CLIs find their own stored login through it. Then remove, always, even if a profile lists them: `GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`, `BITBUCKET_TOKEN`, `NPM_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, and any variable whose name ends in `_TOKEN` or `_SECRET` unless the profile sets it explicitly for this agent. Variable names must match `^[A-Za-z_][A-Za-z0-9_]*$`.
+`HOME` stays, because the agent CLIs find their own stored login through it. Because the environment starts empty, nothing else from the app reaches the agent. A profile or secret entry is **refused with an error naming the variable** (not silently dropped) if it is one of these service credentials: `GITHUB_TOKEN`, `GH_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `GITLAB_TOKEN`, `BITBUCKET_TOKEN`, `NPM_TOKEN` (compared without regard to case), or if it loads code into the process: `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, or anything starting `DYLD_`. Cloud-provider credentials such as `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` are **allowed** when the user sets them in an agent's profile, because someone using a model through Bedrock does so on purpose. Variable names must match `^[A-Za-z_][A-Za-z0-9_]*$` (up to 128 characters), and values must not contain a NUL byte or exceed 32 KiB.
 
 A test must show that a variable set in the app's own environment (such as `GITHUB_TOKEN`) never reaches a fake agent.
 
@@ -415,10 +415,10 @@ Small pull requests, each leaving the project building and the existing tests pa
 | # | Milestone | Contents | How to verify |
 |---|---|---|---|
 | M0 | Spike | Section 12. Fixtures and findings recorded. | The answers are written into this document. |
-| M1 | Types and environment | `agents/types.rs`, `env.rs`, request validation, `serde` and `serde_json` added, license generation updated. | Rust tests: environment and validation. fmt and clippy clean. |
+| M1 | Types and environment | `agents/types.rs`, `env.rs`, `error.rs`, request validation, and redaction. **Done** (no new dependencies). | Rust tests: environment, redaction, and validation (24 tests). fmt and clippy clean. |
 | M2 | Discovery and status | `discovery.rs`, `status.rs`, the shared `augmented_path`. | Rust tests: discovery and status. |
 | M3 | Supervisor | `runner.rs`, `supervisor.rs`, `common/fake_agent.rs`. | Rust tests: supervisor, including the process-group and cap tests. |
-| M4 | Adapters and commit message core | Claude adapter, Codex adapter (or marked experimental), `commit_message_input`, prompt, parsing. | Rust tests: adapters with fixtures, input building, parsing. |
+| M4 | Adapters and commit message core | `serde` and `serde_json` added (and the license generation script run to confirm it picks them up), Claude adapter, Codex adapter (or marked experimental), `commit_message_input`, prompt, parsing. | Rust tests: adapters with fixtures, input building, parsing. |
 | M5 | UDL and bindings | The interface from section 4, `make bindings`. | Rust tests still pass. `make test-swift` on macOS. |
 | M6 | Swift state | `AgentSettings`, `AgentKeychain`, `AgentModel`, `SettingsView` tabs. | Swift unit tests on macOS. |
 | M7 | Agents pane | `AgentsSettingsView` and its states. | Manual check on macOS and UI tests under the label. |
