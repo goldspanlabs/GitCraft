@@ -18,7 +18,9 @@ flagged=$(git diff --cached --name-only --no-renames -z \
     | GIT_LITERAL_PATHSPECS=1 xargs -0 -r -n1 sh -c '
         # Only lines after a hunk header are file content. Header lines also start with "+++",
         # but so can a real added line such as "++counter", which must still be scanned.
-        if git diff --cached --no-renames --no-color --unified=0 -- "$1" \
+        # --text: a file marked -diff, or holding a NUL byte, is otherwise shown as "Binary files
+        # differ" with no lines to scan. The converters are off so the staged text is what is read.
+        if git diff --cached --text --no-textconv --no-ext-diff --no-renames --no-color --unified=0 -- "$1" \
             | awk "/^diff --git /{h=1; next} /^@@/{h=0; next} !h && /^\+/{print substr(\$0, 2)}" \
             | grep -v "gitcraft-allow-secret" \
             | grep -qE -e "$secret_pattern"; then
