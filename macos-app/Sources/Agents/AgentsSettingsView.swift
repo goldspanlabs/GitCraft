@@ -119,12 +119,14 @@ enum AgentTest {
     static func run(adapter: AgentAdapter, model: AgentModel) async -> String {
         let choice = model.settings.choice(for: adapter)
         let env = model.environment(for: adapter)
+        // A probe that matches the current path and profile, made now if the choice changed.
+        let probe = await model.ensureProbe(for: adapter)
         let input = CommitMessageInput(
             patch: "diff --git a/hello.txt b/hello.txt\n--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-hello\n+hello, world\n",
             filesChanged: 1, insertions: 1, deletions: 1, truncated: false, excludedPaths: [],
             branch: "main", recentSubjects: [], guidance: nil)
         let request = buildCommitMessageRequest(
-            adapter: adapter, binaryPath: model.probe(for: adapter)?.binaryPath, input: input,
+            adapter: adapter, binaryPath: probe?.binaryPath, input: input,
             instruction: commitMessagePresets().first?.instruction ?? "", model: choice.model,
             effort: choice.effort, profileEnv: env.profileEnv, secretEnv: env.secretEnv,
             timeoutSecs: 120)
@@ -184,6 +186,8 @@ private struct AgentRow: View {
                 commandRow("Sign in", agentSignInCommand(adapter: adapter))
             }
             TextField("Custom path", text: customPathBinding, prompt: Text("Use the one found"))
+                // The program is looked for again when the person is done typing, not on each key.
+                .onSubmit { Task { await model.recheck(adapter) } }
             Picker("Model", selection: modelBinding) {
                 Text("Default").tag("")
                 ForEach(agentModelPresets(adapter: adapter), id: \.self) { Text($0).tag($0) }

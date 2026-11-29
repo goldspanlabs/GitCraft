@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// Where a commit message draft from an agent stands. Kept apart from the tab, like
@@ -39,6 +40,9 @@ extension RepoTab {
         let session = self.session
         let env = model.environment(for: adapter)
         let patchLimit = Self.commitMessagePatchLimit
+        // What the composer held when this started. The draft is only put in if it still does.
+        let startingSummary = commitSummary
+        let startingBody = commitBody
 
         generation.phase = .reading
         generation.task = Task { [weak self] in
@@ -46,15 +50,20 @@ extension RepoTab {
                 generation.phase = .idle
                 generation.task = nil
             }
+            // The tab may be showing another checkout by the time this ends (the session is
+            // replaced when the worktree changes), and then nothing is shown or changed.
+            let isCurrent = { [weak self] in self?.session === session }
             do {
                 let input = try await Task.detached {
                     try session.commitMessageInput(
                         options: CommitMessageOptions(maxPatchBytes: patchLimit))
                 }.value
-                if Task.isCancelled { return }
-                if model.probe(for: adapter) == nil { await model.recheck(adapter) }
+                if Task.isCancelled || !isCurrent() { return }
+                let probe = await model.ensureProbe(for: adapter)
+                // Cancel may have been pressed during the check, before any run exists.
+                if Task.isCancelled || !isCurrent() { return }
                 let request = buildCommitMessageRequest(
-                    adapter: adapter, binaryPath: model.probe(for: adapter)?.binaryPath, input: input,
+                    adapter: adapter, binaryPath: probe?.binaryPath, input: input,
                     instruction: instruction, model: choice.model, effort: choice.effort,
                     profileEnv: env.profileEnv, secretEnv: env.secretEnv, timeoutSecs: 180)
                 let id = try model.startRun(request)
@@ -62,10 +71,12 @@ extension RepoTab {
                 let snapshot = await model.finish(id) { snapshot in
                     generation.phase = .running(queued: snapshot.state == .queued)
                 }
-                guard let self else { return }
-                self.applyCommitMessage(snapshot, adapter: adapter)
+                guard let self, isCurrent() else { return }
+                self.applyCommitMessage(
+                    snapshot, adapter: adapter, startingSummary: startingSummary,
+                    startingBody: startingBody)
             } catch {
-                self?.showError(error)
+                if isCurrent() { self?.showError(error) }
             }
         }
     }
@@ -75,7 +86,9 @@ extension RepoTab {
         commitMessageGeneration.task?.cancel()
     }
 
-    private func applyCommitMessage(_ snapshot: RunSnapshot?, adapter: AgentAdapter) {
+    private func applyCommitMessage(
+        _ snapshot: RunSnapshot?, adapter: AgentAdapter, startingSummary: String, startingBody: String
+    ) {
         guard let snapshot else {
             errorMessage = "The agent run was lost."
             return
@@ -85,6 +98,12 @@ extension RepoTab {
         case .succeeded:
             do {
                 let draft = try parseCommitMessageResult(resultText: snapshot.resultText ?? "")
+                // The fields stay editable while the agent works. Typing since the start is not
+                // overwritten.
+                guard commitSummary == startingSummary, commitBody == startingBody else {
+                    showToast("The message changed while it was being written, so the draft was not used.")
+                    return
+                }
                 commitSummary = draft.summary.joinedOntoOneLine
                 commitBody = draft.description
             } catch {

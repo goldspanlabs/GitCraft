@@ -583,6 +583,8 @@ final class RepoTab: ObservableObject, Identifiable {
     }
 
     func stopWatcher() {
+        // A commit message being drafted is stopped with the tab, along with its agent run.
+        cancelCommitMessageGeneration()
         autoFetchTask?.cancel()
         autoFetchTask = nil
         if let sortObserver {

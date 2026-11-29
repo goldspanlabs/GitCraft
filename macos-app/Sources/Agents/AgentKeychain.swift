@@ -4,6 +4,9 @@ import Security
 /// Where secret profile values are kept. The real one is the Keychain; tests use memory.
 protocol AgentSecretStore {
     func secret(profileID: String, name: String) -> String?
+    /// Whether a secret is saved, without reading its value. The Agents pane asks this just by
+    /// being open, and reading the value could make the Keychain prompt.
+    func hasSecret(profileID: String, name: String) -> Bool
     func setSecret(_ value: String?, profileID: String, name: String) throws
     func removeSecrets(profileID: String) throws
 }
@@ -39,6 +42,14 @@ struct AgentKeychain: AgentSecretStore {
               let data = item as? Data
         else { return nil }
         return String(data: data, encoding: .utf8)
+    }
+
+    func hasSecret(profileID: String, name: String) -> Bool {
+        // Attributes only, no data: this finds the item without reading the secret.
+        var request = query(account(profileID, name))
+        request[kSecReturnAttributes as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitOne
+        return SecItemCopyMatching(request as CFDictionary, nil) == errSecSuccess
     }
 
     func setSecret(_ value: String?, profileID: String, name: String) throws {
@@ -89,6 +100,8 @@ final class InMemoryAgentSecretStore: AgentSecretStore {
     private var values: [String: String] = [:]
 
     func secret(profileID: String, name: String) -> String? { values["\(profileID)/\(name)"] }
+
+    func hasSecret(profileID: String, name: String) -> Bool { values["\(profileID)/\(name)"] != nil }
 
     func setSecret(_ value: String?, profileID: String, name: String) throws {
         let key = "\(profileID)/\(name)"

@@ -94,4 +94,13 @@ final class AgentSettingsTests: XCTestCase {
             XCTAssertTrue(state.isFinished)
         }
     }
+
+    func testAskingWhetherASecretIsSavedDoesNotNeedItsValue() throws {
+        let secrets = InMemoryAgentSecretStore()
+        XCTAssertFalse(secrets.hasSecret(profileID: "p1", name: "KEY"))
+        try secrets.setSecret("sk-test-value", profileID: "p1", name: "KEY")
+        XCTAssertTrue(secrets.hasSecret(profileID: "p1", name: "KEY"))
+        try secrets.setSecret("", profileID: "p1", name: "KEY")
+        XCTAssertFalse(secrets.hasSecret(profileID: "p1", name: "KEY"))
+    }
 }
