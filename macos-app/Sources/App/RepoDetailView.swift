@@ -151,11 +151,11 @@ struct RepoDetailView: View {
                         },
                         onValidateGitDrop: { payload, target, option in
                             let result = tab.gitDropResolution(payload, target: target, option: option)
-                            tab.gitDragHint = result.hint
+                            tab.showGitDragHint(result.hint)
                             return result.isAllowed
                         },
                         onGitDrop: { tab.receiveGitDrop($0, target: $1, option: $2) },
-                        onEndGitDrag: { tab.gitDragHint = nil }
+                        onEndGitDrag: { tab.showGitDragHint(nil) }
                     )
 
                     if let hint = tab.gitDragHint {

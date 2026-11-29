@@ -666,7 +666,9 @@ private struct BranchRowContainer<Trailing: View>: View {
     let menuEntries: () -> [MenuEntry]
     @ViewBuilder var trailing: () -> Trailing
 
-    var body: some View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var rowContent: some View {
         HStack(spacing: 6) {
             // Align leaf branch icon under folder icon when nested, or flush when top-level
             PhosphorIcon(glyph: glyph)
@@ -684,27 +686,51 @@ private struct BranchRowContainer<Trailing: View>: View {
             trailing()
         }
         .padding(.leading, CGFloat(depth) * 8 + (depth > 0 ? 13 : 0))
-        .contentShape(Rectangle())
-        .sidebarRowHighlight()
-        // One accessibility element per row, so UI tests can find it by branch name.
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("branch-row:\(branch.name)")
-        .onDrag {
-            tab.makeGitDrag(oids: [branch.targetOidHex], sourceRef: branch.fullRef,
-                            label: branch.name)?.itemProvider ?? NSItemProvider()
-        }
-        .gitDropTarget(tab: tab, target: .branch(branch.isRemote ? branch.fullRef : branch.name))
-        // Single tap must fire immediately; a count:1 gesture declared next to a
-        // count:2 one makes SwiftUI wait out the double-click interval first.
-        .onTapGesture {
-            tab.scrollToCommit(oidHex: branch.targetOidHex)
-        }
-        .simultaneousGesture(
-            TapGesture(count: 2).onEnded {
-                tab.checkoutBranch(branch.name)
-            }
+    }
+
+    /// What follows the pointer during a drag: the row on its hover highlight.
+    private func dragPreview(size: CGSize) -> some View {
+        rowContent
+            .padding(.horizontal, SidebarRowHighlight.horizontalOutset)
+            .frame(width: size.width, height: size.height)
+            .background(SidebarRowHighlight.shape.fill(SidebarRowHighlight.hoverColor))
+            // The preview is rendered outside the window, so it doesn't inherit the appearance.
+            .environment(\.colorScheme, colorScheme)
+    }
+
+    private var drag: SidebarRowDrag {
+        SidebarRowDrag(
+            payload: {
+                tab.makeGitDrag(oids: [branch.targetOidHex], sourceRef: branch.fullRef, label: branch.name)
+            },
+            image: { size, scale in
+                let renderer = ImageRenderer(content: dragPreview(size: size))
+                renderer.scale = scale
+                return renderer.nsImage
+            },
+            ended: { tab.showGitDragHint(nil) }
         )
-        .nativeContextMenu(menuEntries)
+    }
+
+    var body: some View {
+        rowContent
+            .contentShape(Rectangle())
+            .sidebarRowHighlight(drag: drag)
+            // One accessibility element per row, so UI tests can find it by branch name.
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("branch-row:\(branch.name)")
+            .gitDropTarget(tab: tab, target: .branch(branch.isRemote ? branch.fullRef : branch.name))
+            // Single tap must fire immediately; a count:1 gesture declared next to a
+            // count:2 one makes SwiftUI wait out the double-click interval first.
+            .onTapGesture {
+                tab.scrollToCommit(oidHex: branch.targetOidHex)
+            }
+            .simultaneousGesture(
+                TapGesture(count: 2).onEnded {
+                    tab.checkoutBranch(branch.name)
+                }
+            )
+            .nativeContextMenu(menuEntries)
     }
 }
 
@@ -852,19 +878,38 @@ private struct RemoteBranchRowView: View {
     }
 }
 
+/// The geometry of a row's highlight, shared with the drag preview so the two match.
+private enum SidebarRowHighlight {
+    static let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+    static let hoverColor = Color.primary.opacity(0.06)
+    static let pressColor = Color.primary.opacity(0.12)
+    /// How far the highlight extends past the row's content.
+    static let horizontalOutset: CGFloat = 6
+    static let verticalOutset: CGFloat = 3
+}
+
+/// What a sidebar row hands over when it's dragged.
+private struct SidebarRowDrag {
+    /// Built as each drag starts, so it describes the repository as it is now.
+    let payload: @MainActor () -> GitDragPayload?
+    let image: @MainActor (_ size: CGSize, _ scale: CGFloat) -> NSImage?
+    let ended: @MainActor () -> Void
+}
+
 /// Subtle hover and transient press highlight for sidebar rows without interfering
 /// with single-click, double-click, right-click, or accessibility containment.
 private struct SidebarRowHighlightModifier: ViewModifier {
     let showsPress: Bool
+    let drag: SidebarRowDrag?
     @State private var isHovered = false
     @State private var isPressed = false
 
     private var highlightColor: Color {
         if isPressed {
-            return Color.primary.opacity(0.12)
+            return SidebarRowHighlight.pressColor
         }
         if isHovered {
-            return Color.primary.opacity(0.06)
+            return SidebarRowHighlight.hoverColor
         }
         return .clear
     }
@@ -873,14 +918,14 @@ private struct SidebarRowHighlightModifier: ViewModifier {
         content
             .background {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    SidebarRowHighlight.shape
                         .fill(highlightColor)
                     if showsPress {
-                        PressTrackingBackground(isPressed: $isPressed)
+                        PressTrackingBackground(isPressed: $isPressed, drag: drag)
                     }
                 }
-                .padding(.horizontal, -6)
-                .padding(.vertical, -3)
+                .padding(.horizontal, -SidebarRowHighlight.horizontalOutset)
+                .padding(.vertical, -SidebarRowHighlight.verticalOutset)
             }
             .animation(.easeOut(duration: 0.12), value: isHovered)
             .animation(.easeOut(duration: 0.12), value: isPressed)
@@ -889,27 +934,28 @@ private struct SidebarRowHighlightModifier: ViewModifier {
 }
 
 private extension View {
-    func sidebarRowHighlight(showsPress: Bool = true) -> some View {
-        modifier(SidebarRowHighlightModifier(showsPress: showsPress))
+    /// A draggable row needs `showsPress`, whose background view starts the drag.
+    func sidebarRowHighlight(showsPress: Bool = true, drag: SidebarRowDrag? = nil) -> some View {
+        modifier(SidebarRowHighlightModifier(showsPress: showsPress, drag: drag))
     }
 }
 
 /// Tracks left-mouse press state via AppKit event monitoring without adding a SwiftUI gesture,
 /// so single-click, double-click, right-click, and accessibility containment are never blocked.
+/// It also starts the row's drag. SwiftUI's `.onDrag` slides a cancelled drag back and ignores
+/// new drags until that finishes, and it offers no way to turn the animation off.
 private struct PressTrackingBackground: NSViewRepresentable {
     @Binding var isPressed: Bool
+    let drag: SidebarRowDrag?
 
     func makeNSView(context: Context) -> PressTrackingNSView {
         let view = PressTrackingNSView()
-        view.onPressChange = { pressed in
-            if isPressed != pressed {
-                isPressed = pressed
-            }
-        }
+        updateNSView(view, context: context)
         return view
     }
 
     func updateNSView(_ view: PressTrackingNSView, context: Context) {
+        view.drag = drag
         view.onPressChange = { pressed in
             if isPressed != pressed {
                 isPressed = pressed
@@ -925,6 +971,9 @@ private final class SidebarPressMonitor {
     private let views = NSHashTable<PressTrackingNSView>.weakObjects()
     private var pressedViews = NSHashTable<PressTrackingNSView>.weakObjects()
     private var monitor: Any?
+    private var mouseDownLocation = NSPoint.zero
+    /// How far the pointer travels before a press becomes a drag.
+    private static let dragDistance: CGFloat = 3
 
     func register(_ view: PressTrackingNSView) {
         views.add(view)
@@ -940,18 +989,29 @@ private final class SidebarPressMonitor {
         }
     }
 
+    func releaseAll() {
+        for view in pressedViews.allObjects {
+            view.setPressed(false)
+        }
+        pressedViews.removeAllObjects()
+    }
+
     private func ensureMonitor() {
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .leftMouseDragged]) { [weak self] event in
-            self?.handle(event)
-            return event
+            guard let self else { return event }
+            return handle(event)
         }
     }
 
-    private func handle(_ event: NSEvent) {
+    /// Returns nil for the event that turned into a drag, so nothing else acts on it.
+    private func handle(_ event: NSEvent) -> NSEvent? {
         switch event.type {
         case .leftMouseDown:
-            guard !event.modifierFlags.contains(.control) else { return }
+            guard !event.modifierFlags.contains(.control) else { return event }
+            // A row whose mouse-up never arrived must not be the one the next drag picks up.
+            releaseAll()
+            mouseDownLocation = event.locationInWindow
             for view in views.allObjects {
                 guard let window = view.window, window === event.window, !view.isHiddenOrHasHiddenAncestor else {
                     continue
@@ -963,6 +1023,14 @@ private final class SidebarPressMonitor {
                 }
             }
         case .leftMouseDragged:
+            let distance = hypot(event.locationInWindow.x - mouseDownLocation.x,
+                                 event.locationInWindow.y - mouseDownLocation.y)
+            if distance >= Self.dragDistance,
+               pressedViews.allObjects.contains(where: { $0.beginDrag(with: event) }) {
+                // The drag session swallows the mouse-up that would clear the pressed highlight.
+                releaseAll()
+                return nil
+            }
             for view in pressedViews.allObjects {
                 guard let window = view.window, window === event.window, !view.isHiddenOrHasHiddenAncestor else {
                     view.setPressed(false)
@@ -972,18 +1040,17 @@ private final class SidebarPressMonitor {
                 view.setPressed(view.bounds.contains(point))
             }
         case .leftMouseUp:
-            for view in pressedViews.allObjects {
-                view.setPressed(false)
-            }
-            pressedViews.removeAllObjects()
+            releaseAll()
         default:
             break
         }
+        return event
     }
 }
 
-private final class PressTrackingNSView: NSView {
+private final class PressTrackingNSView: NSView, NSDraggingSource {
     var onPressChange: ((Bool) -> Void)?
+    var drag: SidebarRowDrag?
     private var isCurrentlyPressed = false
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -1005,5 +1072,36 @@ private final class PressTrackingNSView: NSView {
         isCurrentlyPressed = pressed
         onPressChange?(pressed)
     }
-}
 
+    func beginDrag(with event: NSEvent) -> Bool {
+        guard let drag, window === event.window, let data = drag.payload()?.data else { return false }
+        let item = NSPasteboardItem()
+        item.setData(data, forType: GitDragPayload.pasteboardType)
+        let draggingItem = NSDraggingItem(pasteboardWriter: item)
+        draggingItem.setDraggingFrame(bounds, contents: drag.image(bounds.size, window?.backingScaleFactor ?? 2))
+        let session = beginDraggingSession(with: [draggingItem], event: event, source: self)
+        session.animatesToStartingPositionsOnCancelOrFail = false
+        return true
+    }
+
+    func draggingSession(_: NSDraggingSession,
+                         sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        context == .withinApplication ? .copy : []
+    }
+
+    func draggingSession(_: NSDraggingSession, endedAt _: NSPoint, operation _: NSDragOperation) {
+        drag?.ended()
+        finishPress()
+    }
+
+    /// The drag session keeps the mouse-up, which leaves the list and SwiftUI waiting for it, so
+    /// they swallow the next click. Queue one far outside the window, so nothing is tapped.
+    private func finishPress() {
+        guard let window, let mouseUp = NSEvent.mouseEvent(
+            with: .leftMouseUp, location: NSPoint(x: -10000, y: -10000), modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            context: nil, eventNumber: 0, clickCount: 1, pressure: 0
+        ) else { return }
+        NSApp.postEvent(mouseUp, atStart: false)
+    }
+}

@@ -42,8 +42,13 @@ final class DragDropUITests: XCTestCase {
         XCTAssertTrue(source.waitForExistence(timeout: 30))
         XCTAssertTrue(destination.waitForExistence(timeout: 30))
         // macOS mouse API: press(forDuration:) is for touch/Touch Bar interactions.
+        // Drag between coordinates: XCTest calls a sidebar row "not hittable" because its center
+        // is blank space, then fails trying to scroll to it.
+        let start = source.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        let end = destination.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
         XCUIElement.perform(withKeyModifiers: option ? .option : []) {
-            source.click(forDuration: 0.5, thenDragTo: destination)
+            // Slow, with a pause before release: faster synthesized drags often never open the drop.
+            start.click(forDuration: 0.5, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.5)
         }
     }
 
@@ -187,7 +192,7 @@ final class DragDropUITests: XCTestCase {
     func testCommitToBranchesCreatesAtDraggedCommit() throws {
         try launch(commits: ["one", "two"])
         let target = try fixture.commitID("HEAD~1")
-        drag(row("one"), to: app.staticTexts["LOCAL BRANCHES"].firstMatch)
+        drag(row("one"), to: app.staticTexts["LOCAL BRANCHES"])
         let name = app.sheets.textFields["Enter Branch Name"]
         XCTAssertTrue(name.waitForExistence(timeout: 15))
         name.click()
@@ -199,7 +204,7 @@ final class DragDropUITests: XCTestCase {
     func testBranchToTagsCreatesAtDraggedBranch() throws {
         try launch(branches: true)
         let target = try fixture.commitID("feature")
-        drag(branch("feature"), to: app.staticTexts["TAGS"].firstMatch)
+        drag(branch("feature"), to: app.staticTexts["TAGS"])
         let name = app.sheets.textFields["v1.0.0"]
         XCTAssertTrue(name.waitForExistence(timeout: 15))
         name.click()
@@ -230,7 +235,7 @@ final class DragDropUITests: XCTestCase {
         XCTAssertEqual(try fixture.commitID("HEAD"), moved)
     }
     private func dragToGap(_ summary: String, above anchor: String) {
-        let targetRow = app.tables.rows.containing(.staticText, identifier: anchor).firstMatch
+        let targetRow = app.tables.tableRows.containing(.staticText, identifier: anchor).firstMatch
         XCTAssertTrue(targetRow.waitForExistence(timeout: 30))
         let source = row(summary).coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
         let destination = targetRow.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.02))

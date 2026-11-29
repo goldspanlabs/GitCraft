@@ -29,8 +29,15 @@ extension RepoTab {
                                   option: option)
     }
 
+    /// Drop targets report on every pointer move, and publishing redraws every view watching
+    /// the tab, even for the same value. That makes drags stutter.
+    func showGitDragHint(_ hint: String?) {
+        guard gitDragHint != hint else { return }
+        gitDragHint = hint
+    }
+
     func receiveGitDrop(_ payload: GitDragPayload, target: GitDropTarget, option: Bool) {
-        gitDragHint = nil
+        showGitDragHint(nil)
         let resolution = gitDropResolution(payload, target: target, option: option)
         guard let action = resolution.action else { showToast(resolution.message); return }
         switch action {

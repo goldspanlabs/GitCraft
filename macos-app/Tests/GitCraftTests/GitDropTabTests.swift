@@ -44,6 +44,24 @@ final class GitDropTabTests: XCTestCase {
     }
 
     @MainActor
+    func testDragHintPublishesOnlyWhenItChanges() throws {
+        let tab = try RepoTab(url: repo)
+        defer { tab.stopWatcher() }
+        var changes = 0
+        let observer = tab.objectWillChange.sink { changes += 1 }
+        defer { observer.cancel() }
+
+        // Drop targets report the hint on every pointer move.
+        tab.showGitDragHint("Merge feature into main")
+        tab.showGitDragHint("Merge feature into main")
+        XCTAssertEqual(changes, 1, "an unchanged hint must not redraw the window")
+        tab.showGitDragHint(nil)
+        tab.showGitDragHint(nil)
+        XCTAssertEqual(changes, 2)
+        XCTAssertNil(tab.gitDragHint)
+    }
+
+    @MainActor
     func testHistoryDragWritesOnePayloadAndIncludesVirtualizedRows() async throws {
         let tab = try await loadedTab()
         defer { tab.stopWatcher() }
