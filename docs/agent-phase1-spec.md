@@ -309,14 +309,14 @@ trait Adapter {
 Command, in the empty working directory:
 
 ```
-claude -p "<prompt>" --output-format json --json-schema '<schema>' --tools "" --strict-mcp-config --no-session-persistence [--model M] [--effort E]
+claude -p "<prompt>" --output-format json --json-schema '<schema>' --tools "" --strict-mcp-config --safe-mode --no-session-persistence [--model M] [--effort E]
 ```
 
 with the diff and context on standard input. The adapter uses `structured_output` when present, otherwise `result`. Verified against Claude Code 2.1.330 (section 12).
 
-`--tools ""` removes only the built-in tools, so `--strict-mcp-config` (with no `--mcp-config`) keeps the user's MCP servers and connectors out of the run.
+`--tools ""` removes only the built-in tools, so `--strict-mcp-config` (with no `--mcp-config`) keeps the user's MCP servers and connectors out of the run. `--safe-mode` keeps out their hooks, plugins, skills, and instructions.
 
-Not used: `--bare`, because the Claude docs say it never reads subscription credentials, so it would break sign-in for subscription users. The empty working directory covers project configuration. User-level configuration (the user's own hooks and settings in `~/.claude`) still applies, since it belongs to the user and is trusted.
+Not used: `--bare`, because the Claude docs say it never reads subscription credentials, so it would break sign-in for subscription users. The empty working directory covers project configuration, and `--safe-mode` covers the user's customizations. Their sign-in, model, and settings-file variables still apply, as do admin-managed settings.
 
 ### Codex, commit message
 
@@ -452,7 +452,9 @@ Every command was run with the environment the app builds (empty, plus the base 
 - A failed run still says `subtype: "success"`; `is_error: true` is what counts. The exit code is 1 and `result` holds the message (`Not logged in · Please run /login`, `Invalid API key · Fix external API key`, a model or connection error). `/login` only exists interactively, so that message is replaced with the `claude auth login` command.
 - An unknown `--effort` is ignored with a warning on standard error. An unknown model fails the run.
 - **Fixed:** `--tools ""` left MCP servers loading, including the account's mail and calendar connectors. `--strict-mcp-config` was added, after which the run lists only the `StructuredOutput` tool.
-- Item 7: the user's plugin `SessionStart` hooks run during `claude -p`, and their skills and plugins are loaded. This is accepted as the user's own configuration, but it costs tokens (the first captured run wrote about 49,000 to the cache) and a hook's text can influence the message. `--safe-mode` would switch all of it off; not used, because it was not checked against sign-in setups that live in settings.
+- Item 7: without `--safe-mode`, the user's hooks and plugin `SessionStart` hooks run during `claude -p`, and plugin skills are loaded. **Changed:** `--safe-mode` was added. With it, a user hook and plugin hooks did not run, a hook's output was absent from the request, no plugin skills were listed (30 before), and a small run used about 3,700 input tokens instead of 5,800.
+- Sign-in under `--safe-mode`: the claude.ai sign-in, and against a stand-in gateway `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, an `apiKeyHelper`, and variables or a model set in the settings file all worked. Signed out gives the same message. Not checked: Bedrock, Vertex, and admin-managed settings (which the CLI's help says still apply).
+- A version of Claude Code without `--safe-mode` or `--strict-mcp-config` refuses the unknown option, so every run fails. The message suggests `claude update`. Which version added them was not checked.
 
 **Codex run.** `--skip-git-repo-check` exists and is needed (without it: "Not inside a trusted directory"). `-` reads the prompt from standard input. `-c model_reasoning_effort="low"` works. The schema is accepted with `additionalProperties: false`, and refused without it. `result.json` holds exactly the JSON answer, and is left empty when a run fails. The events are `thread.started`, `turn.started`, `item.completed` (an `agent_message`, or an `error` item that is only a warning), then `turn.completed` with `usage` (its `input_tokens` includes cached input) or `error` and `turn.failed` with `error.message`. API errors arrive as JSON text inside the message. A bad key is retried for about ten seconds first. **Fixed:** token counts are read, the nested message is unwrapped, and a 401 says how to sign in.
 
@@ -524,7 +526,7 @@ Small pull requests, each leaving the project building and the existing tests pa
 
 ## 16. Open items specific to phase 1
 
-- The limits listed under "Codex could act" in section 12, and whether to run Claude Code with `--safe-mode`.
+- The limits listed under "Codex could act" in section 12.
 - `claude` also supports `--input-format stream-json` ("realtime streaming input", from its `--help`). That may be a way to send messages to a running agent, which matters for the review conversation in a later phase. It is not used in phase 1 and was not tested.
 - Phase 2 will reuse the supervisor, so keep `RunRequest` and `RunSnapshot` general (the `task` field and optional fields exist for that).
 
@@ -546,5 +548,5 @@ The Rust and Swift code builds and its tests pass on macOS. The spike and the Ke
 - Return in the custom path field could not be checked by hand (the test drove the app in the background). Re-check works.
 - The profile editor's own controls (add a variable, mark it secret, Save, delete) were not clicked through.
 - The Test agent result stays on screen after the path or profile changes.
-- The limits listed under "Codex could act" in section 12, and whether to run Claude Code with `--safe-mode`.
+- The limits listed under "Codex could act" in section 12.
 - fish in the login-shell lookup, and the real Keychain permission prompt after an update.

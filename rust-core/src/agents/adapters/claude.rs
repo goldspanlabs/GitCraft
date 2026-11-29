@@ -38,6 +38,9 @@ impl Adapter for ClaudeCodeAdapter {
             "--tools".into(),
             "".into(),
             "--strict-mcp-config".into(),
+            // The user's hooks, plugins, skills, and instructions stay out of the run, so
+            // nothing but the request shapes the message. Sign-in and model settings still apply.
+            "--safe-mode".into(),
             "--no-session-persistence".into(),
         ];
         if let Some(model) = &request.model {
@@ -64,7 +67,8 @@ impl Adapter for ClaudeCodeAdapter {
             return Err(if exit_code == Some(0) {
                 "Claude Code's answer could not be read.".to_owned()
             } else {
-                "Claude Code stopped with an error.".to_owned()
+                "Claude Code stopped with an error. If it is an old version, run `claude update`."
+                    .to_owned()
             });
         };
         let said = value
@@ -185,6 +189,7 @@ mod tests {
                 "--tools",
                 "",
                 "--strict-mcp-config",
+                "--safe-mode",
                 "--no-session-persistence"
             ]
         );
@@ -281,6 +286,15 @@ mod tests {
             let message = finish(1, fixture).unwrap_err();
             assert!(message.contains(expected), "{message}");
         }
+    }
+
+    #[test]
+    fn a_failure_that_printed_no_answer_suggests_updating_an_old_version() {
+        // An older version refuses a flag it does not know, and prints only to standard error.
+        assert_eq!(
+            finish(1, "").unwrap_err(),
+            "Claude Code stopped with an error. If it is an old version, run `claude update`."
+        );
     }
 
     #[test]
