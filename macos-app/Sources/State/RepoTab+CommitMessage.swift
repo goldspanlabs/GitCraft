@@ -13,6 +13,9 @@ final class CommitMessageGeneration: ObservableObject {
 
     @Published fileprivate(set) var phase = Phase.idle
     fileprivate var task: Task<Void, Never>?
+    /// Identifies the draft being made, so a draft that was cancelled and replaced cannot reset
+    /// the state of the one that replaced it when it finally ends.
+    fileprivate var token: UUID?
 
     var isActive: Bool { phase != .idle }
 }
@@ -45,11 +48,16 @@ extension RepoTab {
         // describes something else.
         let startingStaged = stagedFiles.map { "\($0.status) \($0.path)" }
 
+        let token = UUID()
+        generation.token = token
         generation.phase = .reading
         generation.task = Task { [weak self] in
             defer {
-                generation.phase = .idle
-                generation.task = nil
+                if generation.token == token {
+                    generation.phase = .idle
+                    generation.task = nil
+                    generation.token = nil
+                }
             }
             // The tab may be showing another checkout by the time this ends (the session is
             // replaced when the worktree changes), and then nothing is shown or changed.
@@ -117,7 +125,13 @@ extension RepoTab {
 
     /// Stops a draft that is being made. A run already started is cancelled in the core.
     func cancelCommitMessageGeneration() {
-        commitMessageGeneration.task?.cancel()
+        let generation = commitMessageGeneration
+        generation.task?.cancel()
+        // Idle at once, so the composer is usable again (a new draft can start) while the old
+        // one finishes stopping. Its own end no longer touches this state.
+        generation.task = nil
+        generation.token = nil
+        generation.phase = .idle
     }
 
     private func applyCommitMessage(

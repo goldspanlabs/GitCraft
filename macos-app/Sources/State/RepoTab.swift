@@ -652,6 +652,8 @@ final class RepoTab: ObservableObject, Identifiable {
         closeCompare()
         comparableBranchTips = []
         compareDefaultBranch = nil
+        // A draft being written was for the old checkout, and would block this one.
+        cancelCommitMessageGeneration()
         session = next
         activeCheckoutPath = canonical
         // Steps name a commit and branch, not a checkout, so they mustn't follow the tab to
