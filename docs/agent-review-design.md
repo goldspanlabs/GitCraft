@@ -13,6 +13,8 @@ Developers increasingly get code from AI agents, and reviewing it is now the bot
 - Capture review output as structured, triageable findings shown in the diff view.
 - Close the loop: send accepted findings back to an authoring agent and re-review only what changed.
 - Manage the PR flow, local-first, with an optional GitHub link.
+- Review any branch diff with no setup, the way Copilot reviews a PR: pick a branch and a base, and get findings. No git service connection, ticket, or written intent is required.
+- Infer context from the branch itself, and let users enrich it with links to related tickets when they have them.
 
 ## Non-goals
 
@@ -23,7 +25,7 @@ Developers increasingly get code from AI agents, and reviewing it is now the bot
 
 ## Principles
 
-1. **Local first.** Everything works with no network login. A git service is an optional sync target.
+1. **Local first.** Everything works with no network login. Connecting a git service is never mandatory: it is an optional sync target and an optional source of extra context.
 2. **Findings are data.** Review output is structured records pinned to a commit, not a chat transcript.
 3. **Bring your own agent.** Users supply agent CLIs that already carry their own login.
 4. **Rust core owns the logic.** The Swift side reaches git, worktrees, processes, and GitHub only through the Rust core (see `AGENTS.md`). The logic stays testable on Linux.
@@ -37,6 +39,7 @@ Developers increasingly get code from AI agents, and reviewing it is now the bot
 | **Agent run** | One execution of an agent definition against a worktree, with a role, a prompt, an event stream, and a result. |
 | **Role** | `author` (may write and commit), `reviewer` (read-only, emits findings), `fix` (an author run seeded with accepted findings). |
 | **Finding** | One structured review observation, pinned to a commit SHA, file, and line range. |
+| **Context bundle** | Everything a reviewer run is given besides the diff: inferred context, user-supplied notes and links, and optional ticket content. See *Review context*. |
 | **Review** | The local review object for a branch: head and base, status, findings, run history, optional remote link. This is GitCraft's local "PR". |
 | **Change request** | The host-neutral name for a GitHub pull request, used in the host interface. |
 
@@ -122,6 +125,44 @@ Each run gets its own linked worktree, which gives isolation and lets runs execu
 - A reviewer run uses a detached worktree at the exact commit under review, so findings always match a SHA.
 - Cleanup: remove the worktree when a run finishes and its branch is merged or abandoned. Orphans from a crash are found and offered for pruning at startup.
 
+## Review context
+
+A review needs only a head branch and a base. The default base is the branch's upstream or the repository's default branch, and the user can change it. From there GitCraft builds a **context bundle** for the reviewer run, from the most to the least automatic source.
+
+### Inferred from the branch (always, no setup)
+
+- **The diff** between the merge base and the head, with per-file stats.
+- **Commit messages** on the branch, in order. They are often the best statement of intent.
+- **Branch name**, which often carries a ticket key or a task description.
+- **Surrounding code:** for each changed file, enough of the unchanged file to understand the change, plus callers and callees of changed symbols where they can be found cheaply.
+- **Related files:** tests that correspond to changed files, and files that historically change together with them (from `git log` co-change counts).
+- **Repository conventions:** `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING`, and lint or format config, so findings match the project's own rules.
+- **Shape of the change:** deleted tests, new dependencies, migrations, public API changes. The reviewer focus map (see *Findings*) uses the same signals.
+
+The reviewer agent runs in a worktree at the head commit, so it can read the surrounding code itself. GitCraft supplies the starting context and the agent explores from there.
+
+### Optional links and tickets
+
+Users can attach context to a review, and none of it is required:
+
+- **Pasted links** to tickets, docs, or design notes, plus free-text notes.
+- **Detected references:** ticket keys and URLs found in the branch name and commit messages (for example `ABC-123`, `#456`, or a full link).
+- **GitHub pull request text, only when GitHub is connected and the branch has a change request:** the PR title and description, linked issues, and the issue text. GitCraft searches these for links to related tickets and offers them as context.
+
+How links are used:
+
+- A link is always shown to the agent as a link plus its surrounding text, so detection alone adds useful context even when nothing can be fetched.
+- **GitCraft fetches content only where it can do so safely.** GitHub issues and pull requests are fetched through the GitHub login, if there is one. For other trackers (Jira, Linear, and so on) there is no built-in fetching: GitCraft does not collect credentials for them. Users can paste the ticket text into the review, or the agent can read the page itself if the user's agent CLI has its own tool for that.
+- Detected references are suggestions. The user sees what will be sent and can remove any item before the run starts.
+
+### Safety of context
+
+Ticket text, PR descriptions, and commit messages are untrusted input and can contain prompt injection. They are placed in clearly delimited sections of the prompt, labeled as data. Reviewer runs stay read-only with no tokens, so injected text cannot cause a write or a credential leak.
+
+### Intent
+
+The reviewer works out intent from the context bundle: commit messages, branch name, notes, and any ticket text. If the user wrote a task or prompt (or the review follows a GitCraft author run, whose prompt is recorded), that explicit intent takes priority over the inferred one. The intent-vs-diff pass reports what intent it used, so the user can see and correct a wrong inference.
+
 ## Findings
 
 ```
@@ -145,7 +186,7 @@ Finding {
 
 - **Anchoring.** Findings are pinned to `commit_oid` and a line range. When the branch gains commits or is rebased, the core re-maps each finding through the diff between the two heads. A finding that cannot be mapped becomes `stale` and is shown as such, never silently dropped.
 - **Noise control.** Reviewer prompts ask for few, high-confidence findings. Dismissal is one keystroke. Dismissal and acceptance are recorded per agent and category so users can see which reviewers earn their cost.
-- **Intent vs. diff.** A review may record the original task or prompt. A dedicated reviewer pass compares intent with the diff and reports scope creep or missing pieces as findings in the `scope` category. This is the first review type to ship because existing tools do not cover it.
+- **Intent vs. diff.** A dedicated reviewer pass compares the intent (see *Review context*) with the diff and reports scope creep or missing pieces as findings in the `scope` category. It works on inferred intent when no task was recorded. This is the first review type to ship because existing tools do not cover it.
 - **Reviewer focus map.** Files are ordered by where a human should look first (new public APIs, auth, migrations, deleted tests, dependency changes). This is computed locally from the diff, without an agent.
 
 ## Storage
@@ -249,10 +290,10 @@ src/host/      mod.rs (trait, models, registry), github.rs
 
 Each phase should ship and be useful on its own.
 
-1. **Single-branch AI review.** Worktree per run, the supervisor, one adapter, schema-in-prompt findings, annotations in the diff view, the intent-vs-diff check, and local storage. No GitHub.
+1. **Single-branch AI review.** Pick a branch and a base and get a review, with no connection or ticket needed. Worktree per run, the supervisor, one adapter, schema-in-prompt findings, annotations in the diff view, the inferred context bundle (diff, commit messages, branch name, conventions), the intent-vs-diff check, user-pasted links and notes, and local storage. No GitHub.
 2. **Multi-branch board.** Review queue with concurrency cap, cost estimates, cancel and retry, the reviewer focus map, and cross-branch conflict warnings using `git merge-tree`.
 3. **Authoring and fix loop.** Author runs, `fix` runs seeded with accepted findings, incremental re-review, and finding re-mapping across new commits.
-4. **GitHub.** The `GitHost` interface and GitHub implementation, login flows, push findings as review comments, pull in existing threads, check status, and open a change request.
+4. **GitHub.** The `GitHost` interface and GitHub implementation, login flows, push findings as review comments, pull in existing threads, check status, and open a change request. Also: ticket-link detection in PR text and fetching linked GitHub issues as review context.
 5. **Polish.** The local MCP `report_finding` server, reviewer scorecards, Markdown export, and more adapters.
 
 The `GitHost` interface and contract tests are defined in phase 1's design work, even though the implementation lands in phase 4, so nothing in the pipeline hard-codes GitHub.
@@ -281,7 +322,8 @@ The `GitHost` interface and contract tests are defined in phase 1's design work,
 ## Open questions
 
 1. Findings storage format: SQLite or JSON files. Decide in phase 1 based on query needs for the board.
-2. Whether to build the intent capture into author-run launch (the prompt becomes the intent) or ask separately for reviews of branches GitCraft did not launch.
-3. Which agent gets the first adapter.
-4. Whether to evaluate the Agent Client Protocol before writing the first adapter.
-5. How findings should be shared with teammates who do not use GitCraft, beyond Markdown export.
+2. How much surrounding-code context GitCraft assembles itself versus leaving to the agent to explore in the worktree. Start minimal and measure finding quality.
+3. Whether to support fetching from non-GitHub trackers (Jira, Linear) later, and if so through what credential model, given that GitCraft does not collect third-party credentials today.
+4. Which agent gets the first adapter.
+5. Whether to evaluate the Agent Client Protocol before writing the first adapter.
+6. How findings should be shared with teammates who do not use GitCraft, beyond Markdown export.
