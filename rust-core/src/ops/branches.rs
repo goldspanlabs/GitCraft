@@ -234,7 +234,13 @@ impl RepoSession {
                 )));
             }
             let before = self.head_position();
-            let mut args = vec!["merge"];
+            let mut args = if matches!(merge_type, MergeType::Squash) {
+                vec!["merge"]
+            } else {
+                // An undo record must describe a completed merge, even when local
+                // branch configuration requests --no-commit or --squash.
+                vec!["merge", "--no-squash", "--commit"]
+            };
             match merge_type {
                 MergeType::Default => {}
                 MergeType::NoFastForward => args.push("--no-ff"),
@@ -290,7 +296,8 @@ impl RepoSession {
     /// Rebases the checked-out branch onto `commit`.
     pub fn rebase_onto(&self, commit: String) -> Result<Option<HeadMove>, GitCraftError> {
         let commit = validate_ref_arg(&commit)?;
-        self.mutate_tracking_head(&["rebase", &commit])
+        // Only HEAD is captured in HeadMove; other branch refs must stay untouched.
+        self.mutate_tracking_head(&["rebase", "--no-update-refs", &commit])
     }
 
     pub fn abort_rebase(&self) -> Result<(), GitCraftError> {
@@ -367,6 +374,7 @@ impl RepoSession {
                     "The branch has changed since then, so there's nothing to undo.",
                 ));
             }
+            self.check_existing_head_locks(&expected)?;
             // `reset --keep` resets the index even for files the move doesn't touch, which
             // would quietly unstage them.
             if mode == ResetMode::Keep
@@ -375,6 +383,9 @@ impl RepoSession {
                 return Err(GitCraftError::message(
                     "Commit or unstage your staged changes first: this would unstage them.",
                 ));
+            }
+            if mode == ResetMode::Keep {
+                self.check_untracked_collisions(&target)?;
             }
             git_cli::mutate(&self.path, &["reset", reset_flag(mode), &target])
         })
@@ -393,6 +404,8 @@ impl RepoSession {
                     "HEAD has changed since then, so there's nothing to undo.",
                 ));
             }
+            self.check_existing_head_locks(&expected)?;
+            self.check_untracked_collisions(&target.oid)?;
             if let Some(branch_ref) = target.branch.as_deref() {
                 if self.ref_oid(branch_ref.to_owned()).as_deref() != Some(target.oid.as_str()) {
                     return Err(GitCraftError::message(
@@ -407,6 +420,60 @@ impl RepoSession {
                 git_cli::mutate(&self.path, &["checkout", "--detach", &oid, "--"])
             }
         })
+    }
+
+    /// Reset can change the index/worktree before discovering a ref lock. Refuse
+    /// locks that already exist before starting. Git still acquires its own locks;
+    /// this is not an atomic transaction with unrelated external Git processes.
+    fn check_existing_head_locks(&self, expected: &HeadPosition) -> Result<(), GitCraftError> {
+        let branch_lock = expected
+            .branch
+            .as_ref()
+            .map(|branch| format!("{branch}.lock"));
+        let mut names = vec!["HEAD.lock", "index.lock"];
+        if let Some(ref lock) = branch_lock {
+            names.push(lock);
+        }
+        for lock in self.git_paths(&names)? {
+            if lock.try_exists()? {
+                return Err(GitCraftError::message(
+                    "Another Git operation has locked this checkout. Retry undo or redo when it finishes.",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Git may overwrite ignored files during checkout or reset --keep. Check all
+    /// untracked paths (without ignore exclusions), including file/directory collisions.
+    /// Tracked-file protection remains Git's responsibility.
+    fn check_untracked_collisions(&self, target: &str) -> Result<(), GitCraftError> {
+        let local = git_cli::run(&self.path, &["ls-files", "--others", "-z"])?;
+        if local.is_empty() {
+            return Ok(());
+        }
+        let tree = git_cli::run(&self.path, &["ls-tree", "-r", "--name-only", "-z", target])?;
+        let tracked: std::collections::HashSet<_> =
+            tree.split('\0').filter(|p| !p.is_empty()).collect();
+        let mut directories = std::collections::HashSet::new();
+        for path in &tracked {
+            for (index, _) in path.match_indices('/') {
+                directories.insert(&path[..index]);
+            }
+        }
+        for path in local.split('\0').filter(|p| !p.is_empty()) {
+            let collision = tracked.contains(path)
+                || directories.contains(path)
+                || path
+                    .match_indices('/')
+                    .any(|(index, _)| tracked.contains(&path[..index]));
+            if collision {
+                return Err(GitCraftError::message(format!(
+                    "Move or stash the untracked or ignored path '{path}' first: this would overwrite it."
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Resolves `full_ref` (e.g. `refs/heads/main` or `refs/tags/v1.0`) to its direct object OID,
