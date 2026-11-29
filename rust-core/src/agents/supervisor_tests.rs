@@ -1,0 +1,856 @@
+//! Tests for the supervisor, using a fake adapter and small shell scripts as agents.
+
+use std::{
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+
+use super::{
+    adapters::{Adapter, AdapterRegistry, BuiltinAdapters, CommandSpec, Finished, LineEvent},
+    quick::test_support::{wait_until_gone, write_script},
+    AgentAdapter, AgentError, AgentSupervisor, AgentTaskKind, EnvSource, EnvVar, RunEventKind,
+    RunRequest, RunSnapshot, RunState, SupervisorLimits,
+};
+
+/// An agent whose command is the script named in the request, and whose output follows a
+/// simple format: `ACTIVITY: text`, `MODEL: name`, `TOKENS: in out`, and `RESULT: text`.
+struct FakeAdapter;
+
+impl Adapter for FakeAdapter {
+    fn build_command(&self, request: &RunRequest, _work_dir: &Path) -> Result<CommandSpec, String> {
+        if request.prompt == "PANIC" {
+            panic!("a bug in the adapter");
+        }
+        if request.prompt == "BUILD-ERROR" {
+            return Err("The command could not be built.".to_owned());
+        }
+        Ok(CommandSpec {
+            program: PathBuf::from(request.binary_path.clone().unwrap()),
+            args: vec![OsString::from(&request.prompt)],
+            stdin: request.stdin_text.clone().into_bytes(),
+            files: vec![],
+        })
+    }
+
+    fn parse_line(&self, line: &str) -> Vec<LineEvent> {
+        if let Some(text) = line.strip_prefix("ACTIVITY: ") {
+            return vec![LineEvent::Activity(text.to_owned())];
+        }
+        if let Some(name) = line.strip_prefix("MODEL: ") {
+            return vec![LineEvent::Model(name.to_owned())];
+        }
+        if let Some(numbers) = line.strip_prefix("TOKENS: ") {
+            let mut parts = numbers.split(' ').filter_map(|n| n.parse::<u64>().ok());
+            return vec![LineEvent::Usage {
+                input_tokens: parts.next(),
+                output_tokens: parts.next(),
+            }];
+        }
+        Vec::new()
+    }
+
+    fn finish(
+        &self,
+        _exit_code: Option<i32>,
+        stdout: &str,
+        _work_dir: &Path,
+    ) -> Result<Finished, String> {
+        let result: Vec<&str> = stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix("RESULT: "))
+            .collect();
+        if result.is_empty() {
+            let said = stdout.lines().next().unwrap_or("nothing");
+            return Err(format!("The fake agent said: {said}"));
+        }
+        Ok(Finished {
+            result_text: result.join("\n"),
+            ..Finished::default()
+        })
+    }
+}
+
+struct FakeRegistry;
+
+impl AdapterRegistry for FakeRegistry {
+    fn get(&self, _adapter: AgentAdapter) -> Option<Arc<dyn Adapter>> {
+        Some(Arc::new(FakeAdapter))
+    }
+}
+
+fn env_source() -> EnvSource {
+    EnvSource {
+        app_env: vec![
+            (OsString::from("HOME"), OsString::from("/home/test")),
+            (
+                OsString::from("GITHUB_TOKEN"),
+                OsString::from("ghp_from_the_app"),
+            ),
+        ],
+        path: OsString::from("/usr/bin:/bin"),
+    }
+}
+
+fn fast_limits() -> SupervisorLimits {
+    SupervisorLimits {
+        term_grace: Duration::from_millis(300),
+        ..SupervisorLimits::default()
+    }
+}
+
+fn supervisor(max: u32) -> AgentSupervisor {
+    supervisor_with(max, fast_limits())
+}
+
+fn supervisor_with(max: u32, limits: SupervisorLimits) -> AgentSupervisor {
+    AgentSupervisor::with_parts(max, Arc::new(FakeRegistry), env_source(), limits)
+}
+
+fn request(script: &Path, prompt: &str) -> RunRequest {
+    RunRequest {
+        adapter: AgentAdapter::ClaudeCode,
+        task: AgentTaskKind::CommitMessage,
+        binary_path: Some(script.to_string_lossy().into_owned()),
+        model: None,
+        effort: None,
+        prompt: prompt.to_owned(),
+        stdin_text: String::new(),
+        profile_env: vec![],
+        secret_env: vec![],
+        timeout_secs: 30,
+    }
+}
+
+fn var(name: &str, value: &str) -> EnvVar {
+    EnvVar {
+        name: name.into(),
+        value: value.into(),
+    }
+}
+
+fn wait_for_state(
+    supervisor: &AgentSupervisor,
+    id: &str,
+    done: impl Fn(&RunSnapshot) -> bool,
+) -> RunSnapshot {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let snapshot = supervisor.snapshot(id).expect("the run is known");
+        if done(&snapshot) {
+            return snapshot;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "run {id} was still {:?}",
+            snapshot.state
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_finished(supervisor: &AgentSupervisor, id: &str) -> RunSnapshot {
+    wait_for_state(supervisor, id, |s| s.state.is_finished())
+}
+
+fn wait_running(supervisor: &AgentSupervisor, id: &str) -> RunSnapshot {
+    wait_for_state(supervisor, id, |s| s.state != RunState::Queued)
+}
+
+fn read_pid(path: &Path) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(text) = fs::read_to_string(path) {
+            if let Ok(pid) = text.trim().parse() {
+                return pid;
+            }
+        }
+        assert!(Instant::now() < deadline, "no process id in {path:?}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_successful_run_reports_its_result_activity_and_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(
+        dir.path(),
+        "agent",
+        "echo 'ACTIVITY: Reading a.txt'\necho 'MODEL: fake-1'\necho 'TOKENS: 12 34'\necho 'RESULT: done'",
+    );
+    let supervisor = supervisor(2);
+    let id = supervisor.start_run(request(&script, "go")).unwrap();
+    let snapshot = wait_finished(&supervisor, &id);
+
+    assert_eq!(snapshot.state, RunState::Succeeded);
+    assert_eq!(snapshot.result_text.as_deref(), Some("done"));
+    assert_eq!(snapshot.model_used.as_deref(), Some("fake-1"));
+    assert_eq!(snapshot.input_tokens, Some(12));
+    assert_eq!(snapshot.output_tokens, Some(34));
+    assert_eq!(snapshot.error, None);
+    assert!(snapshot.started_at_ms.is_some() && snapshot.finished_at_ms.is_some());
+    assert_eq!(snapshot.queue_position, None);
+
+    let events = supervisor.poll_events(&id, 0);
+    let numbers: Vec<u64> = events.iter().map(|e| e.seq).collect();
+    assert_eq!(numbers, (1..=events.len() as u64).collect::<Vec<_>>());
+    let texts: Vec<(RunEventKind, &str)> =
+        events.iter().map(|e| (e.kind, e.text.as_str())).collect();
+    assert_eq!(texts[0], (RunEventKind::State, "Queued"));
+    assert_eq!(texts[1], (RunEventKind::State, "Running"));
+    assert!(texts.contains(&(RunEventKind::Activity, "Reading a.txt")));
+    assert!(texts.iter().any(|(kind, _)| *kind == RunEventKind::Usage));
+    assert_eq!(*texts.last().unwrap(), (RunEventKind::State, "Succeeded"));
+}
+
+#[test]
+fn polling_returns_only_events_after_the_number_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(dir.path(), "agent", "echo 'RESULT: ok'");
+    let supervisor = supervisor(1);
+    let id = supervisor.start_run(request(&script, "go")).unwrap();
+    wait_finished(&supervisor, &id);
+
+    let all = supervisor.poll_events(&id, 0);
+    assert!(all.len() >= 3);
+    let after_two = supervisor.poll_events(&id, 2);
+    assert_eq!(after_two, all[2..]);
+    assert!(supervisor.poll_events(&id, all.len() as u64).is_empty());
+    assert!(supervisor.poll_events(&id, u64::MAX).is_empty());
+    assert!(supervisor.poll_events("no-such-run", 0).is_empty());
+    assert!(supervisor.snapshot("no-such-run").is_none());
+}
+
+#[test]
+fn the_prompt_and_a_large_input_reach_the_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(dir.path(), "agent", "echo \"RESULT: $1 $(wc -c)\"");
+    let supervisor = supervisor(1);
+    let mut r = request(&script, "hello");
+    // Larger than a pipe holds, so the input must be written while the output is read.
+    r.stdin_text = "x".repeat(1_500_000);
+    let id = supervisor.start_run(r).unwrap();
+    let snapshot = wait_finished(&supervisor, &id);
+    assert_eq!(snapshot.result_text.as_deref(), Some("hello 1500000"));
+}
+
+#[test]
+fn an_agent_that_exits_early_without_reading_its_input_does_not_hang_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(dir.path(), "agent", "echo 'RESULT: early'");
+    let supervisor = supervisor(1);
+    let mut r = request(&script, "go");
+    r.stdin_text = "x".repeat(1_900_000);
+    let id = supervisor.start_run(r).unwrap();
+    let started = Instant::now();
+    let snapshot = wait_finished(&supervisor, &id);
+    assert_eq!(snapshot.state, RunState::Succeeded);
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn a_failing_agent_fails_the_run_and_its_error_output_is_redacted() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(
+        dir.path(),
+        "agent",
+        "echo 'sk-secret-123 rejected' >&2\necho 'bad request'\nexit 3",
+    );
+    let supervisor = supervisor(1);
+    let mut r = request(&script, "go");
+    r.secret_env = vec![var("ANTHROPIC_API_KEY", "sk-secret-123")];
+    let id = supervisor.start_run(r).unwrap();
+    let snapshot = wait_finished(&supervisor, &id);
+
+    assert_eq!(snapshot.state, RunState::Failed);
+    assert_eq!(
+        snapshot.error.as_deref(),
+        Some("The fake agent said: bad request")
+    );
+    assert_eq!(snapshot.stderr_tail.as_deref(), Some("*** rejected"));
+    assert_eq!(snapshot.result_text, None);
+    let last = supervisor.poll_events(&id, 0).pop().unwrap();
+    assert_eq!(last.kind, RunEventKind::State);
+    assert!(last.text.starts_with("Failed"));
+}
+
+#[test]
+fn a_zero_exit_is_not_enough_when_the_adapter_finds_no_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(dir.path(), "agent", "echo 'nothing useful'");
+    let supervisor = supervisor(1);
+    let id = supervisor.start_run(request(&script, "go")).unwrap();
+    let snapshot = wait_finished(&supervisor, &id);
+    assert_eq!(snapshot.state, RunState::Failed);
+    assert!(snapshot.error.unwrap().contains("nothing useful"));
+}
+
+#[test]
+fn a_nonzero_exit_fails_the_run_even_if_a_result_was_printed() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(dir.path(), "agent", "echo 'RESULT: partial'\nexit 1");
+    let supervisor = supervisor(1);
+    let id = supervisor.start_run(request(&script, "go")).unwrap();
+    let snapshot = wait_finished(&supervisor, &id);
+    assert_eq!(snapshot.state, RunState::Failed);
+    assert_eq!(snapshot.result_text, None);
+    assert!(snapshot.error.unwrap().contains("stopped with an error"));
+}
+
+#[test]
+fn a_run_that_takes_too_long_is_timed_out_with_everything_it_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("helper.pid");
+    let script = write_script(
+        dir.path(),
+        "agent",
+        &format!("sleep 60 &\necho $! > {}\nsleep 60", pid_file.display()),
+    );
+    let supervisor = supervisor(1);
+    let mut r = request(&script, "go");
+    r.timeout_secs = 1;
+    let started = Instant::now();
+    let id = supervisor.start_run(r).unwrap();
+    let snapshot = wait_finished(&supervisor, &id);
+
+    assert_eq!(snapshot.state, RunState::TimedOut);
+    assert!(snapshot.error.is_some());
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        wait_until_gone(read_pid(&pid_file), 3),
+        "the helper was left running"
+    );
+}
+
+#[test]
+fn a_run_that_ignores_the_request_to_end_is_killed_after_the_grace_period() {
+    let dir = tempfile::tempdir().unwrap();
+    // Ignoring the signal is inherited by the program it starts, so only killing stops it.
+    let script = write_script(dir.path(), "agent", "trap '' TERM\nsleep 30");
+    let supervisor = supervisor(1);
+    let mut r = request(&script, "go");
+    r.timeout_secs = 1;
+    let started = Instant::now();
+    let id = supervisor.start_run(r).unwrap();
+    let snapshot = wait_finished(&supervisor, &id);
+    assert_eq!(snapshot.state, RunState::TimedOut);
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_run_that_leaves_its_process_group_is_still_stopped() {
+    if std::process::Command::new("perl")
+        .arg("-e")
+        .arg("1")
+        .status()
+        .is_err()
+    {
+        return; // needs perl to move the program to another process group
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(
+        dir.path(),
+        "agent",
+        "exec perl -e 'setpgrp(0, getpgrp(getppid())); exec \"sleep\", \"20\"'",
+    );
+    let supervisor = supervisor(1);
+    let mut r = request(&script, "go");
+    r.timeout_secs = 1;
+    let started = Instant::now();
+    let id = supervisor.start_run(r).unwrap();
+    let snapshot = wait_finished(&supervisor, &id);
+    assert_eq!(snapshot.state, RunState::TimedOut);
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn cancelling_a_running_run_stops_it_and_what_it_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("helper.pid");
+    let script = write_script(
+        dir.path(),
+        "agent",
+        &format!("sleep 60 &\necho $! > {}\nsleep 60", pid_file.display()),
+    );
+    let supervisor = supervisor(1);
+    let id = supervisor.start_run(request(&script, "go")).unwrap();
+    let helper = read_pid(&pid_file);
+    assert_eq!(supervisor.snapshot(&id).unwrap().state, RunState::Running);
+
+    let started = Instant::now();
+    supervisor.cancel(&id);
+    let snapshot = wait_finished(&supervisor, &id);
+    assert_eq!(snapshot.state, RunState::Cancelled);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(wait_until_gone(helper, 3), "the helper was left running");
+
+    // Cancelling again, or something unknown, does nothing.
+    supervisor.cancel(&id);
+    supervisor.cancel("no-such-run");
+    assert_eq!(supervisor.snapshot(&id).unwrap().state, RunState::Cancelled);
+}
+
+#[test]
+fn cancelling_a_queued_run_removes_it_without_starting_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let long = write_script(dir.path(), "long", "sleep 60");
+    let marker = dir.path().join("second-started");
+    let second = write_script(dir.path(), "second", &format!("touch {}", marker.display()));
+    let supervisor = supervisor(1);
+    let first_id = supervisor.start_run(request(&long, "go")).unwrap();
+    let second_id = supervisor.start_run(request(&second, "go")).unwrap();
+
+    let queued = supervisor.snapshot(&second_id).unwrap();
+    assert_eq!(queued.state, RunState::Queued);
+    assert_eq!(queued.queue_position, Some(1));
+
+    supervisor.cancel(&second_id);
+    let cancelled = supervisor.snapshot(&second_id).unwrap();
+    assert_eq!(cancelled.state, RunState::Cancelled);
+    assert_eq!(cancelled.queue_position, None);
+    assert_eq!(
+        supervisor.poll_events(&second_id, 0).last().unwrap().text,
+        "Cancelled"
+    );
+
+    supervisor.cancel(&first_id);
+    wait_finished(&supervisor, &first_id);
+    thread::sleep(Duration::from_millis(200));
+    assert!(!marker.exists(), "a cancelled run was started");
+}
+
+#[test]
+fn only_as_many_runs_as_the_limit_go_at_once_and_the_rest_wait_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let script = write_script(
+        dir.path(),
+        "agent",
+        &format!(
+            "echo \"start $1\" >> {0}\nsleep 0.4\necho \"end $1\" >> {0}\necho \"RESULT: $1\"",
+            log.display()
+        ),
+    );
+    let supervisor = supervisor(2);
+    let ids: Vec<String> = (1..=5)
+        .map(|n| {
+            supervisor
+                .start_run(request(&script, &n.to_string()))
+                .unwrap()
+        })
+        .collect();
+
+    // Right after starting them, the third to fifth wait, in the order they were given.
+    for (index, expected) in [(2, 1), (3, 2), (4, 3)] {
+        let snapshot = supervisor.snapshot(&ids[index]).unwrap();
+        assert_eq!(snapshot.state, RunState::Queued, "run {index}");
+        assert_eq!(snapshot.queue_position, Some(expected));
+    }
+    for id in &ids {
+        assert_eq!(wait_finished(&supervisor, id).state, RunState::Succeeded);
+    }
+
+    let log = fs::read_to_string(&log).unwrap();
+    let (mut going, mut most) = (0i32, 0i32);
+    let mut start_order = Vec::new();
+    for line in log.lines() {
+        if let Some(n) = line.strip_prefix("start ") {
+            going += 1;
+            most = most.max(going);
+            start_order.push(n.to_owned());
+        } else {
+            going -= 1;
+        }
+    }
+    assert_eq!(most, 2, "{log}");
+    assert_eq!(start_order.len(), 5);
+    // The two that started first were the first two given. Runs that start together may log
+    // in either order, so the order of the rest is checked with a limit of one, below.
+    let mut first_two = start_order[..2].to_vec();
+    first_two.sort();
+    assert_eq!(first_two, ["1", "2"]);
+}
+
+#[test]
+fn with_a_limit_of_one_runs_go_one_after_another_in_the_order_they_were_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let script = write_script(
+        dir.path(),
+        "agent",
+        &format!(
+            "echo \"start $1\" >> {0}\nsleep 0.1\necho \"end $1\" >> {0}\necho \"RESULT: $1\"",
+            log.display()
+        ),
+    );
+    let supervisor = supervisor(1);
+    let ids: Vec<String> = (1..=5)
+        .map(|n| {
+            supervisor
+                .start_run(request(&script, &n.to_string()))
+                .unwrap()
+        })
+        .collect();
+    for id in &ids {
+        assert_eq!(wait_finished(&supervisor, id).state, RunState::Succeeded);
+    }
+    let lines: Vec<String> = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let expected: Vec<String> = (1..=5)
+        .flat_map(|n| [format!("start {n}"), format!("end {n}")])
+        .collect();
+    assert_eq!(lines, expected);
+}
+
+#[test]
+fn a_run_cancelled_just_as_it_leaves_the_queue_is_still_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("started");
+    let script = write_script(
+        dir.path(),
+        "agent",
+        &format!("touch {}\nsleep 60", marker.display()),
+    );
+    // Cancelling straight after starting meets the run at every point between the queue and
+    // the process, which no single check can be sure to hit. None may leave it running.
+    for _ in 0..30 {
+        let supervisor = supervisor(1);
+        let id = supervisor.start_run(request(&script, "go")).unwrap();
+        supervisor.cancel(&id);
+        let snapshot = wait_finished(&supervisor, &id);
+        assert_eq!(snapshot.state, RunState::Cancelled);
+    }
+}
+
+#[test]
+fn raising_the_limit_starts_runs_that_were_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(dir.path(), "agent", "sleep 60");
+    let supervisor = supervisor(1);
+    let ids: Vec<String> = (0..3)
+        .map(|_| supervisor.start_run(request(&script, "go")).unwrap())
+        .collect();
+    assert_eq!(
+        supervisor.snapshot(&ids[1]).unwrap().state,
+        RunState::Queued
+    );
+
+    supervisor.set_max_concurrent(3);
+    for id in &ids {
+        assert_eq!(wait_running(&supervisor, id).state, RunState::Running);
+    }
+    // Lowering it does not stop runs that are going.
+    supervisor.set_max_concurrent(1);
+    assert!(ids
+        .iter()
+        .all(|id| supervisor.snapshot(id).unwrap().state == RunState::Running));
+    for id in &ids {
+        supervisor.cancel(id);
+    }
+}
+
+#[test]
+fn the_limit_is_kept_between_one_and_eight() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(dir.path(), "agent", "sleep 60");
+    let supervisor = supervisor(0);
+    let ids: Vec<String> = (0..2)
+        .map(|_| supervisor.start_run(request(&script, "go")).unwrap())
+        .collect();
+    assert_eq!(wait_running(&supervisor, &ids[0]).state, RunState::Running);
+    assert_eq!(
+        supervisor.snapshot(&ids[1]).unwrap().state,
+        RunState::Queued
+    );
+    supervisor.set_max_concurrent(1000);
+    for id in &ids {
+        assert_eq!(wait_running(&supervisor, id).state, RunState::Running);
+    }
+}
+
+#[test]
+fn output_over_the_limit_fails_the_run_and_stops_the_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("agent.pid");
+    let script = write_script(
+        dir.path(),
+        "agent",
+        &format!(
+            "echo $$ > {}\nhead -c 400000 /dev/zero | tr '\\0' x\nsleep 60",
+            pid_file.display()
+        ),
+    );
+    let supervisor = supervisor_with(
+        1,
+        SupervisorLimits {
+            stdout_cap: 100_000,
+            ..fast_limits()
+        },
+    );
+    let started = Instant::now();
+    let id = supervisor.start_run(request(&script, "go")).unwrap();
+    let snapshot = wait_finished(&supervisor, &id);
+    assert_eq!(snapshot.state, RunState::Failed);
+    assert!(snapshot.error.unwrap().contains("too much output"));
+    assert!(started.elapsed() < Duration::from_secs(8));
+    assert!(wait_until_gone(read_pid(&pid_file), 3));
+}
+
+#[test]
+fn events_are_limited_but_state_changes_are_always_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(
+        dir.path(),
+        "agent",
+        "i=0\nwhile [ $i -lt 100 ]; do echo \"ACTIVITY: step $i\"; i=$((i+1)); done\necho 'RESULT: ok'",
+    );
+    let supervisor = supervisor_with(
+        1,
+        SupervisorLimits {
+            max_events_per_run: 10,
+            ..fast_limits()
+        },
+    );
+    let id = supervisor.start_run(request(&script, "go")).unwrap();
+    wait_finished(&supervisor, &id);
+    let events = supervisor.poll_events(&id, 0);
+    assert!(events.len() < 20, "{} events", events.len());
+    assert!(events
+        .iter()
+        .any(|e| e.kind == RunEventKind::Warning && e.text.contains("not recorded")));
+    let last = events.last().unwrap();
+    assert_eq!(
+        (last.kind, last.text.as_str()),
+        (RunEventKind::State, "Succeeded")
+    );
+    let numbers: Vec<u64> = events.iter().map(|e| e.seq).collect();
+    assert_eq!(numbers, (1..=events.len() as u64).collect::<Vec<_>>());
+}
+
+#[test]
+fn only_the_newest_finished_runs_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(dir.path(), "agent", "echo 'RESULT: ok'");
+    let supervisor = supervisor_with(
+        1,
+        SupervisorLimits {
+            max_retained_runs: 3,
+            ..fast_limits()
+        },
+    );
+    let mut ids = Vec::new();
+    for _ in 0..6 {
+        let id = supervisor.start_run(request(&script, "go")).unwrap();
+        wait_finished(&supervisor, &id);
+        ids.push(id);
+    }
+    let kept: Vec<String> = supervisor
+        .list_runs()
+        .into_iter()
+        .map(|s| s.run_id)
+        .collect();
+    assert_eq!(kept, ids[3..]);
+    assert!(supervisor.snapshot(&ids[0]).is_none());
+}
+
+#[test]
+fn a_bug_in_an_adapter_fails_only_that_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(dir.path(), "agent", "echo 'RESULT: fine'");
+    let supervisor = supervisor(1);
+    let broken = supervisor.start_run(request(&script, "PANIC")).unwrap();
+    let snapshot = wait_finished(&supervisor, &broken);
+    assert_eq!(snapshot.state, RunState::Failed);
+    assert!(snapshot.error.unwrap().contains("internal error"));
+
+    // The limit is one, so this only runs if the broken run gave its place back.
+    let next = supervisor.start_run(request(&script, "go")).unwrap();
+    assert_eq!(wait_finished(&supervisor, &next).state, RunState::Succeeded);
+}
+
+#[test]
+fn an_adapter_that_cannot_build_the_command_fails_the_run_with_its_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(dir.path(), "agent", "true");
+    let supervisor = supervisor(1);
+    let id = supervisor
+        .start_run(request(&script, "BUILD-ERROR"))
+        .unwrap();
+    let snapshot = wait_finished(&supervisor, &id);
+    assert_eq!(snapshot.state, RunState::Failed);
+    assert_eq!(
+        snapshot.error.as_deref(),
+        Some("The command could not be built.")
+    );
+}
+
+#[test]
+fn an_agent_without_an_adapter_fails_clearly() {
+    let supervisor =
+        AgentSupervisor::with_parts(1, Arc::new(BuiltinAdapters), env_source(), fast_limits());
+    let mut r = request(Path::new("/bin/true"), "go");
+    r.binary_path = None;
+    let id = supervisor.start_run(r).unwrap();
+    let snapshot = wait_finished(&supervisor, &id);
+    assert_eq!(snapshot.state, RunState::Failed);
+    assert!(snapshot
+        .error
+        .unwrap()
+        .contains("Claude Code is not supported yet"));
+}
+
+#[test]
+fn an_invalid_request_is_refused_at_once_and_leaves_nothing_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(dir.path(), "agent", "true");
+    let supervisor = supervisor(1);
+    let mut empty = request(&script, "go");
+    empty.prompt = " ".into();
+    assert_eq!(
+        supervisor.start_run(empty).unwrap_err(),
+        AgentError::EmptyPrompt
+    );
+    let mut bad_env = request(&script, "go");
+    bad_env.profile_env = vec![var("GITHUB_TOKEN", "x")];
+    assert!(matches!(
+        supervisor.start_run(bad_env).unwrap_err(),
+        AgentError::EnvVarNotAllowed(_)
+    ));
+    assert!(supervisor.list_runs().is_empty());
+}
+
+#[test]
+fn secrets_reach_the_agent_but_never_the_results_and_the_apps_tokens_never_do() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(
+        dir.path(),
+        "agent",
+        "echo \"ACTIVITY: key is $ANTHROPIC_API_KEY\"\necho \"RESULT: $ANTHROPIC_API_KEY $ANTHROPIC_BASE_URL tokens=$(env | grep -c GITHUB_TOKEN)\"",
+    );
+    let supervisor = supervisor(1);
+    let mut r = request(&script, "go");
+    r.secret_env = vec![var("ANTHROPIC_API_KEY", "sk-secret-value-1")];
+    r.profile_env = vec![var("ANTHROPIC_BASE_URL", "https://gateway.example")];
+    let id = supervisor.start_run(r).unwrap();
+    let snapshot = wait_finished(&supervisor, &id);
+
+    assert_eq!(
+        snapshot.result_text.as_deref(),
+        Some("*** https://gateway.example tokens=0")
+    );
+    let everything = format!("{:?} {:?}", snapshot, supervisor.poll_events(&id, 0));
+    assert!(!everything.contains("sk-secret-value-1"), "{everything}");
+    assert!(!everything.contains("ghp_from_the_app"));
+    assert!(supervisor
+        .poll_events(&id, 0)
+        .iter()
+        .any(|e| e.kind == RunEventKind::Activity && e.text == "key is ***"));
+}
+
+#[test]
+fn the_programs_folder_is_first_on_path_and_the_agent_runs_in_its_own_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("tools/bin");
+    let script = write_script(&bin, "agent", "echo \"RESULT: $PATH|$(pwd -P)\"");
+    let supervisor = supervisor(1);
+    let id = supervisor.start_run(request(&script, "go")).unwrap();
+    let snapshot = wait_finished(&supervisor, &id);
+    let result = snapshot.result_text.unwrap();
+    let (path, work) = result.split_once('|').unwrap();
+    assert!(path.starts_with(&format!("{}:", bin.display())), "{path}");
+    assert!(path.ends_with("/usr/bin:/bin"));
+    assert!(
+        !Path::new(work).starts_with(dir.path()),
+        "ran inside {work}"
+    );
+    // The folder was only for this run.
+    assert!(!Path::new(work).exists());
+}
+
+#[test]
+fn shutdown_stops_every_run_and_refuses_new_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("helper.pid");
+    let script = write_script(
+        dir.path(),
+        "agent",
+        &format!("sleep 60 &\necho $! > {}\nsleep 60", pid_file.display()),
+    );
+    let supervisor = supervisor(1);
+    let running = supervisor.start_run(request(&script, "go")).unwrap();
+    let waiting = supervisor.start_run(request(&script, "go")).unwrap();
+    let helper = read_pid(&pid_file);
+
+    let started = Instant::now();
+    supervisor.shutdown();
+    assert!(started.elapsed() < Duration::from_secs(8));
+    assert_eq!(
+        supervisor.snapshot(&running).unwrap().state,
+        RunState::Cancelled
+    );
+    assert_eq!(
+        supervisor.snapshot(&waiting).unwrap().state,
+        RunState::Cancelled
+    );
+    assert!(wait_until_gone(helper, 3), "the helper was left running");
+    assert_eq!(
+        supervisor.start_run(request(&script, "go")).unwrap_err(),
+        AgentError::ShuttingDown
+    );
+    // A second shutdown is harmless.
+    supervisor.shutdown();
+}
+
+#[test]
+fn dropping_the_supervisor_stops_its_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("helper.pid");
+    let script = write_script(
+        dir.path(),
+        "agent",
+        &format!("sleep 60 &\necho $! > {}\nsleep 60", pid_file.display()),
+    );
+    let helper = {
+        let supervisor = supervisor(1);
+        supervisor.start_run(request(&script, "go")).unwrap();
+        read_pid(&pid_file)
+    };
+    assert!(
+        wait_until_gone(helper, 5),
+        "the helper outlived the supervisor"
+    );
+}
+
+#[test]
+fn debug_output_shows_counts_and_never_the_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(dir.path(), "agent", "echo 'RESULT: sk-secret-value-2'");
+    let supervisor = supervisor(1);
+    let mut r = request(&script, "go");
+    r.stdin_text = "private diff".into();
+    let id = supervisor.start_run(r).unwrap();
+    wait_finished(&supervisor, &id);
+    let printed = format!("{supervisor:?} {:?}", env_source());
+    assert!(printed.contains("runs"));
+    assert!(!printed.contains("sk-secret-value-2"));
+    assert!(!printed.contains("private diff"));
+    assert!(!printed.contains("ghp_from_the_app"), "{printed}");
+}

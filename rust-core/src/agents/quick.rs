@@ -81,48 +81,79 @@ struct Captured {
 /// stop. A stopped reader ends within about this long.
 const READ_POLL_MS: i32 = 50;
 
-/// Reads `pipe` on its own thread until it closes or `stop` is set, keeping at most
-/// `OUTPUT_CAP` bytes and dropping the rest so a chatty command cannot block on a full pipe.
+/// Why [`read_pipe`] returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PipeEnd {
+    /// The other end closed, so everything that was written has been read.
+    Closed,
+    /// The reader was told to stop first. Something may still be written to the pipe, and a
+    /// line that was being written may be cut in two.
+    Stopped,
+}
+
+/// Reads `pipe` until it closes or `stop` is set, passing each chunk to `on_chunk`.
 ///
 /// A helper that escapes the command's process group can keep the pipe open after the command
 /// is gone, so a plain blocking read could wait forever and leave a thread (and a file
-/// descriptor) behind on every call. This waits for output with a short timeout instead, so
-/// the thread can always be stopped and joined.
+/// descriptor) behind. This waits for output with a short timeout instead, so a reader can
+/// always be stopped.
+pub(crate) fn read_pipe<R: Read + AsRawFd>(
+    pipe: &mut R,
+    stop: &AtomicBool,
+    mut on_chunk: impl FnMut(&[u8]),
+) -> PipeEnd {
+    let fd = pipe.as_raw_fd();
+    let mut chunk = [0u8; 8192];
+    while !stop.load(Ordering::Acquire) {
+        let mut poll_fd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `poll_fd` is a valid `pollfd` that lives for the whole call, and the count
+        // of 1 matches it.
+        let ready = unsafe { libc::poll(&mut poll_fd, 1, READ_POLL_MS) };
+        if ready < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return PipeEnd::Closed;
+        }
+        if ready == 0 {
+            continue;
+        }
+        // Something is readable, or the other end closed, which reads as zero bytes.
+        match pipe.read(&mut chunk) {
+            Ok(0) | Err(_) => return PipeEnd::Closed,
+            Ok(n) => on_chunk(&chunk[..n]),
+        }
+    }
+    PipeEnd::Stopped
+}
+
+/// Cuts `bytes` back to the end of its last complete line. Used when a reader was stopped
+/// before the pipe closed: the unfinished line at the end may hold the start of a secret, and
+/// the part that was read could not be recognised and removed.
+pub(crate) fn drop_unfinished_line(bytes: &mut Vec<u8>) {
+    let keep = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    bytes.truncate(keep);
+}
+
+/// Reads `pipe` on its own thread, keeping at most `OUTPUT_CAP` bytes and dropping the rest.
 fn spawn_reader<R: Read + AsRawFd + Send + 'static>(
     mut pipe: R,
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<Captured> {
     thread::spawn(move || {
-        let fd = pipe.as_raw_fd();
         let mut kept = Captured::default();
-        let mut chunk = [0u8; 8192];
-        while !stop.load(Ordering::Acquire) {
-            let mut poll_fd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: `poll_fd` is a valid `pollfd` that lives for the whole call, and the
-            // count of 1 matches it.
-            let ready = unsafe { libc::poll(&mut poll_fd, 1, READ_POLL_MS) };
-            if ready < 0 {
-                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                break;
-            }
-            if ready == 0 {
-                continue;
-            }
-            // Something is readable, or the other end closed, which reads as zero bytes.
-            match pipe.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let room = OUTPUT_CAP.saturating_sub(kept.bytes.len());
-                    kept.bytes.extend_from_slice(&chunk[..n.min(room)]);
-                    kept.truncated |= n > room;
-                }
-            }
+        let end = read_pipe(&mut pipe, &stop, |chunk| {
+            let room = OUTPUT_CAP.saturating_sub(kept.bytes.len());
+            kept.bytes
+                .extend_from_slice(&chunk[..chunk.len().min(room)]);
+            kept.truncated |= chunk.len() > room;
+        });
+        if end == PipeEnd::Stopped {
+            drop_unfinished_line(&mut kept.bytes);
         }
         kept
     })
@@ -160,7 +191,7 @@ const BUSY_WAIT: Duration = Duration::from_millis(25);
 /// another thread forks while the file is being written, because the child holds a copy of the
 /// open file until it starts its own program. Either way it passes within a moment, so a short
 /// wait and another try is the right answer, not an error shown to the user.
-fn spawn_retrying(command: &mut Command) -> io::Result<Child> {
+pub(crate) fn spawn_retrying(command: &mut Command) -> io::Result<Child> {
     let mut retries = 0;
     loop {
         match command.spawn() {
@@ -173,13 +204,18 @@ fn spawn_retrying(command: &mut Command) -> io::Result<Child> {
     }
 }
 
-/// Signals every process in the group led by `leader`.
-fn kill_group(leader: u32) {
+/// Sends `signal` to every process in the group led by `leader`.
+pub(crate) fn signal_group(leader: u32, signal: libc::c_int) {
     // SAFETY: killpg only sends a signal. The group was created by this module, and a stale
     // id at worst reports an error that is ignored.
     unsafe {
-        libc::killpg(leader as libc::pid_t, libc::SIGKILL);
+        libc::killpg(leader as libc::pid_t, signal);
     }
+}
+
+/// Ends every process in the group led by `leader`, without giving them time to clean up.
+pub(crate) fn kill_group(leader: u32) {
+    signal_group(leader, libc::SIGKILL);
 }
 
 /// Ends a command that is still running, and everything it started, and collects it.
@@ -498,10 +534,10 @@ mod tests {
         let (reader, mut writer) = std::io::pipe().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let handle = spawn_reader(reader, Arc::clone(&stop));
-        writer.write_all(b"partial output").unwrap();
+        writer.write_all(b"partial output\n").unwrap();
         thread::sleep(Duration::from_millis(200));
         stop.store(true, Ordering::Release);
-        assert_eq!(handle.join().unwrap().bytes, b"partial output");
+        assert_eq!(handle.join().unwrap().bytes, b"partial output\n");
     }
 
     #[test]
@@ -661,6 +697,34 @@ mod tests {
             "waited {:?} for a command that had left its group",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn the_unfinished_line_is_dropped_when_a_reader_is_stopped_before_the_pipe_closes() {
+        use std::io::Write;
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = spawn_reader(reader, Arc::clone(&stop));
+        // A whole line, then the start of a secret that is still being written.
+        writer.write_all(b"complete line\nsecr").unwrap();
+        thread::sleep(Duration::from_millis(200));
+        stop.store(true, Ordering::Release);
+        assert_eq!(handle.join().unwrap().bytes, b"complete line\n");
+    }
+
+    #[test]
+    fn dropping_the_unfinished_line_keeps_whole_lines_only() {
+        for (input, kept) in [
+            ("a\nb\nc", "a\nb\n"),
+            ("a\nb\n", "a\nb\n"),
+            ("no newline at all", ""),
+            ("", ""),
+            ("\n", "\n"),
+        ] {
+            let mut bytes = input.as_bytes().to_vec();
+            drop_unfinished_line(&mut bytes);
+            assert_eq!(bytes, kept.as_bytes(), "{input:?}");
+        }
     }
 
     #[test]

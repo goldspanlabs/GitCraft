@@ -225,11 +225,14 @@ Checked on this machine (Claude Code 2.1.332, a Linux sandbox that is already si
 ### Behavior
 
 - `start_run` validates the request (section 8), creates the run, and puts it in a FIFO queue. It returns the run id at once.
-- A fixed pool of worker threads (the concurrency cap, default 2, adjustable) takes runs from the queue. A run is `Queued` until a worker takes it, then `Running`, then one of `Succeeded`, `Failed`, `Cancelled`, or `TimedOut`.
+- The concurrency cap (default 2, kept between 1 and 8, adjustable with `set_max_concurrent`) decides how many runs go at once. Each run that starts gets its own thread, which ends with the run, so raising or lowering the cap needs no pool to resize. A run is `Queued` until it is dispatched, then `Running`, then one of `Succeeded`, `Failed`, `Cancelled`, or `TimedOut`. Lowering the cap does not stop runs that are going.
 - Every state change appends an event. Events are numbered from 1 per run. `poll_events(run_id, after_seq)` returns events with `seq > after_seq` in order, and an empty list if there are none. Unknown run ids return an empty list.
 - Finished runs stay in the table for the app session, so the UI can show their last result. A cap of 200 retained runs drops the oldest finished ones.
 - `cancel` on a queued run removes it and marks it `Cancelled`. On a running run it begins the stop sequence below. Cancelling a finished run does nothing.
-- `shutdown` cancels everything and waits up to 3 seconds for children to exit. Swift calls it when the app quits.
+- `shutdown` cancels everything, waits for the runs to end (each is stopped within about the 2-second grace period), and refuses new runs. Swift calls it when the app quits, and dropping the supervisor does the same.
+- A cancel that arrives after a run has left the queue but before it is marked running is not lost: any run that has not finished is asked to stop, and the runner checks the flag before starting anything. A test cancels immediately after starting, many times, to cover the gap.
+- A bug (panic) in an adapter fails that run with "An internal error stopped the run" and gives its place back. It does not stop other runs.
+- The adapter for an agent is found through an `AdapterRegistry`. Milestone 4 adds the Claude Code and Codex adapters. Until then the built-in registry has none, and a run for an agent with no adapter fails with "<name> is not supported yet." The tests use a fake adapter that follows a small output format (`ACTIVITY:`, `MODEL:`, `TOKENS:`, `RESULT:` lines).
 
 ### Running one process (`runner.rs`)
 
@@ -242,6 +245,15 @@ Checked on this machine (Claude Code 2.1.332, a Linux sandbox that is already si
 7. **Timeout:** the request's `timeout_secs` (default for commit messages: 90). On timeout, or on cancel, send `SIGTERM` to the process group, wait 2 seconds, then send `SIGKILL` to the group. Always `wait()` on the child so no zombie remains.
 8. When the child exits, the adapter extracts `result_text` from the collected output and a model name and token counts if present. A zero exit with no usable result fails the run with a message.
 9. Redact before storing or returning anything: replace every secret value (from `secret_env`) and every `profile_env` value whose name looks like a credential (ends in `_KEY`, `_TOKEN`, `_SECRET`, `_PASSWORD`, `_PASSPHRASE`, or `_PASS`, or contains `CREDENTIAL`, `AUTHORIZATION`, or `HEADER`) with `***` in `error`, `stderr_tail`, `result_text`, and events. Values shorter than 4 characters are not replaced, and multi-line values (such as custom request headers) are also replaced line by line and by the part after each colon.
+
+### What was built, and where it differs from the plan above
+
+- Writing to an agent's standard input happens on its own thread, with `SIGPIPE` blocked on that thread. A library loaded into a Mac app does not ignore `SIGPIPE` the way a Rust program does, so a write to an agent that has closed its input could otherwise end the whole app. A test has an agent that exits without reading 1.9 MB of input.
+- The stop sequence is `SIGTERM` to the process group, a wait of up to `term_grace` (2 seconds), then `SIGKILL` to the group and a direct kill of the program, because a program can leave its group. After a normal exit the group is also killed, to end anything the agent left running.
+- Standard output is read line by line while it arrives and passed to the adapter. Output over the cap (8 MiB by default) stops the run and fails it. Standard error keeps only its last 64 KiB. The snapshot keeps the last 8 KiB, redacted.
+- If a reader is stopped before its pipe closes (an agent left something running that still holds the pipe), the unfinished last line is dropped, because it could hold the start of a secret that can no longer be recognised and removed. The same applies to the short commands in `quick.rs`.
+- The limits (retained runs, events per run, output cap, grace periods) are in `SupervisorLimits`, so tests can shrink them.
+- Event text is redacted and cut to 500 characters. A run keeps at most 5,000 non-state events, then one warning that further activity is not recorded. State changes are always kept.
 
 ### Concurrency and safety details
 
@@ -431,7 +443,7 @@ Small pull requests, each leaving the project building and the existing tests pa
 | M0 | Spike | Section 12. Fixtures and findings recorded. | The answers are written into this document. |
 | M1 | Types and environment | `agents/types.rs`, `env.rs`, `error.rs`, request validation, and redaction. **Done** (no new dependencies). | Rust tests: environment, redaction, and validation (24 tests). fmt and clippy clean. |
 | M2 | Discovery and status | `quick.rs` (short commands with a time limit, in their own process group), `discovery.rs`, `status.rs`, `probe.rs`, the shared `augmented_path`, and the `serde_json` dependency. **Done.** Caching of probe results and the UDL wrapper `probe_agent` (which uses `DiscoveryEnv::from_process()`) come in M5 and M6. | Rust tests: discovery, status, probe, and quick commands (42 tests). |
-| M3 | Supervisor | `runner.rs`, `supervisor.rs`, `common/fake_agent.rs`. | Rust tests: supervisor, including the process-group and cap tests. |
+| M3 | Supervisor | `adapters/mod.rs` (the `Adapter` trait and registry), `runner.rs`, `supervisor.rs`, `supervisor_tests.rs`, and two follow-ups from review of M2: an unfinished last line is dropped when a reader is stopped before its pipe closes, and a Codex status printed to standard error is read. **Done.** | Rust tests: supervisor (31 tests), including process groups, timeouts, SIGTERM-ignoring agents, cancel at every point, the cap, output limits, redaction, and shutdown. |
 | M4 | Adapters and commit message core | Claude adapter, Codex adapter (or marked experimental), `commit_message_input`, prompt, parsing. | Rust tests: adapters with fixtures, input building, parsing. |
 | M5 | UDL and bindings | The interface from section 4, `make bindings`. | Rust tests still pass. `make test-swift` on macOS. |
 | M6 | Swift state | `AgentSettings`, `AgentKeychain`, `AgentModel`, `SettingsView` tabs. | Swift unit tests on macOS. |

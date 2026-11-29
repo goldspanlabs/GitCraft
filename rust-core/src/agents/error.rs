@@ -24,6 +24,8 @@ pub enum AgentError {
     EmptyPrompt,
     #[error("The timeout must be between 1 and {max} seconds.")]
     InvalidTimeout { max: u32 },
+    #[error("GitCraft is closing, so no new agent run can start.")]
+    ShuttingDown,
 }
 
 impl From<AgentError> for GitCraftError {
