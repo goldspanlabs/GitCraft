@@ -4,14 +4,14 @@ Status: draft for discussion. Nothing here is implemented yet.
 
 ## Problem
 
-Developers increasingly get code from AI agents, and reviewing it is now the bottleneck. A web PR page is a poor place to review ten agent-written branches at once. GitCraft already understands the commit graph and linked worktrees locally, so it can act as a control room for agent output: launch agents, watch them work, triage what they find, and move branches through review to merge.
+Developers increasingly get code from AI agents, and reviewing it is now the bottleneck. A web PR page is a poor place to review ten agent-written branches at once. GitCraft already understands the commit graph and linked worktrees locally, so it can act as a control room for reviewing code that agents (or people) have already written: launch review agents, watch them work, triage what they find, and move branches through review to merge. The agents GitCraft launches only review. They never write code.
 
 ## Goals
 
 - Review several branches at once, from one interface.
-- Launch agents that write code (authors) and agents that review it (reviewers).
+- Launch review agents against selected branches, several at a time. Code is written elsewhere, by people or by the user's own coding agents.
 - Capture review output as structured, triageable findings shown in the diff view.
-- Close the loop: send accepted findings back to an authoring agent and re-review only what changed.
+- Close the loop without writing code: export accepted findings in a form the user can hand to their own coding agent or act on themselves, then re-review only what changed.
 - Manage the PR flow, local-first, with an optional GitHub link.
 - Review any branch diff with no setup, the way Copilot reviews a PR: pick a branch and a base, and get findings. No git service connection, ticket, or written intent is required.
 - Infer context from the branch itself, and let users enrich it with links to related tickets when they have them.
@@ -22,6 +22,7 @@ Developers increasingly get code from AI agents, and reviewing it is now the bot
 - No auto-merge by default. A human always clicks merge.
 - No git hosts beyond GitHub for now. The interface is designed so that another can be added later.
 - No embedded model API clients.
+- **No code-writing agents.** GitCraft does not launch agents that edit files, commit, or push. It reviews branches that already exist. Fixing findings happens outside GitCraft, in the user's editor or coding agent.
 
 ## Principles
 
@@ -29,15 +30,14 @@ Developers increasingly get code from AI agents, and reviewing it is now the bot
 2. **Findings are data.** Review output is structured records pinned to a commit, not a chat transcript.
 3. **Bring your own agent.** Users supply agent CLIs that already carry their own login.
 4. **Rust core owns the logic.** The Swift side reaches git, worktrees, processes, and GitHub only through the Rust core (see `AGENTS.md`). The logic stays testable on Linux.
-5. **Least privilege.** Reviewers are read-only, and agents never see service tokens.
+5. **Review only, least privilege.** Every agent GitCraft launches is a read-only reviewer, and agents never see service tokens.
 
 ## Concepts
 
 | Concept | Meaning |
 |---|---|
 | **Agent definition** | A user-configured way to run an agent CLI: command template, environment allowlist, output adapter, capabilities. |
-| **Agent run** | One execution of an agent definition against a worktree, with a role, a prompt, an event stream, and a result. |
-| **Role** | `author` (may write and commit), `reviewer` (read-only, emits findings), `fix` (an author run seeded with accepted findings). |
+| **Agent run** | One review execution of an agent definition against a read-only worktree, with a prompt, an event stream, and a result. |
 | **Finding** | One structured review observation, pinned to a commit SHA, file, and line range. |
 | **Context bundle** | Everything a reviewer run is given besides the diff: inferred context, user-supplied notes and links, and optional ticket content. See *Review context*. |
 | **Review** | The local review object for a branch: head and base, status, findings, run history, optional remote link. This is GitCraft's local "PR". |
@@ -48,20 +48,19 @@ Developers increasingly get code from AI agents, and reviewing it is now the bot
 A branch is a work item that moves through these states:
 
 ```
-Agent working -> Needs review -> AI reviewing -> Findings to triage
-      ^                                              |
-      |                                              v
-      +------------- Changes requested <-------------+
-                                |
-                                v
-                    Ready -> Change request open -> Merged
+Needs review -> AI reviewing -> Findings to triage
+      ^                                |
+      |                                v
+      +---------- Changes requested <--+
+                       |
+                       v
+           Ready -> Change request open -> Merged
 ```
 
-- **Agent working:** an author run is active on the branch's worktree.
-- **Needs review:** the branch has commits no reviewer has seen at its current head.
+- **Needs review:** the branch has commits no reviewer has seen at its current head. New commits pushed by anyone, including the user's own coding agents, send a branch back here.
 - **AI reviewing:** a reviewer run is active.
 - **Findings to triage:** the run finished and has undecided findings.
-- **Changes requested:** at least one accepted finding has not been resolved. A `fix` run can be launched from here, and its new commit sends the branch back to *Needs review*, where the next reviewer run covers only the incremental diff.
+- **Changes requested:** at least one accepted finding has not been resolved. The user addresses the findings outside GitCraft (see *Acting on findings*). When the branch gains new commits it returns to *Needs review*, and the next reviewer run covers only the incremental diff.
 - **Ready:** no open accepted findings, and the user has marked it ready.
 - **Change request open / Merged:** only with a host link. A local-only review goes straight from *Ready* to a local merge.
 
@@ -78,10 +77,11 @@ args         = ["-p", "{prompt}", "--output-format", "stream-json"]
 env_allow    = ["PATH", "HOME", "ANTHROPIC_API_KEY"]   # allowlist, not inherit-all
 adapter      = "claude-stream-json"
 capabilities = ["read_only_mode", "structured_output", "resume"]
-read_only_args = ["--permission-mode", "plan"]          # appended for reviewer runs
+read_only_args = ["--permission-mode", "plan"]          # always appended: every run is a review
 ```
 
 - **Presets** for common CLIs, plus a fully custom command.
+- **Read-only is required.** An agent definition must declare a way to run read-only (`read_only_mode`). GitCraft always applies it and refuses to launch a definition that has none. There is no setting to run a reviewer with write access.
 - **Placeholders** the supervisor fills in: `{prompt}`, `{worktree}`, `{schema_path}`.
 - **"Test agent"** runs a dry run and checks that the adapter can parse the output.
 - **Environment:** only variables on `env_allow` are passed. Service tokens (GitHub and others) are never passed to an agent, whatever the allowlist says.
@@ -112,18 +112,30 @@ Subscriptions have usage limits, and parallel runs burn them quickly.
 
 ### Safety
 
-- **Reviewer runs are read-only.** Pass the strictest permission mode the CLI offers. Treat this as defense in depth: it is only as strong as the agent's own enforcement.
+- **Every run is read-only.** Pass the strictest permission mode the CLI offers. Treat this as defense in depth: it is only as strong as the agent's own enforcement.
+- **Verify, don't trust.** After each run, GitCraft checks that the worktree and the repository's refs are unchanged (`git status` clean, no new commits or ref moves). If a run changed anything, the run is marked failed, the changes are discarded in the throwaway worktree, and the user is told. The user's own checkout is never the target of a run.
 - **Diff content is untrusted input.** It can contain prompt injection. Reviewer runs get no write tools, no tokens, and a minimal environment.
-- **Author runs** are confined to their own worktree and a branch GitCraft created for them. They cannot touch the user's main checkout.
+- **Runs happen in a throwaway detached worktree,** never in the user's checkout, so even a misbehaving agent cannot touch their working files.
 - **Destructive operations** (discard, hard reset, force push, amend on pushed commits) keep the existing confirmation flow and are never run by an agent on the user's behalf.
+
+## Acting on findings
+
+GitCraft does not fix anything. Once the user accepts findings, they act on them outside the app:
+
+- **Copy as prompt:** accepted findings formatted as instructions for a coding agent (file, line, problem, suggestion), ready to paste into the user's own agent.
+- **Copy as Markdown:** the same findings as a readable report, for a PR description, a ticket, or a teammate.
+- **Open at location:** jump from a finding to the file and line in the user's editor.
+- **Suggested patches** are shown as text in the finding. Nothing applies them automatically. Whether the user can apply one with a click, as a normal working-tree change they then review and commit themselves, is an open question below.
+
+When the branch gains new commits, the next review covers only the incremental diff, and findings the new commits resolved are marked `fixed`.
 
 ## Worktrees
 
-Each run gets its own linked worktree, which gives isolation and lets runs execute in parallel. The Rust core already lists and manages worktrees (`worktree.rs`, `ops/worktrees.rs`), so the run supervisor builds on those.
+Each review run gets its own detached linked worktree, which gives isolation and lets runs execute in parallel. The Rust core already lists and manages worktrees (`worktree.rs`, `ops/worktrees.rs`), so the run supervisor builds on those.
 
 - Worktrees for runs live under a GitCraft-managed directory, named by run ID, and are labeled so they are distinguishable from user worktrees in the sidebar.
 - A reviewer run uses a detached worktree at the exact commit under review, so findings always match a SHA.
-- Cleanup: remove the worktree when a run finishes and its branch is merged or abandoned. Orphans from a crash are found and offered for pruning at startup.
+- Cleanup: remove the worktree when the run finishes, since nothing in it is worth keeping. Orphans from a crash are found and offered for pruning at startup.
 
 ## Review context
 
@@ -174,7 +186,7 @@ Pasted ticket text, PR descriptions, and commit messages are untrusted input and
 
 ### Intent
 
-The reviewer works out intent from the context bundle: commit messages, branch name, notes, and any ticket text. If the user wrote a task or prompt (or the review follows a GitCraft author run, whose prompt is recorded), that explicit intent takes priority over the inferred one. The intent-vs-diff pass reports what intent it used, so the user can see and correct a wrong inference.
+The reviewer works out intent from the context bundle: commit messages, branch name, notes, and any ticket text. If the user wrote a task or prompt in the Context field, that explicit intent takes priority over the inferred one. The intent-vs-diff pass reports what intent it used, so the user can see and correct a wrong inference.
 
 ## Findings
 
@@ -191,7 +203,7 @@ Finding {
   category:      string        // free text, e.g. "correctness", "security", "scope"
   title:         string
   rationale:     string
-  suggested_patch: Option<string>   // unified diff, never applied automatically
+  suggested_patch: Option<string>   // shown as text only; no agent or GitCraft step applies it
   status:        open | accepted | dismissed | fixed | stale
   confidence:    Option<f32>
 }
@@ -295,7 +307,7 @@ src/host/      mod.rs (trait, models, registry), github.rs
 ### macOS app (`macos-app/Sources/`)
 
 - A new `Review/` feature folder: the multi-branch board, the run detail view, and the findings triage UI.
-- Findings appear as annotations in the existing diff view, with accept, dismiss, and "send to fix run" actions.
+- Findings appear as annotations in the existing diff view, with accept, dismiss, and copy actions (see *Acting on findings*).
 - The Context field described in *Review context* reuses the expanding-editor pattern from the commit description (`ExpandedDescriptionSheet`, generalized with a title parameter) but not its line-joining inline editor.
 - State follows the existing `RepoTab` pattern, with review state in its own extension file.
 - Agent settings go under `Settings/`. GitHub login UI and Keychain access live in the Swift layer.
@@ -306,9 +318,9 @@ Each phase should ship and be useful on its own.
 
 1. **Single-branch AI review.** Pick a branch and a base and get a review, with no connection or ticket needed. Worktree per run, the supervisor, one adapter, schema-in-prompt findings, annotations in the diff view, the inferred context bundle (diff, commit messages, branch name, conventions), the Context text area for pasted ticket text, links, and notes, the intent-vs-diff check, and local storage. No GitHub.
 2. **Multi-branch board.** Review queue with concurrency cap, cost estimates, cancel and retry, the reviewer focus map, and cross-branch conflict warnings using `git merge-tree`.
-3. **Authoring and fix loop.** Author runs, `fix` runs seeded with accepted findings, incremental re-review, and finding re-mapping across new commits.
+3. **Incremental re-review.** Re-review only what changed since the last reviewed commit, with finding re-mapping across new commits and rebases, and export of accepted findings (see *Acting on findings*).
 4. **GitHub.** The `GitHost` interface and GitHub implementation, login flows, push findings as review comments, pull in existing threads, check status, and open a change request. Also: ticket-link detection in PR text and fetching linked GitHub issues as review context.
-5. **Polish.** The local MCP `report_finding` server, reviewer scorecards, Markdown export, and more adapters.
+5. **Polish.** The local MCP `report_finding` server, reviewer scorecards and more adapters.
 
 The `GitHost` interface and contract tests are defined in phase 1's design work, even though the implementation lands in phase 4, so nothing in the pipeline hard-codes GitHub.
 
@@ -332,13 +344,15 @@ The `GitHost` interface and contract tests are defined in phase 1's design work,
 | Scope creep into a second product | Phase 1 must stand alone. Later phases are separately decidable |
 | Credential leakage | Keychain only, never persisted in Rust, excluded from agent environments, secret scanning |
 | Findings drift after rebases | Anchoring with explicit `stale` state, never silent loss |
+| A review agent writes to the repo despite read-only flags | Read-only flags required, throwaway detached worktree, post-run check that nothing changed |
 
 ## Open questions
 
-1. Findings storage format: SQLite or JSON files. Decide in phase 1 based on query needs for the board.
-2. How much surrounding-code context GitCraft assembles itself versus leaving to the agent to explore in the worktree. Start minimal and measure finding quality.
-3. Whether to support fetching from non-GitHub trackers (Jira, Linear) later, and if so through what credential model, given that GitCraft does not collect third-party credentials today.
-4. Whether the Context field stays one free-form text area or grows into several labeled items (for example "Ticket", "Design notes") that can be toggled on and off per run. Start with one field.
-5. Which agent gets the first adapter.
-6. Whether to evaluate the Agent Client Protocol before writing the first adapter.
-7. How findings should be shared with teammates who do not use GitCraft, beyond Markdown export.
+1. Whether a suggested patch can be applied with one click as an ordinary working-tree change that the user reviews and commits. It would keep agents read-only, since GitCraft and not an agent applies it, but it is a form of code writing the user may not want in a review tool. Default to no.
+2. Findings storage format: SQLite or JSON files. Decide in phase 1 based on query needs for the board.
+3. How much surrounding-code context GitCraft assembles itself versus leaving to the agent to explore in the worktree. Start minimal and measure finding quality.
+4. Whether to support fetching from non-GitHub trackers (Jira, Linear) later, and if so through what credential model, given that GitCraft does not collect third-party credentials today.
+5. Whether the Context field stays one free-form text area or grows into several labeled items (for example "Ticket", "Design notes") that can be toggled on and off per run. Start with one field.
+6. Which agent gets the first adapter.
+7. Whether to evaluate the Agent Client Protocol before writing the first adapter.
+8. How findings should be shared with teammates who do not use GitCraft, beyond Markdown export.
