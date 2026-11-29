@@ -1,6 +1,6 @@
 # Agents in GitCraft: design
 
-Status: draft for discussion. Nothing here is implemented yet.
+Status: draft for discussion. Nothing here is implemented yet. The build spec for phase 1 is in [`agent-phase1-spec.md`](agent-phase1-spec.md). Where it differs from this document (for example JSON settings instead of the TOML shown in examples here, and polled run events instead of a callback), the spec wins.
 
 This document covers one shared **agent foundation** (finding the user's installed agent CLIs, checking they work, running them safely) and two features built on it: **AI code review** of branches and **AI commit message generation**. The file name is kept for link stability.
 
