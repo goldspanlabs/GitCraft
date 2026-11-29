@@ -100,7 +100,7 @@ A new **Agents** pane in Settings (`Settings/SettingsView.swift` today) is where
 - **Installed:** whether the CLI is found, and its version. If missing, show the install instructions or link for that CLI, and a field to point at a custom path.
 - **Signed in:** whether the CLI reports an authenticated session, and as which account or plan where the CLI says so. GitCraft finds this out by running the CLI's own status command (or a cheap no-op call where there is no status command) and reading the result. It does not look inside the CLI's credential storage.
 - **Actions:**
-  - **Sign in:** runs the CLI's own login flow. Most CLIs open a browser for the subscription login, and GitCraft launches that command in an embedded terminal view (or the user's terminal app) so the CLI handles the whole exchange. When it finishes, GitCraft re-checks the status. The login result lives where the CLI keeps it.
+  - **Sign in:** starts the agent's own login and shows progress in a native sheet. The user normally never sees a terminal. See *Sign-in flow* below. The login result lives where the agent keeps it.
   - **Sign out:** runs the CLI's own sign-out command.
   - **Test agent:** a small read-only run that confirms the agent can authenticate, start, and produce output the adapter can parse.
 - **Usage and limits,** where the CLI exposes them, shown as informational text next to the concurrency cap.
@@ -117,17 +117,42 @@ What the pane deliberately does not do:
 - It does not copy a CLI's stored OAuth tokens into the Keychain or anywhere else, and does not reuse them for direct API calls or for other tools. A subscription only ever authenticates the CLI it was issued to.
 - It does not log in on the user's behalf. The login happens in the CLI's own flow.
 
-Each agent's sign-in, status, and test commands are part of its definition, next to its run command, so adding an agent includes saying how to check and start its login:
+#### Sign-in flow
+
+GitCraft follows how existing agent clients do this, rather than inventing a flow:
+
+- **Zed** runs external agents (Claude, Codex, Gemini CLI) and leaves sign-in and billing to each agent. A key stored in Zed's own provider settings is not carried over to an agent. GitCraft does the same: a key entered in the Agents pane goes only to the agent it was entered for.
+- **The Claude Code VS Code extension** shows a Sign in button, opens the browser, and completes there. No terminal is involved in the normal path. Its public issue reports also show where this goes wrong: the browser step finishes but the extension never receives the result, the button does nothing, and localhost redirects fail in remote environments such as Codespaces. GitCraft needs a graceful fallback for each of those.
+- **The Agent Client Protocol (ACP)** standardizes this for clients. At startup an agent lists its `authMethods`, and the client either calls `authenticate` (an agent-driven method, where the agent handles the whole login itself, including opening the browser) or, for a `terminal` method, runs a separate interactive process and reconnects when it exits successfully. Terminal methods are used only when the agent actually needs an interactive session, and the client must not call `authenticate` for them. ACP also defines `logout` for agents that support it, and a client capability for terminal auth that a client should advertise only if it can really run the agent interactively.
+
+From that, GitCraft's sign-in order, per agent, from least to most visible:
+
+1. **Agent-driven login (no terminal).** GitCraft starts the agent's login (for ACP agents, an `authenticate` call with the chosen method) and the agent opens the browser. GitCraft shows a sheet: "Waiting for sign-in in your browser…", the method name, a Cancel button, and **Open link again** and **Copy link** if the agent reports a URL. When login finishes, the sheet closes and the row updates.
+2. **Background CLI login (no terminal).** For a CLI without ACP, GitCraft runs its login subcommand as a background process in a pseudo-terminal, so the CLI behaves as it would interactively. It looks for a sign-in URL or a one-time code in the output and shows them in the same native sheet, with a **Paste code** field if the flow wants one. The user sees the sheet, not the CLI's output.
+3. **Terminal (only when needed).** When the agent declares it needs an interactive session (an ACP `terminal` method), or a CLI login prompts for something GitCraft cannot recognize, the sheet shows an embedded terminal running exactly that command. The user types into it as they would in any terminal. Rules from ACP's terminal method apply: pass arguments as separate arguments, never a shell string, show the arguments and environment before launching, do not apply environment variables such as `PATH` or proxy and certificate settings without the user's approval, treat exit status zero as success and anything else as failure, then reconnect and re-check status.
+4. **API key.** For users who pay by key, a field in the pane stores it in the Keychain, as described above. No browser or terminal is involved.
+
+A **Show terminal** link is always available on the sign-in sheet as a last resort for flows that fail in the earlier steps, but it is not the starting point.
+
+Failure handling, based on the problems seen in other clients:
+
+- **Sign-in never completes:** a timeout with a clear message, Retry, Copy link, and Show terminal. GitCraft never leaves a spinner running indefinitely.
+- **Browser doesn't open or the redirect can't reach the app (remote sessions, no default browser):** Copy link, plus Paste code where the flow supports it.
+- **Login finished but status still says signed out:** the row shows "Signed in, not confirmed" and offers **Test agent**.
+- **Cancel** ends the login process and leaves the previous state unchanged.
+
+Each agent's definition says which of these it supports, next to its run command:
 
 ```toml
 [agent.claude.auth]
-status_cmd  = ["claude", "auth", "status"]     # exit code and output say whether signed in
-login_cmd   = ["claude", "auth", "login"]
+method      = "acp"                       # "acp" | "cli" | "terminal"
+status_cmd  = ["claude", "auth", "status"]# used for "cli" agents; ACP agents report auth_required instead
+login_cmd   = ["claude", "auth", "login"] # used for "cli" agents
 logout_cmd  = ["claude", "auth", "logout"]
-api_key_env = "ANTHROPIC_API_KEY"              # set from the Keychain when the user stores a key
+api_key_env = "ANTHROPIC_API_KEY"         # set from the Keychain when the user stores a key
 ```
 
-These command names are illustrative. Check each CLI's current documentation when writing its preset, since login commands and status output differ between CLIs and change between versions. If a CLI has no scriptable status command, the pane shows "can't tell" and relies on **Test agent**.
+These command names are illustrative. Check each agent's current documentation when writing its preset, since login commands and status output differ between agents and change between versions. If an agent has no scriptable status command, the pane shows "can't tell" and relies on **Test agent**.
 
 Reviewers wait for a signed-in agent: **launching a review with an agent that is not signed in opens the Agents pane** to the right row, instead of failing mid-run.
 
@@ -140,7 +165,7 @@ Two ways to get findings back, in order:
 1. **Schema in the prompt (phase 1).** The prompt includes the finding JSON schema, and the supervisor parses and validates the final output. Invalid items are dropped and counted, not guessed at.
 2. **Local MCP server (later).** GitCraft exposes a `report_finding` tool on a local MCP server so findings stream in live and are structured by construction. This is optional because it needs agent support for MCP.
 
-The Agent Client Protocol is worth evaluating as a single adapter covering many agents. Check its current state before committing to it.
+The Agent Client Protocol is a strong candidate for the primary adapter: it covers many agents and standardizes sign-in (see *Sign-in flow*). It exists in two protocol versions (v1, and a v2 with renamed methods such as `auth/login` and `auth/logout`), so pick the version the target agents implement. ACP-based agents get native sign-in with no per-agent parsing. Agents without ACP use the CLI adapters and the pseudo-terminal login described above. Check whether an ACP client can enforce read-only behavior by declining the agent's file-write and permission requests, as an extra layer on top of the agent's own read-only mode.
 
 ### Concurrency and cost
 
@@ -356,7 +381,7 @@ src/host/      mod.rs (trait, models, registry), github.rs
 
 Each phase should ship and be useful on its own.
 
-1. **Single-branch AI review.** Pick a branch and a base and get a review, with no connection or ticket needed. Includes the Agents settings pane for one agent: install check, sign-in status, sign in and out through the CLI's own flow, API key in the Keychain, and Test agent. Worktree per run, the supervisor, one adapter, schema-in-prompt findings, annotations in the diff view, the inferred context bundle (diff, commit messages, branch name, conventions), the Context text area for pasted ticket text, links, and notes, the intent-vs-diff check, and local storage. No GitHub.
+1. **Single-branch AI review.** Pick a branch and a base and get a review, with no connection or ticket needed. Includes the Agents settings pane for one agent: install check, sign-in status, native sign-in sheet (terminal only as a fallback), sign out, API key in the Keychain, and Test agent. Worktree per run, the supervisor, one adapter, schema-in-prompt findings, annotations in the diff view, the inferred context bundle (diff, commit messages, branch name, conventions), the Context text area for pasted ticket text, links, and notes, the intent-vs-diff check, and local storage. No GitHub.
 2. **Multi-branch board.** Review queue with concurrency cap, cost estimates, cancel and retry, the reviewer focus map, and cross-branch conflict warnings using `git merge-tree`.
 3. **Incremental re-review.** Re-review only what changed since the last reviewed commit, with finding re-mapping across new commits and rebases, and export of accepted findings (see *Acting on findings*).
 4. **GitHub.** The `GitHost` interface and GitHub implementation, login flows, push findings as review comments, pull in existing threads, check status, and open a change request. Also: ticket-link detection in PR text and fetching linked GitHub issues as review context.
@@ -383,6 +408,7 @@ The `GitHost` interface and contract tests are defined in phase 1's design work,
 | Agent CLIs change flags or output | Adapters isolated per agent, "Test agent" dry run, raw output fallback |
 | Scope creep into a second product | Phase 1 must stand alone. Later phases are separately decidable |
 | A CLI changes its login or status commands | Per-agent auth commands in the definition, "can't tell" state, Test agent as the fallback check |
+| Browser sign-in finishes but GitCraft never sees it, or can't redirect (remote sessions) | Timeout, Copy link, Paste code, "Signed in, not confirmed" state, Show terminal last resort |
 | Credential leakage | Keychain only, never persisted in Rust, excluded from agent environments, secret scanning |
 | Findings drift after rebases | Anchoring with explicit `stale` state, never silent loss |
 | A review agent writes to the repo despite read-only flags | Read-only flags required, throwaway detached worktree, post-run check that nothing changed |
@@ -395,5 +421,5 @@ The `GitHost` interface and contract tests are defined in phase 1's design work,
 4. Whether to support fetching from non-GitHub trackers (Jira, Linear) later, and if so through what credential model, given that GitCraft does not collect third-party credentials today.
 5. Whether the Context field stays one free-form text area or grows into several labeled items (for example "Ticket", "Design notes") that can be toggled on and off per run. Start with one field.
 6. Which agent gets the first adapter.
-7. Whether to evaluate the Agent Client Protocol before writing the first adapter.
+7. Which ACP protocol version to target first (v1 or v2), and which agents implement it well enough for the first adapter.
 8. How findings should be shared with teammates who do not use GitCraft, beyond Markdown export.
