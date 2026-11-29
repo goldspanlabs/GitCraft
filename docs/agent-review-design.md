@@ -347,8 +347,8 @@ Review lives **in place, in a new Review tab in the bottom pane.** The bottom pa
 
 - **The tab stays bound to its review.** Selecting other commits in the graph keeps changing the Commit and Changes tabs as usual, but the Review tab keeps showing the review that was opened, much as compare mode keeps its state until closed. The user can browse the graph while reviewing.
 - **Opening a review expands the pane.** Review needs more room than a commit view, so opening it maximizes the bottom pane (the existing maximize mode, as clicking Working Changes already expands it). The user can drag it back down to see the graph.
-- **Several reviews, one tab.** A switcher at the left of the tab's header lists the reviews in this repository with their status. With nothing selected, the tab shows the **reviews list** (the multi-branch board in its simplest form), so the board is the tab's landing view rather than a separate place.
-- **When the tab appears.** Only when the repository has at least one review. Before the first review the tab strip is unchanged, and starting a review (from the sheet below) creates the review and shows the tab. Cancelling the sheet creates nothing. If every review is deleted, the tab goes away again.
+- **Several reviews, one tab.** A switcher at the left of the tab's header lists the reviews in this repository with their status, past ones included (see *Past reviews*). With nothing selected, the tab shows the **reviews list** (the multi-branch board in its simplest form), so the board is the tab's landing view rather than a separate place.
+- **When the tab appears and goes away.** Before the first review in a repository the tab strip is unchanged. Starting a review (from the sheet below) creates it and shows the tab, and cancelling the sheet creates nothing. **From then on the tab stays until the user closes it.** It does not disappear when reviews finish, when branches are merged or deleted, or when the app restarts, so users can come back to past reviews. The Review tab has a close button, unlike Commit and Changes. Closing it only hides the tab: no review is deleted. It comes back when the user starts a review or chooses **Show Reviews** from the menu bar. Whether the tab is open is remembered per repository.
 
 ### Entry points
 
@@ -396,6 +396,18 @@ The tab has three areas, all inside the maximized bottom pane:
 - **Comments and conversation** share the right column: the comment list on top and the conversation below it with its composer (the expanding text area from *Context input*).
 - **Footer or header actions** for the endings: Copy as Markdown, Copy as prompt, and Post to GitHub when connected (see *Review flow*).
 - Narrow windows: the right column collapses to a drawer.
+
+### Past reviews
+
+Reviews are records the user can come back to, for example to see what was flagged on a branch last month, why a comment was dismissed, or what an agent said in the conversation.
+
+- **States.** A review is *active* (open work: running, needs triage, changes requested) or *archived* (finished). A review is archived when the user archives it, or automatically when its branch is merged (the head is reachable from the base) or deleted. Nothing is deleted automatically.
+- **The reviews list** shows active reviews first and has an *Active* / *All* filter and a search over branch names, comment text, and conversation text. Each row shows the branch, base, when it was last reviewed, the agent used, and counts of comments by status.
+- **Reading an archived review.** It opens read-only with its comments, their final status (accepted, dismissed with reason, posted, fixed), the conversation, and the diff as it was reviewed. The endings still work on it, so the user can copy it as Markdown again or copy accepted comments as a prompt.
+- **Reopening.** A **Reopen** action makes an archived review active again, for follow-up questions or a new run. If the branch has since moved on, the next review is incremental from the last reviewed commit.
+- **The diff of a past review must not depend on the branch still existing.** After a merge or branch deletion the reviewed commits can become unreachable and be removed by Git's garbage collection, which would leave comments with no code to point at. So each review stores a compressed **snapshot of the diff it reviewed** for every reviewed head, and archived reviews render from that. A hidden ref that pins the reviewed commits is an alternative (see the open questions).
+- **Deleting.** Deleting a review is explicit and asks for confirmation, because it removes comments and conversation that cannot be recreated. Closing the tab never deletes anything.
+- **Size.** Snapshots and conversations take disk space. Show per-review size in the list, and offer an optional retention setting, off by default, to delete archived reviews after a chosen time.
 
 ### Diff view changes
 
@@ -525,6 +537,7 @@ Finding {
 Review state lives under `.git/gitcraft/` in the repository: reviews, runs, comments, the review conversation, standing instructions, and event logs, in a format chosen during phase 2 (SQLite or JSON files). Rules:
 
 - Never committed, and never contains credentials.
+- **Snapshots of reviewed diffs** are stored with each review (compressed), so past reviews can be read after the branch is merged, deleted, or garbage collected.
 - Per repository, so it follows the repo and not the app.
 - Agent definitions live in the app's support directory, not in the repository, because they hold command lines and environment names that are personal.
 - "Copy review as Markdown" exports a review for sharing with people who do not use GitCraft.
@@ -677,6 +690,8 @@ The `GitHost` interface and contract tests are defined in phase 2's design work,
 9. A verified read-only configuration for Gemini CLI, and whether Codex's `codex review` supports structured output.
 10. Whether any of the three agents accepts input mid-run, and each agent's resume command. The review conversation is designed to work without either, so this only improves it.
 11. Whether per-repository standing instructions can be shared with a team (for example through a committed file), and if so where it lives. For now they are local and never committed.
-12. Whether to add a toolbar button once the reviews list exists. It is left out of the first version and decided later.
-13. Whether posted comments carry an "AI-assisted" label by default, off by default, or ask each time.
-14. How findings should be shared with teammates who do not use GitCraft, beyond Markdown export.
+12. Whether to also pin reviewed commits with a hidden ref (for example under `refs/gitcraft/`) so they survive garbage collection and incremental re-review works after a branch is deleted, or to rely on the stored diff snapshot alone. A ref is a visible change inside the repository, while a snapshot is not. This design starts with snapshots.
+13. What retention default and limits to use for archived reviews, if any.
+14. Whether to add a toolbar button once the reviews list exists. It is left out of the first version and decided later.
+15. Whether posted comments carry an "AI-assisted" label by default, off by default, or ask each time.
+16. How findings should be shared with teammates who do not use GitCraft, beyond Markdown export.
