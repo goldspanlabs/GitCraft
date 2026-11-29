@@ -1,3 +1,5 @@
+use super::ignored_paths::IgnoredPaths;
+
 use crate::{
     git_cli,
     validation::{
@@ -8,6 +10,131 @@ use crate::{
 };
 
 impl RepoSession {
+    /// Executes a pinned drop plan. Rechecks HEAD, source ref and working state under the
+    /// session mutation lock, so another app action cannot retarget a confirmed operation.
+    pub fn integrate_drop(
+        &self,
+        commit: String,
+        source_ref: Option<String>,
+        action: crate::DropIntegration,
+        expected: HeadPosition,
+    ) -> Result<Option<HeadMove>, GitCraftError> {
+        let oid = gix::ObjectId::from_hex(commit.as_bytes())
+            .map_err(GitCraftError::from_display)?
+            .to_string();
+        self.with_mutation_lock(|| {
+            if expected.branch.is_none() || self.head_position().as_ref() != Some(&expected) {
+                return Err(GitCraftError::warning(
+                    "The branch changed. Start the drag again.",
+                ));
+            }
+            if let Some(source) = source_ref {
+                if !(source.starts_with("refs/heads/") || source.starts_with("refs/remotes/"))
+                    || self.ref_oid(source).as_deref() != Some(oid.as_str())
+                {
+                    return Err(GitCraftError::warning(
+                        "The source branch changed. Start the drag again.",
+                    ));
+                }
+            }
+            let status = self.status()?;
+            if status.is_merging
+                || status.is_rebasing
+                || status.is_cherry_picking
+                || status.is_reverting
+                || status.has_conflicts
+            {
+                return Err(GitCraftError::warning("Finish the current operation first"));
+            }
+            // The mutation guard must not inherit display preferences such as
+            // status.showUntrackedFiles=no or submodule.<name>.ignore=all.
+            let changes = git_cli::run(
+                &self.path,
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--untracked-files=all",
+                    "--ignore-submodules=none",
+                ],
+            )?;
+            if !changes.is_empty() {
+                return Err(GitCraftError::warning("Commit or stash your changes first"));
+            }
+            let command = match action {
+                crate::DropIntegration::Merge => "merge",
+                crate::DropIntegration::Rebase => "rebase",
+                crate::DropIntegration::CherryPick => "cherry-pick",
+            };
+            // Resolve before mutating to reject non-commit objects.
+            resolve_commit(&self.path, &oid)?;
+            if action == crate::DropIntegration::Merge
+                && git_cli::run(&self.path, &["merge-base", "--is-ancestor", &oid, "HEAD"]).is_ok()
+            {
+                return Err(GitCraftError::warning(format!(
+                    "{} is already in the current branch's history, so there is nothing to merge",
+                    format_ref_display(&oid)
+                )));
+            }
+            let mut ignored = IgnoredPaths::read(&self.path)?;
+            if !ignored.is_empty() {
+                match action {
+                    crate::DropIntegration::Merge => {
+                        // The preview uses ort. Do not let custom branch strategies/options
+                        // select a different result when ignored data needs protection.
+                        let branch = expected.branch.as_deref().unwrap_or_default();
+                        let name = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+                        let key = format!("branch.{name}.mergeOptions");
+                        let options = git_cli::run_status(&self.path, &["config", "--get", &key])?;
+                        let safe = [
+                            "--squash", "--no-squash", "--commit", "--no-commit",
+                            "--overwrite-ignore", "--no-overwrite-ignore",
+                            "--ff", "--no-ff", "--ff-only",
+                        ];
+                        if options.stdout.split_whitespace().any(|option| !safe.contains(&option)) {
+                            return Err(GitCraftError::warning("Custom merge options cannot be safely previewed while ignored files are present. Move those files outside the repository before merging."));
+                        }
+                        ignored.check_merge(&self.path, "HEAD", &oid, command)?;
+                    }
+                    crate::DropIntegration::Rebase => {
+                        let range = format!("{oid}..{}", expected.oid);
+                        let replay = git_cli::run(&self.path, &["rev-list", "--reverse", "--topo-order", "--no-merges", &range])?;
+                        let commits = replay.lines().map(str::to_owned).collect::<Vec<_>>();
+                        ignored.check_replay(&self.path, &oid, &commits, command)?;
+                    }
+                    crate::DropIntegration::CherryPick => {
+                        ignored.check_replay(&self.path, &expected.oid, std::slice::from_ref(&oid), command)?;
+                    }
+                }
+            }
+            let mut args = vec![command];
+            // Undo records only HEAD; never move other branch refs through user config.
+            match action {
+                crate::DropIntegration::Rebase => args.extend([
+                    "--merge", "--strategy=ort", "--no-update-refs", "--no-rebase-merges", "--no-fork-point",
+                    "--reapply-cherry-picks", "--empty=keep", "--no-autosquash", "--no-autostash",
+                ]),
+                // A confirmed Merge must complete and produce an undoable HEAD move even
+                // when branch.<name>.mergeOptions requests --squash or --no-commit.
+                crate::DropIntegration::Merge => {
+                    // Ignored local files are absent from status and HEAD-only Undo cannot
+                    // recover them. Refuse a collision rather than Git's default overwrite.
+                    args.extend(["--strategy=ort", "--no-squash", "--commit", "--no-overwrite-ignore"]);
+                }
+                crate::DropIntegration::CherryPick => args.push("--strategy=ort"),
+            }
+            args.push(&oid);
+            git_cli::mutate(&self.path, &args)?;
+            let movement = Self::head_move_if_changed(Some(expected), self.head_position());
+            if action == crate::DropIntegration::Rebase && movement.is_none() {
+                return Err(GitCraftError::warning(
+                    "Rebase left the branch unchanged; there is nothing to rebase.",
+                ));
+            }
+            Ok(movement)
+        })
+    }
+
     pub fn checkout_branch(&self, branch_name: String) -> Result<Option<HeadMove>, GitCraftError> {
         let branch_name = validate_ref_arg(&branch_name)?;
         self.with_mutation_lock(|| {

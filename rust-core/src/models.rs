@@ -86,6 +86,14 @@ pub enum PullStrategy {
     FastForwardOnly,
 }
 
+/// Integration selected by a checked drag-and-drop plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropIntegration {
+    Merge,
+    Rebase,
+    CherryPick,
+}
+
 /// How `merge_commit` joins a commit to the checked-out branch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MergeType {
@@ -399,4 +407,14 @@ pub struct RepoStatus {
 pub struct FileContentPair {
     pub old_content: Option<String>,
     pub new_content: Option<String>,
+}
+
+/// A validated reorder, listing the rewritten suffix oldest first.
+#[derive(Clone, Debug)]
+pub struct ReorderPreview {
+    pub head: HeadPosition,
+    pub moved_oid: String,
+    pub after_oid: Option<String>,
+    pub before: Vec<SquashCommit>,
+    pub after: Vec<SquashCommit>,
 }

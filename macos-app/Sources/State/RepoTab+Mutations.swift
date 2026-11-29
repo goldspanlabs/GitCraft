@@ -352,7 +352,22 @@ extension RepoTab {
     }
 
     func continueRebase() {
-        performMutation { try $0.continueRebase() }
+        let movement = SendableBox<HeadMove?>(nil)
+        let paused = SendableBox(false)
+        performMutation({ session in
+            movement.value = try session.continueRebaseWithMove()
+            paused.value = try session.status().isRebasing
+        }, onSuccess: { [weak self] in
+            guard let self else { return }
+            if paused.value {
+                self.showToast("Rebase paused. Finish this step and Continue, or Abort.")
+            } else if let move = movement.value {
+                self.recordUndo(actionName: "Rebase", step: .moveHead(move, mode: .keep), message: "Completed rebase.")
+            } else {
+                self.redoStack.removeAll()
+                self.showToast("Completed rebase.", isSuccess: true)
+            }
+        })
     }
 
     func abortCherryPick() {

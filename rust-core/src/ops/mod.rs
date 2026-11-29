@@ -1,5 +1,7 @@
 mod branches;
 mod force_push;
+mod ignored_paths;
+mod reorder;
 mod repo;
 mod squash;
 mod sync;
