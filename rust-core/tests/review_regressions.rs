@@ -241,3 +241,135 @@ fn root_cherry_pick_previews_its_effective_tree() {
         "valuable ignored\n"
     );
 }
+
+#[test]
+fn structural_conflicts_refuse_ignored_data_before_integration_on_either_side() {
+    for action in [
+        DropIntegration::CherryPick,
+        DropIntegration::Rebase,
+        DropIntegration::Merge,
+    ] {
+        for source_is_file in [false, true] {
+            let dir = init_repo_with_commit();
+            let path = dir.path();
+            let add_side = |is_file: bool| {
+                if is_file {
+                    commit_file(path, "dir", "file content\n", "file side");
+                } else {
+                    std::fs::create_dir(path.join("dir")).unwrap();
+                    commit_file(path, "dir/child", "directory content\n", "directory side");
+                }
+            };
+            run_git(path, &["checkout", "-b", "feature"]);
+            add_side(source_is_file);
+            let source = head(path);
+            run_git(path, &["checkout", "main"]);
+            add_side(!source_is_file);
+            // Actual Git conflict filenames use HEAD on one side and an operation-
+            // specific commit label on the other. Neither is the synthetic preview ID.
+            let incoming = format!("dir~{} (file side)", &source[..7]);
+            write(path, ".git/info/exclude", "dir~*\n");
+            for name in ["dir~HEAD", incoming.as_str()] {
+                write(path, name, "valuable ignored data\n");
+            }
+            let session = open(path);
+            let before = session.head_position().unwrap();
+            let index = run_git(path, &["write-tree"]);
+            let error = session
+                .integrate_drop(source, None, action, before.clone())
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("Structural conflicts")
+                    || (action == DropIntegration::Merge
+                        && error.to_string().contains("Ignored local files")),
+                "{action:?}: {error}"
+            );
+            assert_eq!(session.head_position().unwrap(), before);
+            assert_eq!(run_git(path, &["write-tree"]), index);
+            let status = session.status().unwrap();
+            assert!(!status.is_rebasing && !status.is_merging && !status.is_cherry_picking);
+            for name in ["dir~HEAD", incoming.as_str()] {
+                assert_eq!(
+                    std::fs::read_to_string(path.join(name)).unwrap(),
+                    "valuable ignored data\n"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rebase_continue_refuses_label_dependent_conflict_paths() {
+    let dir = init_repo_with_commit();
+    let path = dir.path();
+    run_git(path, &["checkout", "-b", "feature"]);
+    commit_file(path, "a.txt", "upstream\n", "upstream conflict");
+    std::fs::create_dir(path.join("dir")).unwrap();
+    let source = commit_file(path, "dir/child", "directory content\n", "directory side");
+    run_git(path, &["checkout", "main"]);
+    commit_file(path, "a.txt", "local\n", "first conflict");
+    let file = commit_file(path, "dir", "file content\n", "file side");
+    let original = head(path);
+    let ignored = format!("dir~{} (file side)", &file[..7]);
+    write(path, ".git/info/exclude", "dir~*\n");
+    write(path, &ignored, "valuable ignored data\n");
+    let session = open(path);
+    assert!(session
+        .integrate_drop(
+            source,
+            None,
+            DropIntegration::Rebase,
+            session.head_position().unwrap()
+        )
+        .is_err());
+    assert!(session.status().unwrap().has_conflicts);
+    write(path, "a.txt", "resolved\n");
+    run_git(path, &["add", "a.txt"]);
+    let paused = head(path);
+    let index = run_git(path, &["write-tree"]);
+    let error = session.continue_rebase_with_move().unwrap_err();
+    assert!(
+        error.to_string().contains("Structural conflicts"),
+        "{error}"
+    );
+    assert_eq!(head(path), paused);
+    assert_eq!(run_git(path, &["write-tree"]), index);
+    assert!(session.status().unwrap().is_rebasing);
+    assert_eq!(
+        std::fs::read_to_string(path.join(&ignored)).unwrap(),
+        "valuable ignored data\n"
+    );
+    session.abort_rebase().unwrap();
+    assert_eq!(head(path), original);
+    assert_eq!(
+        std::fs::read_to_string(path.join(ignored)).unwrap(),
+        "valuable ignored data\n"
+    );
+}
+
+#[test]
+fn reorder_refuses_label_dependent_conflict_paths() {
+    let dir = init_repo_with_commit();
+    let path = dir.path();
+    let file = commit_file(path, "dir", "file content\n", "file side");
+    run_git(path, &["rm", "dir"]);
+    std::fs::create_dir(path.join("dir")).unwrap();
+    let directory = commit_file(path, "dir/child", "directory content\n", "directory side");
+    write(path, ".git/info/exclude", "dir~*\n");
+    write(path, "dir~HEAD", "valuable ignored data\n");
+    let session = open(path);
+    let before = session.head_position().unwrap();
+    let index = run_git(path, &["write-tree"]);
+    let error = session.reorder_preview(file, Some(directory)).unwrap_err();
+    assert!(
+        error.to_string().contains("Structural conflicts"),
+        "{error}"
+    );
+    assert_eq!(session.head_position().unwrap(), before);
+    assert_eq!(run_git(path, &["write-tree"]), index);
+    assert!(!session.status().unwrap().is_rebasing);
+    assert_eq!(
+        std::fs::read_to_string(path.join("dir~HEAD")).unwrap(),
+        "valuable ignored data\n"
+    );
+}

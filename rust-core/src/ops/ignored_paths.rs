@@ -108,6 +108,14 @@ impl IgnoredPaths {
         let tree = output.stdout.split(['\0', '\n']).next().unwrap_or_default();
         gix::ObjectId::from_hex(tree.as_bytes()).map_err(GitCraftError::from_display)?;
         self.check_tree(repo, tree, operation)?;
+        if !output.status.success() && !has_stable_conflict_paths(&output.stdout) {
+            // ort uses side labels to generate structural-conflict filenames. Synthetic
+            // replay commits cannot reproduce cherry-pick/rebase labels (e.g. dir~HEAD).
+            // Refuse before touching the checkout rather than checking the wrong paths.
+            return Err(GitCraftError::warning(format!(
+                "Structural conflicts cannot be safely previewed for {operation} while ignored files are present. Move those files outside the repository before continuing."
+            )));
+        }
         Ok((tree.to_owned(), !output.status.success()))
     }
 
@@ -285,4 +293,40 @@ fn preview_commit(repo: &Path, tree: &str, parent: Option<&str>) -> Result<Strin
             .trim()
             .to_owned(),
     )
+}
+
+/// Read merge-tree's NUL-delimited conflict information, not human messages or paths.
+/// Only ordinary content/add/delete conflicts have destinations independent of labels.
+fn has_stable_conflict_paths(output: &str) -> bool {
+    let mut fields = output.split('\0');
+    // Tree ID, followed by zero or more conflicted index entries and an empty separator.
+    if fields.next().is_none() || !fields.by_ref().any(str::is_empty) {
+        return false;
+    }
+    while let Some(count) = fields.next() {
+        if count.is_empty() {
+            return fields.next().is_none();
+        }
+        let Ok(count) = count.parse::<usize>() else {
+            return false;
+        };
+        for _ in 0..count {
+            if fields.next().is_none() {
+                return false;
+            }
+        }
+        match fields.next() {
+            Some(
+                "Auto-merging"
+                | "CONFLICT (contents)"
+                | "CONFLICT (add/add)"
+                | "CONFLICT (modify/delete)",
+            ) => {}
+            _ => return false,
+        }
+        if fields.next().is_none() {
+            return false;
+        }
+    }
+    true
 }
