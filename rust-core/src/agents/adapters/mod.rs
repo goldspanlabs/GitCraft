@@ -2,8 +2,8 @@
 //!
 //! The supervisor and runner know nothing about any particular agent. They ask an [`Adapter`]
 //! for the command to run and give it the output to read. The adapters for Claude Code and
-//! Codex are in `claude` and `codex`. They were written from the vendors' documentation and
-//! have not yet been checked against the real programs.
+//! Codex are in `claude` and `codex`, checked against the real programs (see section 12 of
+//! `docs/agent-phase1-spec.md`).
 
 pub mod claude;
 pub mod codex;
@@ -134,11 +134,12 @@ mod end_to_end_tests {
 
     use super::BuiltinAdapters;
     use crate::agents::{
+        interface::probe_agent,
         quick::test_support::write_script,
         tasks::commit_message::{
             build_commit_message_request, parse_commit_message_result, preset, CommitMessageInput,
         },
-        AgentAdapter, AgentSupervisor, EnvSource, RunSnapshot, RunState, SupervisorLimits,
+        AgentAdapter, AgentSupervisor, EnvSource, EnvVar, RunSnapshot, RunState, SupervisorLimits,
     };
 
     fn input() -> CommitMessageInput {
@@ -350,5 +351,80 @@ mod end_to_end_tests {
         let snapshot = wait(&supervisor, &id);
         assert_eq!(snapshot.state, RunState::Failed);
         assert!(snapshot.error.unwrap().contains("not found"));
+    }
+
+    /// Runs the real program, found as the app finds it, through the supervisor. Ignored by
+    /// default: it needs the program installed and signed in, and uses the account.
+    fn real_run(adapter: AgentAdapter, effort: &str, profile_env: Vec<EnvVar>) -> RunSnapshot {
+        let probe = probe_agent(adapter, None, profile_env.clone(), vec![]);
+        let request = build_commit_message_request(
+            adapter,
+            probe.binary_path,
+            &input(),
+            &preset("imperative").unwrap().instruction,
+            (adapter == AgentAdapter::ClaudeCode).then(|| "haiku".into()),
+            Some(effort.into()),
+            profile_env,
+            vec![],
+            90,
+        );
+        let supervisor = AgentSupervisor::new(1);
+        let id = supervisor.start_run(request).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(100);
+        loop {
+            let snapshot = supervisor.snapshot(&id).unwrap();
+            if snapshot.state.is_finished() {
+                return snapshot;
+            }
+            assert!(std::time::Instant::now() < deadline, "still running");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn assert_a_draft(snapshot: &RunSnapshot) {
+        assert_eq!(snapshot.state, RunState::Succeeded, "{snapshot:?}");
+        let draft = parse_commit_message_result(snapshot.result_text.as_deref().unwrap()).unwrap();
+        assert!(!draft.summary.is_empty());
+        assert!(snapshot.input_tokens.unwrap() > 100, "{snapshot:?}");
+        assert!(snapshot.output_tokens.unwrap() > 0, "{snapshot:?}");
+    }
+
+    #[test]
+    #[ignore = "runs the real claude program"]
+    fn real_claude_writes_a_commit_message() {
+        let snapshot = real_run(AgentAdapter::ClaudeCode, "low", vec![]);
+        assert_a_draft(&snapshot);
+        assert!(snapshot.model_used.unwrap().contains("haiku"));
+    }
+
+    #[test]
+    #[ignore = "runs the real codex program"]
+    fn real_codex_writes_a_commit_message() {
+        assert_a_draft(&real_run(AgentAdapter::Codex, "low", vec![]));
+    }
+
+    /// `GITCRAFT_TEST_GATEWAY` is the address of a stand-in for the Anthropic API that answers
+    /// with the summary "From the fake gateway".
+    #[test]
+    #[ignore = "runs the real claude program against GITCRAFT_TEST_GATEWAY"]
+    fn real_claude_uses_the_base_url_and_key_of_a_profile() {
+        let url = std::env::var("GITCRAFT_TEST_GATEWAY").expect("GITCRAFT_TEST_GATEWAY");
+        let var = |name: &str, value: &str| EnvVar {
+            name: name.into(),
+            value: value.into(),
+        };
+        let snapshot = real_run(
+            AgentAdapter::ClaudeCode,
+            "low",
+            vec![
+                var("ANTHROPIC_BASE_URL", &url),
+                var("ANTHROPIC_API_KEY", "sk-fake-gateway-key"), // gitcraft-allow-secret
+            ],
+        );
+        assert_eq!(snapshot.state, RunState::Succeeded, "{snapshot:?}");
+        assert!(snapshot
+            .result_text
+            .unwrap()
+            .contains("From the fake gateway"));
     }
 }

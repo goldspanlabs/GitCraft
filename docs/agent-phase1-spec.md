@@ -213,10 +213,10 @@ Run in the same empty directory with the same environment. Per adapter:
 
 | Adapter | Command | Reading the result |
 |---|---|---|
-| Claude Code | `claude auth status` | Exit 0 and JSON with `"loggedIn": true` means *Ready*. `authMethod` and `apiProvider` become `auth_detail`. Exit non-zero, or `"loggedIn": false`, means *SignedOut*. Unparseable output means *CannotTell*. |
-| Codex | `codex login status` | Exit 0 means *Ready*. A non-zero exit means *SignedOut*. The logged-out output format and exit code are not documented, so this mapping is a **to-verify** item (see section 12). |
+| Claude Code | `claude auth status` | JSON with `"loggedIn": true` means *Ready*, `false` means *SignedOut* (it then exits 1). `authMethod` and `apiProvider` become `auth_detail`. Unparseable output means *CannotTell*. |
+| Codex | `codex login status` | Exit 0 means *Ready*. A non-zero exit that says "Not logged in" means *SignedOut*. Any other failure (such as a configuration that cannot be loaded) means *CannotTell*. If the profile sets `OPENAI_API_KEY`, "Not logged in" also means *CannotTell*. Verified, see section 12. |
 
-If the selected profile sets a key or custom endpoint (for example `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, or a Codex provider), skip the login check and report *ConfiguredByProfile*. Test agent is the real check for those.
+If the selected profile sets a key or custom endpoint (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, or `CODEX_API_KEY`), skip the login check and report *ConfiguredByProfile*. Test agent is the real check for those.
 
 Checked on this machine (Claude Code 2.1.332, a Linux sandbox that is already signed in): `claude --version` prints `2.1.332 (Claude Code)`, and `claude auth status` prints JSON with `loggedIn`, `authMethod`, `apiProvider`, `configDirectory`, `loginExpiresAt`, and exit code 0. The signed-out output was not checked.
 
@@ -309,26 +309,28 @@ trait Adapter {
 Command, in the empty working directory:
 
 ```
-claude -p "<prompt>" --output-format json --json-schema '<schema>' --tools "" --no-session-persistence [--model M] [--effort E]
+claude -p "<prompt>" --output-format json --json-schema '<schema>' --tools "" --strict-mcp-config --no-session-persistence [--model M] [--effort E]
 ```
 
-with the diff and context on standard input. Verified on this machine from `claude --help` (version 2.1.332): all of these flags exist, `--tools ""` means "none", `--no-session-persistence` and `--json-schema` work only with `--print`, and `--effort` accepts `low`, `medium`, `high`, `xhigh`, `max`. The Claude docs show standard input feeding `claude -p`. Not yet verified, because it needs a real model call: the exact JSON that `--output-format json` returns with `--json-schema`. The docs say a `structured_output` field holds the result. The adapter should use `structured_output` when present, otherwise try to parse the `result` text as JSON, otherwise treat `result` as plain text. Capture real outputs in the spike (section 12) and keep them as test fixtures.
+with the diff and context on standard input. The adapter uses `structured_output` when present, otherwise `result`. Verified against Claude Code 2.1.330 (section 12).
+
+`--tools ""` removes only the built-in tools, so `--strict-mcp-config` (with no `--mcp-config`) keeps the user's MCP servers and connectors out of the run.
 
 Not used: `--bare`, because the Claude docs say it never reads subscription credentials, so it would break sign-in for subscription users. The empty working directory covers project configuration. User-level configuration (the user's own hooks and settings in `~/.claude`) still applies, since it belongs to the user and is trusted.
 
 ### Codex, commit message
 
-Intended command, in the empty working directory, with the schema and output file in that directory:
+Command, in the empty working directory, with the schema and output file in that directory:
 
 ```
-codex exec --sandbox read-only --json --output-schema schema.json -o result.json --ephemeral [-m M] [-c model_reasoning_effort="E"] -
+codex exec --sandbox read-only --json --output-schema schema.json -o result.json --ephemeral --skip-git-repo-check --ignore-rules -c <no-tools settings> [-m M] [-c model_reasoning_effort="E"] -
 ```
 
-All flags except the last two come from the Codex docs. These are **unverified** and listed in section 12: whether `codex exec` requires a Git repository and so needs a flag to skip that check in an empty directory, whether `-` reads the prompt from standard input for `exec`, and whether `-c model_reasoning_effort=…` works on `exec`. Until those are checked on a machine with Codex installed, the Codex adapter ships behind a clear "experimental" label in the Agents pane, or only the Claude adapter ships first. The result is read from the `-o` file.
+The result is read from the `-o` file. The "no-tools settings" (`NO_TOOLS` in `adapters/codex.rs`) switch off the shell, code mode, apps, plugins, hooks, web search and the rest, and `--ignore-rules` stops the user's rules from letting commands out of the sandbox. Section 12 explains why. Verified against codex-cli 0.171.0.
 
 ### What `finish` returns
 
-`result_text` (the JSON or text of the answer), `model_used` and token counts when the output has them (Claude's JSON output reports the model in `modelUsage`), and a message when the run failed. Failures carry the agent's own message when there is one, such as "not signed in".
+`result_text` (the JSON or text of the answer), `model_used` and token counts when the output has them (Claude's JSON output reports models in `modelUsage`, and the one with the most output tokens is named; Codex's events do not name the model), and a message when the run failed. Failures carry the agent's own message when there is one, such as "not signed in".
 
 ## 10. Commit message task
 
@@ -355,9 +357,8 @@ Tests for each rule use real temporary repositories from `tests/common`. They in
 ### What was built, and what is not verified
 
 - `commit_message_input` follows the rules above. Differences and additions: a file such as `.env.example`, `.env.sample`, `.env.template`, or `.env.dist` is **not** treated as a secret, because it is meant to be committed. `composer.lock` and `bun.lockb` are also lock files. Files are chosen smallest first by lines changed, each whole or not at all, and a file that does not fit is listed as `<path> (over the size limit)`. If the output cannot be matched to files (it should always match), the batch is kept as one piece. A name that is not valid text cannot be passed back to git, so it is left out and listed. The totals (`files_changed`, insertions, deletions) count everything staged, including the files left out.
-- The **Claude Code adapter** runs `claude -p <prompt> --output-format json --json-schema <schema> --tools "" --no-session-persistence [--model M] [--effort E]` with the data on standard input. Every flag was confirmed to exist in `claude --help`. **Not verified:** the exact JSON that is printed with `--json-schema`. The adapter reads `structured_output` (or the text of `result`), `is_error`, `modelUsage` (first key as the model), and `usage.input_tokens` and `usage.output_tokens`. These names come from the documentation and are assumptions until a real run is captured.
-- The **Codex adapter** runs `codex exec --sandbox read-only --json --output-schema schema.json -o result.json --ephemeral --skip-git-repo-check [-m M] [-c model_reasoning_effort="E"] -` with the instruction and the data together on standard input, and reads the answer from `result.json`. **Not verified:** that `--skip-git-repo-check` exists and is needed in an empty folder, that `-` reads the prompt from standard input, that `-c model_reasoning_effort=...` works on `exec`, and the shape of the JSON events (only used to find an error message).
-- The tests for both adapters use fixtures written from the documentation, and the end-to-end tests use shell scripts that print what the real programs are assumed to print. They check that the pieces fit together. They cannot show that the real programs behave this way. The spike (section 12) replaces the assumptions with captured output.
+- Both adapters have since been checked against the real programs. See section 12. The fixtures in `rust-core/tests/fixtures/agents/` are captured output.
+- Four tests marked `#[ignore]` run the real programs and shells: `real_claude_writes_a_commit_message`, `real_codex_writes_a_commit_message`, `real_claude_uses_the_base_url_and_key_of_a_profile` (needs `GITCRAFT_TEST_GATEWAY`), and `real_shells_find_a_program_exported_by_their_profile`.
 
 ### Prompt
 
@@ -415,7 +416,9 @@ New and changed files:
 
 ## 12. Spike: verify before building (milestone 0)
 
-Do this first, on a macOS machine with Claude Code and Codex installed and signed in. Each item changes the code if the answer is different, so do them before the adapters.
+The plan was to do this first. It was done after M1 to M9 were written, and the findings below changed the code.
+
+### Questions
 
 1. Capture the **real output** of `claude -p … --output-format json --json-schema …` (and with `--tools ""` and an empty directory) for a tiny staged diff. Save it as a test fixture. Confirm where `structured_output`, the model name, and token counts appear.
 2. Capture `claude auth status` when **signed out** (exit code and output), and with `ANTHROPIC_API_KEY` set to a dummy value.
@@ -425,7 +428,41 @@ Do this first, on a macOS machine with Claude Code and Codex installed and signe
 6. Keychain behavior with the ad-hoc signed build across two builds (does it re-prompt?).
 7. Whether a user-level Claude hook in `~/.claude/settings.json` runs during `claude -p` (it should, and that is acceptable, but note it).
 
-Record the answers in this document, then continue.
+### Findings (macOS 27.2.1, Claude Code 2.1.330, codex-cli 0.171.0, git 2.54)
+
+Every command was run with the environment the app builds (empty, plus the base of section 7). "Signed out" was produced with an empty `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, without touching the real sign-in.
+
+**Status commands**
+
+| Case | Result |
+|---|---|
+| `claude auth status`, signed in | Exit 0, JSON. `loggedIn: true`, `authMethod: "claude.ai"`, `apiProvider: "firstParty"`. It also prints the account's `email`, `orgId` and `orgName`; GitCraft reads none of them. |
+| signed out | Exit 1, JSON with `loggedIn: false`, `authMethod: "none"`. As assumed. |
+| with a dummy `ANTHROPIC_API_KEY` | Exit 0, `loggedIn: true`, `authMethod: "api_key"`, whether or not the key works. The probe skips this check for a profile with a key. |
+| with only `ANTHROPIC_BASE_URL`, signed out | `loggedIn: false`. The probe skips this check too. |
+| `codex login status`, signed in / out | Exit 0 / 1, `Logged in using ChatGPT` / `Not logged in`, both on **standard error** with nothing on standard output. |
+| `CODEX_HOME` that does not exist | Exit 1 with a configuration error. **Fixed:** this was read as *SignedOut*. |
+| signed out with a dummy `OPENAI_API_KEY` | `Not logged in`. |
+
+**Keys and endpoints.** `codex exec` uses `CODEX_API_KEY`. It does **not** use `OPENAI_API_KEY` or `OPENAI_BASE_URL` from the environment (a provider in `~/.codex/config.toml` may name its own variable). **Fixed:** `OPENAI_API_KEY` alone no longer shows *Using key or endpoint*. A signed-out Codex with that variable shows *Can't tell*. A Claude profile with `ANTHROPIC_BASE_URL` and a key works through the supervisor: a stand-in gateway received the profile's key and the answer came back. `HTTP_PROXY` and `HTTPS_PROXY` are not in the base environment, so someone behind a proxy must set them in the profile.
+
+**Claude run.** All flags exist and work. The JSON has `structured_output` (and the same JSON as text in `result`), `is_error`, `modelUsage`, and `usage`. Notes:
+
+- `usage.input_tokens` was 2 while `cache_creation_input_tokens` was 48,926. **Fixed:** the three input counts are added.
+- A failed run still says `subtype: "success"`; `is_error: true` is what counts. The exit code is 1 and `result` holds the message (`Not logged in · Please run /login`, `Invalid API key · Fix external API key`, a model or connection error). `/login` only exists interactively, so that message is replaced with the `claude auth login` command.
+- An unknown `--effort` is ignored with a warning on standard error. An unknown model fails the run.
+- **Fixed:** `--tools ""` left MCP servers loading, including the account's mail and calendar connectors. `--strict-mcp-config` was added, after which the run lists only the `StructuredOutput` tool.
+- Item 7: the user's plugin `SessionStart` hooks run during `claude -p`, and their skills and plugins are loaded. This is accepted as the user's own configuration, but it costs tokens (the first captured run wrote about 49,000 to the cache) and a hook's text can influence the message. `--safe-mode` would switch all of it off; not used, because it was not checked against sign-in setups that live in settings.
+
+**Codex run.** `--skip-git-repo-check` exists and is needed (without it: "Not inside a trusted directory"). `-` reads the prompt from standard input. `-c model_reasoning_effort="low"` works. The schema is accepted with `additionalProperties: false`, and refused without it. `result.json` holds exactly the JSON answer, and is left empty when a run fails. The events are `thread.started`, `turn.started`, `item.completed` (an `agent_message`, or an `error` item that is only a warning), then `turn.completed` with `usage` (its `input_tokens` includes cached input) or `error` and `turn.failed` with `error.message`. API errors arrive as JSON text inside the message. A bad key is retried for about ten seconds first. **Fixed:** token counts are read, the nested message is unwrapped, and a 401 says how to sign in.
+
+**Codex could act, not just answer (fixed).** With the original flags, a run could use the shell (a test prompt read a file outside the working folder), ChatGPT app connectors, and image generation. A user's `~/.codex/rules` that allow commands such as `git push` apply to it. The staged diff is untrusted text, so this was open to prompt injection. The adapter now passes `--ignore-rules` and switches the features off. With `features.code_mode_host=false` a prompt that asked the model to read a file or call a test MCP server got nothing: current models reach every tool through code mode. **Limits:** MCP servers in `config.toml` are still started (their tools were not callable), and a custom provider model that calls tools directly, not through code mode, might still reach an MCP tool. `--ignore-user-config` would close that but also drops the user's model and provider settings. Re-check this when Codex is updated.
+
+**Models and effort.** `--model haiku` resolved to `claude-haiku-5-5`; `sonnet` and `opus` are listed aliases. Codex model names depend on the account (`codex debug models` lists them, but it is a debug command), so no presets are offered. The listed Codex models accept `low` to `max`, so `xhigh` and `max` were added. Some also accept `ultra`, which is not offered.
+
+**Login shell (item 5).** zsh (`.zprofile` and `.zshrc`) and bash (`.bash_profile` and `.profile`) were found with a profile that prints and takes 1 s. A profile that takes longer than the 5 s limit reports not found after one or two attempts (5 to 10 s). fish is not installed here and was **not checked**.
+
+**Keychain (item 6).** KEYCHAIN_FINDINGS
 
 ## 13. Tests
 
@@ -476,8 +513,7 @@ Small pull requests, each leaving the project building and the existing tests pa
 
 ## 16. Open items specific to phase 1
 
-- Everything in section 12 is unknown until the spike runs.
-- Whether Codex ships in phase 1 or one release later depends on spike items 3 and 4.
+- The limits listed under "Codex could act" in section 12, and whether to run Claude Code with `--safe-mode`.
 - `claude` also supports `--input-format stream-json` ("realtime streaming input", from its `--help`). That may be a way to send messages to a running agent, which matters for the review conversation in a later phase. It is not used in phase 1 and was not tested.
 - Phase 2 will reuse the supervisor, so keep `RunRequest` and `RunSnapshot` general (the `task` field and optional fields exist for that).
 

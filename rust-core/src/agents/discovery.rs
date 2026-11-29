@@ -721,4 +721,51 @@ mod tests {
         .unwrap();
         assert_eq!(version.chars().count(), 200);
     }
+
+    /// The real zsh and bash with a home of their own. Ignored by default because Linux CI may
+    /// not have zsh. Run it on a Mac.
+    #[test]
+    #[ignore = "runs the real /bin/zsh and /bin/bash"]
+    fn real_shells_find_a_program_exported_by_their_profile() {
+        for (shell, profile) in [
+            ("/bin/zsh", ".zprofile"),
+            ("/bin/zsh", ".zshrc"),
+            ("/bin/bash", ".bash_profile"),
+            ("/bin/bash", ".profile"),
+        ] {
+            for slow in [false, true] {
+                let mut machine = Machine::new();
+                let tools = machine.root.path().join("tools");
+                fs::create_dir_all(&tools).unwrap();
+                let program = write_script(&tools, "claude", "echo ok");
+                let env = &mut machine.env;
+                env.shell = Some(shell.into());
+                env.shell_timeout = Duration::from_secs(5);
+                // A slow profile that is still within the time limit, or one well over it.
+                let wait = if slow { "sleep 30\n" } else { "sleep 1\n" };
+                fs::write(
+                    env.home.as_ref().unwrap().join(profile),
+                    format!(
+                        "echo 'Welcome back'\n{wait}export PATH=\"{}:$PATH\"\n",
+                        tools.display()
+                    ),
+                )
+                .unwrap();
+                let started = std::time::Instant::now();
+                let outcome = find_binary(AgentAdapter::ClaudeCode, None, env);
+                let took = started.elapsed();
+                println!("{shell} {profile} slow={slow}: {outcome:?} in {took:?}");
+                if slow {
+                    assert_eq!(outcome, FindOutcome::NotFound);
+                    assert!(took < Duration::from_secs(14), "{took:?}");
+                } else {
+                    assert_eq!(
+                        outcome,
+                        found(&program, AgentFoundVia::LoginShell),
+                        "{shell} {profile}"
+                    );
+                }
+            }
+        }
+    }
 }
