@@ -122,19 +122,28 @@ impl RepoSession {
 
     /// Removes every submodule entry from the index, leaving its folder alone.
     fn unstage_submodules(&self) -> Result<(), GitCraftError> {
-        let index = git_cli::run(&self.path, &["ls-files", "--stage", "-z"])?;
+        // Paths stay as bytes: decoding one that isn't UTF-8 would name a different file.
+        let index = git_cli::run_bytes(&self.path, &["ls-files", "--stage", "-z"])?;
         // Each entry is "<mode> <oid> <stage>\t<path>"; mode 160000 is a submodule.
-        let submodules: Vec<&str> = index
-            .split('\0')
-            .filter(|entry| entry.starts_with("160000 "))
-            .filter_map(|entry| entry.split_once('\t').map(|(_, path)| path))
-            .collect();
+        let mut submodules = Vec::new();
+        for entry in index.split(|byte| *byte == 0) {
+            if !entry.starts_with(b"160000 ") {
+                continue;
+            }
+            if let Some(tab) = entry.iter().position(|byte| *byte == b'\t') {
+                submodules.extend_from_slice(&entry[tab + 1..]);
+                submodules.push(0);
+            }
+        }
         if submodules.is_empty() {
             return Ok(());
         }
-        let mut args = vec!["update-index", "--force-remove", "--"];
-        args.extend(submodules);
-        git_cli::mutate(&self.path, &args)?;
+        git_cli::mutate_with(
+            &self.path,
+            &["update-index", "--force-remove", "-z", "--stdin"],
+            &[],
+            submodules,
+        )?;
         Ok(())
     }
 
@@ -202,5 +211,42 @@ impl RepoSession {
     pub fn head_commit_message(&self) -> Result<String, GitCraftError> {
         let output = git_cli::run(&self.path, &["log", "-1", "--format=%B"])?;
         Ok(output.trim_end().to_owned())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path, process::Command};
+
+    use crate::RepoSession;
+
+    fn run(dir: &Path, command: &mut Command) -> Vec<u8> {
+        let output = command.current_dir(dir).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    }
+
+    /// The path goes into the index only, since APFS rejects non-UTF-8 file names.
+    #[test]
+    fn unstage_submodules_removes_a_non_utf8_path() {
+        let dir = tempfile::tempdir().unwrap();
+        run(dir.path(), Command::new("git").args(["init", "-q"]));
+        let mut entry = format!("160000,{},", "1".repeat(40)).into_bytes();
+        entry.extend_from_slice(b"lib-\xff");
+        run(
+            dir.path(),
+            Command::new("git")
+                .args(["update-index", "--add", "--cacheinfo"])
+                .arg(OsStr::from_bytes(&entry)),
+        );
+        let session = RepoSession::new(dir.path().to_str().unwrap().into()).unwrap();
+
+        session.unstage_submodules().unwrap();
+
+        let index = run(
+            dir.path(),
+            Command::new("git").args(["ls-files", "--stage"]),
+        );
+        assert!(index.is_empty(), "{}", String::from_utf8_lossy(&index));
     }
 }
