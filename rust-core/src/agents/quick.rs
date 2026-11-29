@@ -247,48 +247,75 @@ fn stop_command(child: &mut Child, leader: u32) {
     let _ = child.wait();
 }
 
-/// The short commands running now: the leader of each one's process group, and a flag that
-/// asks it to stop. The app stops these when it quits, so a check that is still running does not
-/// outlive it.
-static ACTIVE: Mutex<Vec<(u32, Arc<AtomicBool>)>> = Mutex::new(Vec::new());
-
-/// Takes a command off the list of running ones when it ends, however it ends.
-struct Registered(u32);
-
-impl Registered {
-    fn new(leader: u32, cancel: &Arc<AtomicBool>) -> Self {
-        ACTIVE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push((leader, Arc::clone(cancel)));
-        Registered(leader)
-    }
+/// The short commands running now, and whether new ones are refused. The app stops these when it
+/// quits, so a check that is still running does not outlive it.
+///
+/// A command is started and listed while this is locked, and a stop is made while it is locked,
+/// so a command is never started after the stop looked, and never missed between starting and
+/// being listed.
+struct Registry {
+    /// Set by a stop for good: no command starts after it.
+    refusing: bool,
+    /// The leader of each command's process group, and a flag that asks that command to stop.
+    active: Vec<(u32, Arc<AtomicBool>)>,
 }
 
-impl Drop for Registered {
-    fn drop(&mut self) {
-        ACTIVE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|(leader, _)| *leader != self.0);
-    }
-}
+static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
+    refusing: false,
+    active: Vec::new(),
+});
 
-/// Stops the running short commands whose group leader `which` accepts, and everything they
-/// started. Each returns `QuickError::Stopped` to its caller.
-fn stop_where(which: impl Fn(u32) -> bool) {
-    let active = ACTIVE
+fn lock(registry: &Mutex<Registry>) -> std::sync::MutexGuard<'_, Registry> {
+    registry
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    for (leader, cancel) in active.iter().filter(|(leader, _)| which(*leader)) {
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Takes a command off the list when it ends, however it ends.
+struct Listed<'a> {
+    registry: &'a Mutex<Registry>,
+    leader: u32,
+}
+
+impl Drop for Listed<'_> {
+    fn drop(&mut self) {
+        lock(self.registry)
+            .active
+            .retain(|(leader, _)| *leader != self.leader);
+    }
+}
+
+/// Stops the listed commands whose group leader `which` accepts, and everything they started.
+/// Each returns `QuickError::Stopped` to its caller. With `refuse`, no command starts after this.
+fn stop_in(registry: &Mutex<Registry>, which: impl Fn(u32) -> bool, refuse: bool) {
+    let mut state = lock(registry);
+    if refuse {
+        state.refusing = true;
+    }
+    for (leader, cancel) in state.active.iter().filter(|(leader, _)| which(*leader)) {
         cancel.store(true, Ordering::Release);
         kill_group(*leader);
     }
 }
 
-/// Stops every short command running now (the agent checks). Used when the app quits.
+/// Waits until no command is listed, or `limit` has passed. A listed command is removed only
+/// once its own cleanup is done (the command and its group ended, its readers joined).
+fn wait_until_idle(registry: &Mutex<Registry>, limit: Duration) {
+    let until = Instant::now() + limit;
+    while Instant::now() < until && !lock(registry).active.is_empty() {
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn stop_all_in(registry: &Mutex<Registry>, limit: Duration) {
+    stop_in(registry, |_| true, true);
+    wait_until_idle(registry, limit);
+}
+
+/// Stops every short command running now (the agent checks), refuses new ones, and waits for
+/// them to be cleaned up. Used when the app quits.
 pub fn stop_active_commands() {
-    stop_where(|_| true);
+    stop_all_in(&REGISTRY, Duration::from_secs(3));
 }
 
 /// Runs `program` with `args` in `cwd`, with exactly the environment `env` and no standard
@@ -297,6 +324,17 @@ pub fn stop_active_commands() {
 /// When this returns, the command and everything in its process group are stopped and the
 /// reader threads have ended.
 pub fn run_quick(
+    program: &Path,
+    args: &[&str],
+    env: &ChildEnv,
+    cwd: &Path,
+    timeout: Duration,
+) -> Result<QuickOutput, QuickError> {
+    run_quick_in(&REGISTRY, program, args, env, cwd, timeout)
+}
+
+fn run_quick_in(
+    registry: &Mutex<Registry>,
     program: &Path,
     args: &[&str],
     env: &ChildEnv,
@@ -313,11 +351,20 @@ pub fn run_quick(
         .process_group(0);
     env.apply(&mut command);
 
-    let mut child =
-        spawn_retrying(&mut command).map_err(|err| QuickError::Spawn(err.to_string()))?;
-    let leader = child.id();
     let cancel = Arc::new(AtomicBool::new(false));
-    let _registered = Registered::new(leader, &cancel);
+    let (mut child, leader) = {
+        // Started and listed under one lock hold, so a stop sees it or refuses it.
+        let mut state = lock(registry);
+        if state.refusing {
+            return Err(QuickError::Stopped);
+        }
+        let child =
+            spawn_retrying(&mut command).map_err(|err| QuickError::Spawn(err.to_string()))?;
+        let leader = child.id();
+        state.active.push((leader, Arc::clone(&cancel)));
+        (child, leader)
+    };
+    let _listed = Listed { registry, leader };
     let stop = Arc::new(AtomicBool::new(false));
     let readers = [
         child
@@ -775,12 +822,19 @@ mod tests {
         );
     }
 
+    fn new_registry() -> Mutex<Registry> {
+        Mutex::new(Registry {
+            refusing: false,
+            active: Vec::new(),
+        })
+    }
+
     #[test]
-    fn a_running_command_is_stopped_when_asked_and_reports_it() {
+    fn a_running_command_is_stopped_with_its_helpers_and_nothing_starts_after() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("pid");
-        // A helper in the command's group as well, which must go too.
         let helper_file = dir.path().join("helper");
+        // A helper in the command's group as well, which must go too.
         let script = write_script(
             dir.path(),
             "slow",
@@ -790,11 +844,24 @@ mod tests {
                 pid_file.display()
             ),
         );
+        // A registry of its own, so this does not touch other tests' commands.
+        let registry = Arc::new(new_registry());
         let env = env_with(&[]);
-        let cwd = dir.path().to_path_buf();
+        let (script_for_run, cwd, registry_for_run) = (
+            script.clone(),
+            dir.path().to_path_buf(),
+            Arc::clone(&registry),
+        );
         let runner = std::thread::spawn(move || {
             let started = Instant::now();
-            let result = run_quick(&script, &[], &env, &cwd, Duration::from_secs(60));
+            let result = run_quick_in(
+                &registry_for_run,
+                &script_for_run,
+                &[],
+                &env,
+                &cwd,
+                Duration::from_secs(60),
+            );
             (result, started.elapsed())
         });
         let read = |path: &std::path::Path| -> u32 {
@@ -810,15 +877,32 @@ mod tests {
         };
         let leader = read(&pid_file);
         let helper = read(&helper_file);
-        // Only this command is stopped, not other tests' commands running at the same time.
-        stop_where(|candidate| candidate == leader);
+
+        stop_all_in(&registry, Duration::from_secs(5));
+        // When the stop returns, the command's own cleanup is done: it is off the list.
+        assert!(
+            lock(&registry).active.is_empty(),
+            "still listed after the stop"
+        );
         let (result, took) = runner.join().unwrap();
         assert_eq!(result.unwrap_err(), QuickError::Stopped);
         assert!(took < Duration::from_secs(10), "took {took:?}");
         assert!(wait_until_gone(leader, 5), "the command is still running");
         assert!(wait_until_gone(helper, 5), "its helper is still running");
-        // It is off the list of running commands.
-        assert!(!ACTIVE.lock().unwrap().iter().any(|(l, _)| *l == leader));
+
+        // Nothing starts after a stop, such as a retry by a lookup that was stopped.
+        let marker = dir.path().join("started");
+        let again = write_script(dir.path(), "again", &format!("touch {}", marker.display()));
+        let result = run_quick_in(
+            &registry,
+            &again,
+            &[],
+            &env_with(&[]),
+            dir.path(),
+            Duration::from_secs(5),
+        );
+        assert_eq!(result.unwrap_err(), QuickError::Stopped);
+        assert!(!marker.exists(), "a command started after the stop");
     }
 
     #[test]
