@@ -38,11 +38,6 @@
 - **First-class Git worktrees:** Create, lock, prune, and switch between linked worktrees with live dirty counts across sibling checkouts.
 - **Markdown preview with rich diffs:** Toggle between raw diff and rendered Markdown in-place when inspecting `.md` files, with inline added/removed block highlights and relative image support.
 
-Undo history is kept per checkout. First commits, branch creation with checkout, and operations
-finished through conflict continuation do not record an undo step. Stash, discard, hard reset,
-and remote changes also have no undo step. Undoing a mixed reset preserves files but does not
-recover their earlier staging. A remote tag failure can leave its local create/delete completed.
-
 ## Performance
 
 Most Git clients slow down or eat gigabytes of RAM as repositories grow. GitCraft is built
