@@ -494,6 +494,9 @@ interface RepoSession {
   void discard_all();
 
   [Throws=GitCraftError]
+  boolean discard_all_if_idle();
+
+  [Throws=GitCraftError]
   sequence<RemoteInfo> list_remotes();
 
   [Throws=GitCraftError]
