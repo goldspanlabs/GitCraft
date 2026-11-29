@@ -56,6 +56,7 @@ extension RepoTab {
 
     enum DestructiveAction: Identifiable {
         case discardFile(path: String)
+        case discardAll(fileCount: Int)
         case deleteBranch(name: String, force: Bool)
         case forceDeleteBranch(name: String)
         case deleteRemoteBranch(name: String)
@@ -74,6 +75,7 @@ extension RepoTab {
         var id: String {
             switch self {
             case let .discardFile(path): return "discard-\(path)"
+            case .discardAll: return "discard-all"
             case let .deleteBranch(name, force): return "del-branch-\(name)-\(force)"
             case let .forceDeleteBranch(name): return "force-del-branch-\(name)"
             case let .deleteRemoteBranch(name): return "del-remote-branch-\(name)"
@@ -94,6 +96,7 @@ extension RepoTab {
         var title: String {
             switch self {
             case let .discardFile(path): return "Discard changes to \"\(path)\"?"
+            case .discardAll: return "Discard all changes?"
             case let .deleteBranch(name, _): return "Delete branch \"\(name)\"?"
             case let .forceDeleteBranch(name): return "Branch \"\(name)\" isn't merged"
             case let .deleteRemoteBranch(name): return "Delete remote branch \"\(name)\"?"
@@ -116,6 +119,9 @@ extension RepoTab {
             switch self {
             case .discardFile:
                 return "This will permanently revert your uncommitted changes to this file."
+            case let .discardAll(fileCount):
+                let files = fileCount == 1 ? "1 file" : "\(fileCount) files"
+                return "This discards all staged and unstaged changes in \(files) and deletes untracked files. Ignored files are kept. Discarded changes can't be recovered from GitCraft."
             case .deleteBranch:
                 return "This will delete the local branch reference."
             case .forceDeleteBranch:
@@ -158,6 +164,7 @@ extension RepoTab {
         var confirmLabel: String {
             switch self {
             case .discardFile: return "Discard"
+            case .discardAll: return "Discard All"
             case .deleteBranch, .deleteRemoteBranch, .deleteTag: return "Delete"
             case .removeRemote: return "Remove"
             case .forceDeleteBranch: return "Force Delete"
