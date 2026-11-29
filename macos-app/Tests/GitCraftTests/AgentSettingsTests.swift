@@ -86,4 +86,12 @@ final class AgentSettingsTests: XCTestCase {
         XCTAssertFalse(model.hasSecret(profileID: "p1", name: "ANTHROPIC_API_KEY"))
         XCTAssertNil(model.settings.choice(for: .claudeCode).profileID)
     }
+
+    func testOnlyQueuedAndRunningRunsAreUnfinished() {
+        XCTAssertFalse(RunState.queued.isFinished)
+        XCTAssertFalse(RunState.running.isFinished)
+        for state in [RunState.succeeded, .failed, .cancelled, .timedOut] {
+            XCTAssertTrue(state.isFinished)
+        }
+    }
 }

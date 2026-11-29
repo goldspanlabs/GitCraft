@@ -153,6 +153,8 @@ final class RepoTab: ObservableObject, Identifiable {
     @Published var searchQuery = ""
     /// The commit message being typed. Only the composer's fields watch it.
     let commitDraft = CommitDraft()
+    /// Progress of an agent-written commit message. Only the composer's controls watch it.
+    let commitMessageGeneration = CommitMessageGeneration()
     /// Whether the draft has no summary to commit, the one thing about the message that the
     /// rest of the tab's views depend on.
     @Published private(set) var isCommitSummaryBlank = true
