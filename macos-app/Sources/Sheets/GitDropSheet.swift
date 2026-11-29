@@ -48,6 +48,9 @@ struct GitDropSheet: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             .frame(width: 440, alignment: .leading)
+            // Without its own element, the identifier is pushed down onto the children and
+            // replaces the operation picker's.
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("git-drop-preview")
         }
     }

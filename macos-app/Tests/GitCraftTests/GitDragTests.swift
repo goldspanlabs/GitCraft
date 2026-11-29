@@ -90,7 +90,6 @@ final class GitDragTests: XCTestCase {
         board.clearContents()
         board.setString(source, forType: .string)
         XCTAssertNil(GitDragPayload.read(from: board))
-        XCTAssertTrue(payload().itemProvider.hasItemConformingToTypeIdentifier(GitDragPayload.typeIdentifier))
     }
     func testGapDropsReorderOnlyOneCommitAndRowCentersStillSquash() {
         XCTAssertEqual(resolve(payload(), .reorder(after: older)).action, .reorder)

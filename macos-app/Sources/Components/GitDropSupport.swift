@@ -4,11 +4,6 @@ import SwiftUI
 extension GitDragPayload {
     static let pasteboardType = NSPasteboard.PasteboardType(typeIdentifier)
 
-    var itemProvider: NSItemProvider {
-        guard let data else { return NSItemProvider() }
-        return NSItemProvider(item: data as NSData, typeIdentifier: Self.typeIdentifier)
-    }
-
     static func read(from pasteboard: NSPasteboard) -> Self? {
         guard let data = pasteboard.data(forType: pasteboardType) else { return nil }
         return decode(data)
@@ -42,17 +37,17 @@ private struct GitSidebarDropDelegate: DropDelegate {
     private func update() {
         let result = resolution()
         highlighted = result?.isAllowed == true
-        tab.gitDragHint = result?.hint
+        tab.showGitDragHint(result?.hint)
     }
 
     func dropExited(info: DropInfo) {
         highlighted = false
-        tab.gitDragHint = nil
+        tab.showGitDragHint(nil)
     }
 
     func performDrop(info: DropInfo) -> Bool {
         highlighted = false
-        tab.gitDragHint = nil
+        tab.showGitDragHint(nil)
         guard let payload = GitDragPayload.read(from: NSPasteboard(name: .drag)),
               resolution()?.isAllowed == true else { return false }
         tab.receiveGitDrop(payload, target: target, option: NSEvent.modifierFlags.contains(.option))
