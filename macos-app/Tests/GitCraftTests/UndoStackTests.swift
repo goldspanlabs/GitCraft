@@ -1054,13 +1054,15 @@ final class UndoStackTests: XCTestCase {
     }
 
     @MainActor
-    func testContinuingAResolvedRebaseDoesNotOfferAnUndoEntry() async throws {
+    func testContinuingAResolvedRebaseCanBeUndoneAndRedone() async throws {
         try git(["checkout", "-q", "other"], in: repo)
         try write("README.md", "other side\n")
         try git(["commit", "-q", "-am", "other side"], in: repo)
         try git(["checkout", "-q", "main"], in: repo)
         try write("README.md", "main side\n")
         try git(["commit", "-q", "-am", "main side"], in: repo)
+        let original = try rev("main")
+        try write("untracked.txt", "keep me\n")
         let tab = try RepoTab(url: repo)
         defer { tab.stopWatcher() }
         tab.rebaseOnto(try rev("other"))
@@ -1072,8 +1074,22 @@ final class UndoStackTests: XCTestCase {
             !FileManager.default.fileExists(atPath: self.repo.appendingPathComponent(".git/rebase-merge").path) && !tab.isBusy
         }
         XCTAssertNil(tab.errorMessage)
-        XCTAssertFalse(tab.canUndo, "Continue has no pre-operation undo record")
+        XCTAssertEqual(tab.undoMenuTitle, "Undo Rebase")
         XCTAssertEqual(try read("README.md"), "resolved\n")
+        let rebased = try rev("main")
+
+        tab.undo()
+        try await waitFor("the undo") { try self.rev("main") == original && tab.undoStack.isEmpty && !tab.isBusy }
+        XCTAssertNil(tab.errorMessage)
+        XCTAssertEqual(try git(["symbolic-ref", "--short", "HEAD"], in: repo), "main\n")
+        XCTAssertEqual(try read("README.md"), "main side\n")
+        XCTAssertEqual(try read("untracked.txt"), "keep me\n")
+
+        tab.redo()
+        try await waitFor("the redo") { try self.rev("main") == rebased && tab.latestUndo != nil && !tab.isBusy }
+        XCTAssertNil(tab.errorMessage)
+        XCTAssertEqual(try read("README.md"), "resolved\n")
+        XCTAssertEqual(try read("untracked.txt"), "keep me\n")
     }
 
     @MainActor
