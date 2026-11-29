@@ -815,6 +815,9 @@ fn unrelated_hard_links_and_ignored_caches_do_not_block_replay() {
         for index in 0..1000 {
             write(dir.path(), &format!("cache/{index}"), "cached\n");
         }
+        // Creating a hard link changes the tracked inode's ctime. Refresh its
+        // stat cache so this tests pathname protection, not Git's stale-index check.
+        run_git(dir.path(), &["update-index", "--refresh"]);
         replay(&session, &moved, true).unwrap();
         assert_eq!(head(dir.path()), moved.after.oid);
         assert_eq!(fs::read(dir.path().join("backup")).unwrap(), b"alpha\n");
