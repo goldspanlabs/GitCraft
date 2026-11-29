@@ -446,71 +446,115 @@ impl RepoSession {
         Ok(())
     }
 
-    /// Git may overwrite ignored files during checkout or reset --keep. Check all
-    /// untracked paths (without ignore exclusions), including file/directory collisions.
-    /// Tracked-file protection remains Git's responsibility.
+    /// Probe only paths Git will materialize. Collapse wholly untracked directories,
+    /// so ignored caches are not enumerated unless a restored path enters them.
+    /// Filesystem identities retain case/normalization alias protection; tracked
+    /// leaves are owned by Git, so unrelated hard links do not cause false conflicts.
     fn check_untracked_collisions(&self, target: &str) -> Result<(), GitCraftError> {
-        let local = git_cli::run(&self.path, &["ls-files", "--others", "-z"])?;
+        use std::{
+            collections::{HashMap, HashSet},
+            io::ErrorKind,
+            os::unix::fs::MetadataExt,
+            path::Path,
+        };
+        let incoming = git_cli::run(
+            &self.path,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-renames",
+                "--name-only",
+                "--diff-filter=ACMT",
+                "-z",
+                "HEAD",
+                target,
+                "--",
+            ],
+        )?;
+        if incoming.is_empty() {
+            return Ok(());
+        }
+        let local = git_cli::run(
+            &self.path,
+            &[
+                "ls-files",
+                "--others",
+                "--directory",
+                "--no-empty-directory",
+                "-z",
+            ],
+        )?;
         if local.is_empty() {
             return Ok(());
         }
-        let tree = git_cli::run(&self.path, &["ls-tree", "-r", "--name-only", "-z", target])?;
-        use std::{collections::HashSet, io::ErrorKind, os::unix::fs::MetadataExt, path::Path};
-        let identity = |metadata: std::fs::Metadata| (metadata.dev(), metadata.ino());
+        let index = git_cli::run(&self.path, &["ls-files", "-z"])?;
+        let tracked: HashSet<_> = index.split('\0').collect();
+        let identity = |metadata: &std::fs::Metadata| (metadata.dev(), metadata.ino());
         let mut files = HashSet::new();
         let mut directories = HashSet::new();
+        let mut collapsed = HashSet::new();
         let mut visited = HashSet::new();
-        for path in local.split('\0').filter(|p| !p.is_empty()) {
-            files.insert(identity(std::fs::symlink_metadata(self.path.join(path))?));
-            for parent in Path::new(path)
+        for name in local.split('\0').filter(|p| !p.is_empty()) {
+            let path = Path::new(name.trim_end_matches('/'));
+            let metadata = std::fs::symlink_metadata(self.path.join(path))?;
+            if metadata.is_dir() {
+                collapsed.insert(identity(&metadata));
+                directories.insert(identity(&metadata));
+            } else {
+                files.insert(identity(&metadata));
+            }
+            for parent in path
                 .ancestors()
                 .skip(1)
                 .filter(|p| !p.as_os_str().is_empty())
             {
                 if visited.insert(parent) {
-                    directories
-                        .insert(identity(std::fs::symlink_metadata(self.path.join(parent))?));
+                    directories.insert(identity(&std::fs::symlink_metadata(
+                        self.path.join(parent),
+                    )?));
                 }
             }
         }
-        // Ask the filesystem to resolve names rather than approximating its case or
-        // Unicode normalization rules. A target leaf may alias a local leaf or a
-        // directory containing local data. A target ancestor may alias a local file.
-        for path in tree.split('\0').filter(|p| !p.is_empty()) {
-            let collision = match std::fs::symlink_metadata(self.path.join(path)) {
-                Ok(metadata) => {
-                    let id = identity(metadata);
-                    files.contains(&id) || directories.contains(&id)
+        let mut cache = HashMap::new();
+        for name in incoming.split('\0').filter(|p| !p.is_empty()) {
+            let path = Path::new(name);
+            let prefixes: Vec<_> = path
+                .ancestors()
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect();
+            let mut inside_untracked = false;
+            for prefix in prefixes.into_iter().rev() {
+                let entry = if let Some(entry) = cache.get(prefix) {
+                    *entry
+                } else {
+                    let entry = match std::fs::symlink_metadata(self.path.join(prefix)) {
+                        Ok(metadata) => Some((metadata.is_dir(), identity(&metadata))),
+                        Err(error) if error.kind() == ErrorKind::NotFound => None,
+                        Err(error) => return Err(error.into()),
+                    };
+                    cache.insert(prefix, entry);
+                    entry
+                };
+                let Some((is_dir, id)) = entry else {
+                    break;
+                };
+                let leaf = prefix == path;
+                // A tracked file may be replaced by another tracked file or by a
+                // directory. Git protects its edits; a backup hard link is separate.
+                if !is_dir && prefix.to_str().is_some_and(|p| tracked.contains(p)) {
+                    break;
                 }
-                Err(error) if error.kind() == ErrorKind::NotFound => false,
-                Err(error) if error.kind() == ErrorKind::NotADirectory => {
-                    let mut blocked = false;
-                    for parent in Path::new(path)
-                        .ancestors()
-                        .skip(1)
-                        .filter(|p| !p.as_os_str().is_empty())
-                    {
-                        match std::fs::symlink_metadata(self.path.join(parent)) {
-                            Ok(metadata) => {
-                                blocked = files.contains(&identity(metadata));
-                                break;
-                            }
-                            Err(error)
-                                if matches!(
-                                    error.kind(),
-                                    ErrorKind::NotFound | ErrorKind::NotADirectory
-                                ) => {}
-                            Err(error) => return Err(error.into()),
-                        }
-                    }
-                    blocked
+                let collision = if is_dir {
+                    leaf && directories.contains(&id)
+                } else {
+                    inside_untracked || files.contains(&id)
+                };
+                if collision {
+                    return Err(GitCraftError::message(format!(
+                        "Move or stash the untracked or ignored data at '{}' first: this would overwrite it.", prefix.display()
+                    )));
                 }
-                Err(error) => return Err(error.into()),
-            };
-            if collision {
-                return Err(GitCraftError::message(format!(
-                    "Move or stash the untracked or ignored data at '{path}' first: this would overwrite it."
-                )));
+                inside_untracked |= collapsed.contains(&id);
             }
         }
         Ok(())

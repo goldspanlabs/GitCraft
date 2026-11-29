@@ -733,3 +733,91 @@ fn case_variant_ignored_collisions_follow_the_checkout_filesystem() {
         }
     }
 }
+
+#[test]
+fn ignored_symlink_ancestors_are_preserved_regardless_of_the_link_target() {
+    use std::os::unix::fs::symlink;
+    for checkout in [false, true] {
+        for contents in ["dangling", "directory", "existing-leaf"] {
+            let dir = init_repo_with_commit();
+            run_git(dir.path(), &["checkout", "-b", "source"]);
+            fs::create_dir(dir.path().join("build")).unwrap();
+            let target = commit_file(dir.path(), "build/committed", "committed\n", "target");
+            run_git(dir.path(), &["checkout", "main"]);
+            let session = open(dir.path());
+            let moved = if checkout {
+                session.checkout_branch("source".into()).unwrap().unwrap()
+            } else {
+                session.cherry_pick(target).unwrap().unwrap()
+            };
+            if checkout {
+                session
+                    .undo_checkout(moved.after.clone(), moved.before.clone())
+                    .unwrap();
+            } else {
+                replay(&session, &moved, false).unwrap();
+            }
+            write(dir.path(), ".git/info/exclude", "build\ncache\n");
+            if contents != "dangling" {
+                fs::create_dir(dir.path().join("cache")).unwrap();
+                write(dir.path(), "cache/valuable", "local bytes\n");
+                if contents == "existing-leaf" {
+                    write(dir.path(), "cache/committed", "local leaf\n");
+                }
+            }
+            symlink("cache", dir.path().join("build")).unwrap();
+            let before = state(dir.path());
+            let result = if checkout {
+                session.undo_checkout(moved.before.clone(), moved.after.clone())
+            } else {
+                replay(&session, &moved, true)
+            };
+            assert!(result.is_err(), "checkout={checkout}, contents={contents}");
+            assert_eq!(state(dir.path()), before);
+            assert_eq!(
+                fs::read_link(dir.path().join("build")).unwrap(),
+                Path::new("cache")
+            );
+            if contents != "dangling" {
+                assert_eq!(
+                    fs::read(dir.path().join("cache/valuable")).unwrap(),
+                    b"local bytes\n"
+                );
+            }
+            if contents == "existing-leaf" {
+                assert_eq!(
+                    fs::read(dir.path().join("cache/committed")).unwrap(),
+                    b"local leaf\n"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unrelated_hard_links_and_ignored_caches_do_not_block_replay() {
+    for change_linked_file in [false, true] {
+        let dir = init_repo_with_commit();
+        run_git(dir.path(), &["checkout", "-b", "source"]);
+        let changed = if change_linked_file {
+            "a.txt"
+        } else {
+            "changed.txt"
+        };
+        let target = commit_file(dir.path(), changed, "committed\n", "target");
+        run_git(dir.path(), &["checkout", "main"]);
+        let session = open(dir.path());
+        let moved = session.cherry_pick(target).unwrap().unwrap();
+        replay(&session, &moved, false).unwrap();
+        fs::hard_link(dir.path().join("a.txt"), dir.path().join("backup")).unwrap();
+        write(dir.path(), ".git/info/exclude", "cache\n");
+        fs::create_dir(dir.path().join("cache")).unwrap();
+        for index in 0..1000 {
+            write(dir.path(), &format!("cache/{index}"), "cached\n");
+        }
+        replay(&session, &moved, true).unwrap();
+        assert_eq!(head(dir.path()), moved.after.oid);
+        assert_eq!(fs::read(dir.path().join("backup")).unwrap(), b"alpha\n");
+        assert_eq!(fs::read(dir.path().join("cache/999")).unwrap(), b"cached\n");
+    }
+}
