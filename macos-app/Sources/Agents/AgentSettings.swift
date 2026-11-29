@@ -61,7 +61,7 @@ struct AgentSettings: Codable, Equatable {
     var profiles: [AgentProfile] = []
     /// The adapter used for commit messages, as a raw name.
     var commitMessageAdapter = AgentSettings.claudeKey
-    var commitMessagePresetID = "conventional"
+    var commitMessagePresetID = "imperative"
 
     static let claudeKey = "claudeCode"
     static let codexKey = "codex"

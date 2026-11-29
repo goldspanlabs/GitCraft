@@ -1,3 +1,4 @@
+import Security
 import XCTest
 @testable import GitCraft
 
@@ -101,6 +102,98 @@ final class AgentSettingsTests: XCTestCase {
         XCTAssertFalse(RunState.running.isFinished)
         for state in [RunState.succeeded, .failed, .cancelled, .timedOut] {
             XCTAssertTrue(state.isFinished)
+        }
+    }
+
+    /// The real Keychain, under a service of its own. Skipped where there is none to write to.
+    func testTheKeychainSavesReadsReplacesAndRemovesASecret() throws {
+        let keychain = AgentKeychain(service: "GitCraft.tests.\(UUID().uuidString)")
+        do {
+            try keychain.setSecret("sk-test-value", profileID: "p1", name: "KEY")
+        } catch {
+            throw XCTSkip("No Keychain to write to: \(error.localizedDescription)")
+        }
+        defer { try? keychain.removeSecrets(profileID: "p1") }
+        XCTAssertTrue(keychain.hasSecret(profileID: "p1", name: "KEY"))
+        XCTAssertEqual(try keychain.secret(profileID: "p1", name: "KEY"), "sk-test-value")
+
+        try keychain.setSecret("sk-test-other", profileID: "p1", name: "KEY")
+        XCTAssertEqual(try keychain.secret(profileID: "p1", name: "KEY"), "sk-test-other")
+
+        // Removing one profile leaves the others, even one whose id starts the same way.
+        try keychain.setSecret("sk-test-value", profileID: "p10", name: "KEY")
+        defer { try? keychain.removeSecrets(profileID: "p10") }
+        try keychain.removeSecrets(profileID: "p1")
+        XCTAssertFalse(keychain.hasSecret(profileID: "p1", name: "KEY"))
+        XCTAssertNil(try keychain.secret(profileID: "p1", name: "KEY"))
+        XCTAssertTrue(keychain.hasSecret(profileID: "p10", name: "KEY"))
+    }
+
+    func testASaveThatFailsKeepsTheSecretThatWasThere() throws {
+        var keychain = AgentKeychain(service: "GitCraft.tests.\(UUID().uuidString)")
+        do {
+            try keychain.setSecret("sk-test-value", profileID: "p1", name: "KEY")
+        } catch {
+            throw XCTSkip("No Keychain to write to: \(error.localizedDescription)")
+        }
+        let working = keychain
+        defer { try? working.removeSecrets(profileID: "p1") }
+
+        keychain.addItem = { _ in errSecNotAvailable }
+        XCTAssertThrowsError(try keychain.setSecret("sk-test-other", profileID: "p1", name: "KEY"))
+
+        XCTAssertTrue(working.hasSecret(profileID: "p1", name: "KEY"))
+        XCTAssertEqual(try working.secret(profileID: "p1", name: "KEY"), "sk-test-value")
+    }
+
+    func testASaveThatCannotMoveTheNewItemIntoPlaceStillKeepsIt() throws {
+        var keychain = AgentKeychain(service: "GitCraft.tests.\(UUID().uuidString)")
+        do {
+            try keychain.setSecret("sk-test-value", profileID: "p1", name: "KEY")
+        } catch {
+            throw XCTSkip("No Keychain to write to: \(error.localizedDescription)")
+        }
+        let working = keychain
+        defer { try? working.removeSecrets(profileID: "p1") }
+
+        keychain.updateItem = { _, _ in errSecNotAvailable }
+        try keychain.setSecret("sk-test-other", profileID: "p1", name: "KEY")
+        XCTAssertTrue(working.hasSecret(profileID: "p1", name: "KEY"))
+        XCTAssertEqual(try working.secret(profileID: "p1", name: "KEY"), "sk-test-other")
+
+        // The value left pending survives a further save that fails.
+        keychain = working
+        keychain.addItem = { _ in errSecNotAvailable }
+        XCTAssertThrowsError(try keychain.setSecret("sk-test-third", profileID: "p1", name: "KEY"))
+        XCTAssertEqual(try working.secret(profileID: "p1", name: "KEY"), "sk-test-other")
+
+        // And removing the secret leaves nothing behind.
+        try working.setSecret("", profileID: "p1", name: "KEY")
+        XCTAssertFalse(working.hasSecret(profileID: "p1", name: "KEY"))
+    }
+
+    /// The profile editor takes any text as a name, so no name may reach another's item.
+    func testReplacingASecretNeverTouchesOneWithAnotherName() throws {
+        let keychain = AgentKeychain(service: "GitCraft.tests.\(UUID().uuidString)")
+        do {
+            try keychain.setSecret("sk-test-value", profileID: "p1", name: "KEY")
+        } catch {
+            throw XCTSkip("No Keychain to write to: \(error.localizedDescription)")
+        }
+        defer { try? keychain.removeSecrets(profileID: "p1") }
+        let others = ["KEY#new", "KEY.pending", "KEY/new"]
+        for name in others {
+            try keychain.setSecret("sk-test-\(name)", profileID: "p1", name: name)
+        }
+
+        try keychain.setSecret("sk-test-other", profileID: "p1", name: "KEY")
+        for name in others {
+            XCTAssertEqual(try keychain.secret(profileID: "p1", name: name), "sk-test-\(name)", name)
+        }
+        try keychain.setSecret("", profileID: "p1", name: "KEY")
+        XCTAssertFalse(keychain.hasSecret(profileID: "p1", name: "KEY"))
+        for name in others {
+            XCTAssertTrue(keychain.hasSecret(profileID: "p1", name: name), name)
         }
     }
 

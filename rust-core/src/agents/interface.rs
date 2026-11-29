@@ -76,7 +76,7 @@ pub fn agent_model_presets(adapter: AgentAdapter) -> Vec<String> {
 pub fn agent_effort_levels(adapter: AgentAdapter) -> Vec<String> {
     let levels: &[&str] = match adapter {
         AgentAdapter::ClaudeCode => &["low", "medium", "high", "xhigh", "max"],
-        AgentAdapter::Codex => &["low", "medium", "high"],
+        AgentAdapter::Codex => &["low", "medium", "high", "xhigh", "max"],
     };
     levels.iter().map(|level| (*level).to_owned()).collect()
 }

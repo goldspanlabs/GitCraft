@@ -1,6 +1,15 @@
 import Combine
 import Foundation
 
+/// A saved secret that could not be read, naming its variable.
+struct AgentSecretUnreadable: Error, LocalizedError {
+    let name: String
+    let underlying: Error
+    var errorDescription: String? {
+        "Could not read \(name) from the Keychain, so the agent was not started. \(underlying.localizedDescription)"
+    }
+}
+
 extension RunState {
     var isFinished: Bool {
         switch self {
@@ -127,8 +136,12 @@ final class AgentModel: ObservableObject {
         var secret: [EnvVar] = []
         for variable in profile.variables where !variable.name.isEmpty {
             if variable.isSecret {
-                if let value = try secrets.secret(profileID: profile.id, name: variable.name) {
-                    secret.append(EnvVar(name: variable.name, value: value))
+                do {
+                    if let value = try secrets.secret(profileID: profile.id, name: variable.name) {
+                        secret.append(EnvVar(name: variable.name, value: value))
+                    }
+                } catch {
+                    throw AgentSecretUnreadable(name: variable.name, underlying: error)
                 }
             } else {
                 plain.append(EnvVar(name: variable.name, value: variable.value))
