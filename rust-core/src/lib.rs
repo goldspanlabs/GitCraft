@@ -1,5 +1,6 @@
 #![allow(clippy::empty_line_after_doc_comments)]
 
+mod agents;
 mod compare;
 mod diff;
 mod git_cli;
@@ -13,6 +14,10 @@ mod validation;
 mod watcher;
 mod worktree;
 
+pub use agents::{
+    AgentAdapter, AgentAuthState, AgentError, AgentFoundVia, AgentProbe, AgentTaskKind, EnvVar,
+    RunEvent, RunEventKind, RunRequest, RunSnapshot, RunState,
+};
 pub use models::*;
 pub use ops::{clone_repository, init_repository};
 pub use worktree::WorktreeInfo;

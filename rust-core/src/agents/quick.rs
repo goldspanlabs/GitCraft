@@ -1,0 +1,679 @@
+//! Runs a short command (a version or status check) with a time limit and bounded output.
+//!
+//! The command gets its own process group, so on a timeout it and anything it started are
+//! stopped together. This matters for the login-shell lookup, where a slow shell profile may
+//! have started helpers. Long-running agent runs use the supervisor instead.
+
+use std::{
+    io::{self, Read},
+    os::{fd::AsRawFd, unix::process::CommandExt},
+    path::Path,
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use super::ChildEnv;
+
+/// How much of each output stream is kept. Anything past this is read and dropped, so a chatty
+/// command cannot block on a full pipe.
+const OUTPUT_CAP: usize = 64 * 1024;
+
+pub struct QuickOutput {
+    pub status: ExitStatus,
+    pub stdout: String,
+    pub stderr: String,
+    /// Whether either stream had more output than was kept. A secret can be cut in two at the
+    /// limit, and the part that is left cannot be recognised and removed, so anything that
+    /// parses or shows this output must not trust it when this is set.
+    pub truncated: bool,
+}
+
+// Output can contain whatever the agent printed, including credentials, so `Debug` shows only
+// its size.
+impl std::fmt::Debug for QuickOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuickOutput")
+            .field("status", &self.status)
+            .field("stdout_bytes", &self.stdout.len())
+            .field("stderr_bytes", &self.stderr.len())
+            .field("truncated", &self.truncated)
+            .finish()
+    }
+}
+
+impl QuickOutput {
+    /// The exit code, or `None` if the command was ended by a signal.
+    pub fn code(&self) -> Option<i32> {
+        self.status.code()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum QuickError {
+    /// The program could not be started. Carries the system's message.
+    Spawn(String),
+    TimedOut,
+}
+
+impl std::fmt::Display for QuickError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            QuickError::Spawn(message) => write!(f, "could not be started ({message})"),
+            QuickError::TimedOut => write!(f, "did not finish in time"),
+        }
+    }
+}
+
+/// What a reader thread kept from one stream.
+#[derive(Default)]
+struct Captured {
+    bytes: Vec<u8>,
+    /// Some output was read and dropped because of `OUTPUT_CAP`.
+    truncated: bool,
+}
+
+/// How often a reader thread looks up from waiting for output to see whether it was told to
+/// stop. A stopped reader ends within about this long.
+const READ_POLL_MS: i32 = 50;
+
+/// Reads `pipe` on its own thread until it closes or `stop` is set, keeping at most
+/// `OUTPUT_CAP` bytes and dropping the rest so a chatty command cannot block on a full pipe.
+///
+/// A helper that escapes the command's process group can keep the pipe open after the command
+/// is gone, so a plain blocking read could wait forever and leave a thread (and a file
+/// descriptor) behind on every call. This waits for output with a short timeout instead, so
+/// the thread can always be stopped and joined.
+fn spawn_reader<R: Read + AsRawFd + Send + 'static>(
+    mut pipe: R,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<Captured> {
+    thread::spawn(move || {
+        let fd = pipe.as_raw_fd();
+        let mut kept = Captured::default();
+        let mut chunk = [0u8; 8192];
+        while !stop.load(Ordering::Acquire) {
+            let mut poll_fd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `poll_fd` is a valid `pollfd` that lives for the whole call, and the
+            // count of 1 matches it.
+            let ready = unsafe { libc::poll(&mut poll_fd, 1, READ_POLL_MS) };
+            if ready < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if ready == 0 {
+                continue;
+            }
+            // Something is readable, or the other end closed, which reads as zero bytes.
+            match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let room = OUTPUT_CAP.saturating_sub(kept.bytes.len());
+                    kept.bytes.extend_from_slice(&chunk[..n.min(room)]);
+                    kept.truncated |= n > room;
+                }
+            }
+        }
+        kept
+    })
+}
+
+/// Waits up to `grace` for the readers to reach the end of their pipes, then tells any that
+/// are still waiting to stop, and joins them all. Every thread started by `run_quick` ends
+/// here, whatever way the command ended.
+fn finish_readers(
+    stop: &AtomicBool,
+    readers: [Option<JoinHandle<Captured>>; 2],
+    grace: Duration,
+) -> [Captured; 2] {
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline && readers.iter().flatten().any(|reader| !reader.is_finished())
+    {
+        thread::sleep(Duration::from_millis(5));
+    }
+    stop.store(true, Ordering::Release);
+    readers.map(|reader| {
+        reader
+            .map(|reader| reader.join().unwrap_or_default())
+            .unwrap_or_default()
+    })
+}
+
+/// How many times to try again when the program is busy, and how long to wait between tries.
+const BUSY_RETRIES: u32 = 10;
+const BUSY_WAIT: Duration = Duration::from_millis(25);
+
+/// Starts `command`, trying again a few times if the system says the program file is busy.
+///
+/// "Text file busy" (`ETXTBSY`) means some process has the file open for writing. That happens
+/// for real when an agent updates itself while it is being started, and it also happens when
+/// another thread forks while the file is being written, because the child holds a copy of the
+/// open file until it starts its own program. Either way it passes within a moment, so a short
+/// wait and another try is the right answer, not an error shown to the user.
+fn spawn_retrying(command: &mut Command) -> io::Result<Child> {
+    let mut retries = 0;
+    loop {
+        match command.spawn() {
+            Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && retries < BUSY_RETRIES => {
+                retries += 1;
+                thread::sleep(BUSY_WAIT);
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Signals every process in the group led by `leader`.
+fn kill_group(leader: u32) {
+    // SAFETY: killpg only sends a signal. The group was created by this module, and a stale
+    // id at worst reports an error that is ignored.
+    unsafe {
+        libc::killpg(leader as libc::pid_t, libc::SIGKILL);
+    }
+}
+
+/// Ends a command that is still running, and everything it started, and collects it.
+///
+/// The group is signalled for the helpers it started. The command itself is killed directly as
+/// well, because a program can move out of the group it was started in, and then signalling the
+/// group misses it and waiting for it would never end.
+fn stop_command(child: &mut Child, leader: u32) {
+    kill_group(leader);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Runs `program` with `args` in `cwd`, with exactly the environment `env` and no standard
+/// input, and waits at most `timeout`.
+///
+/// When this returns, the command and everything in its process group are stopped and the
+/// reader threads have ended.
+pub fn run_quick(
+    program: &Path,
+    args: &[&str],
+    env: &ChildEnv,
+    cwd: &Path,
+    timeout: Duration,
+) -> Result<QuickOutput, QuickError> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    env.apply(&mut command);
+
+    let mut child =
+        spawn_retrying(&mut command).map_err(|err| QuickError::Spawn(err.to_string()))?;
+    let leader = child.id();
+    let stop = Arc::new(AtomicBool::new(false));
+    let readers = [
+        child
+            .stdout
+            .take()
+            .map(|pipe| spawn_reader(pipe, Arc::clone(&stop))),
+        child
+            .stderr
+            .take()
+            .map(|pipe| spawn_reader(pipe, Arc::clone(&stop))),
+    ];
+
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(err) => {
+                stop_command(&mut child, leader);
+                finish_readers(&stop, readers, Duration::from_millis(250));
+                return Err(QuickError::Spawn(err.to_string()));
+            }
+        }
+        if Instant::now() >= deadline {
+            stop_command(&mut child, leader);
+            finish_readers(&stop, readers, Duration::from_millis(250));
+            return Err(QuickError::TimedOut);
+        }
+        thread::sleep(
+            (started.elapsed() / 8).clamp(Duration::from_micros(500), Duration::from_millis(15)),
+        );
+    };
+    // Stop anything the command left running in its group. That closes the pipes, so the
+    // readers normally reach the end at once. If something escaped the group and still holds
+    // a pipe, they are stopped after a short wait and the rest of its output is dropped.
+    kill_group(leader);
+    let grace = deadline
+        .saturating_duration_since(Instant::now())
+        .clamp(Duration::from_millis(250), Duration::from_secs(2));
+    let [stdout, stderr] = finish_readers(&stop, readers, grace);
+    Ok(QuickOutput {
+        status,
+        stdout: String::from_utf8_lossy(&stdout.bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr.bytes).into_owned(),
+        truncated: stdout.truncated || stderr.truncated,
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+    };
+
+    /// Writes an executable shell script `name` into `dir` and returns its path.
+    pub fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// Whether the process `pid` has ended. A zombie that nobody has collected yet counts as
+    /// ended, since it is no longer running.
+    pub fn process_is_gone(pid: u32) -> bool {
+        let output = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&output.stdout);
+        let stat = stat.trim();
+        stat.is_empty() || stat.starts_with('Z')
+    }
+
+    /// Waits up to `seconds` for the process to end.
+    pub fn wait_until_gone(pid: u32, seconds: u64) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+        while std::time::Instant::now() < deadline {
+            if process_is_gone(pid) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        process_is_gone(pid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::*;
+    use super::*;
+    use crate::agents::{build_child_env, AgentAdapter, EnvVar};
+    use std::{ffi::OsString, fs};
+
+    fn env_with(extra: &[(&str, &str)]) -> ChildEnv {
+        let profile: Vec<EnvVar> = extra
+            .iter()
+            .map(|(name, value)| EnvVar {
+                name: (*name).into(),
+                value: (*value).into(),
+            })
+            .collect();
+        build_child_env(
+            &[(OsString::from("HOME"), OsString::from("/home/test"))],
+            std::ffi::OsStr::new("/usr/bin:/bin"),
+            AgentAdapter::ClaudeCode,
+            &profile,
+            &[],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn captures_output_and_the_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_script(dir.path(), "ok", "echo out; echo err >&2; exit 3");
+        let output = run_quick(
+            &script,
+            &[],
+            &env_with(&[]),
+            dir.path(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(output.stdout, "out\n");
+        assert_eq!(output.stderr, "err\n");
+        assert_eq!(output.code(), Some(3));
+    }
+
+    #[test]
+    fn passes_arguments_and_only_the_given_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_script(dir.path(), "show", "echo \"$1 $2\"; env | sort");
+        let output = run_quick(
+            &script,
+            &["a b", "c"],
+            &env_with(&[("MY_SETTING", "yes")]),
+            dir.path(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(output.stdout.starts_with("a b c\n"));
+        assert!(output.stdout.contains("MY_SETTING=yes"));
+        assert!(output.stdout.contains("HOME=/home/test"));
+        assert!(output.stdout.contains("TERM=dumb"));
+        assert!(
+            !output.stdout.contains("CARGO"),
+            "the test runner's variables leaked"
+        );
+    }
+
+    #[test]
+    fn runs_in_the_given_directory_with_no_standard_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let script = write_script(dir.path(), "where", "pwd -P; cat; echo done");
+        let output = run_quick(
+            &script,
+            &[],
+            &env_with(&[]),
+            cwd.path(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let expected = fs::canonicalize(cwd.path()).unwrap();
+        assert_eq!(output.stdout, format!("{}\ndone\n", expected.display()));
+    }
+
+    #[test]
+    fn a_command_that_runs_too_long_is_stopped_with_everything_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let script = write_script(
+            dir.path(),
+            "hang",
+            &format!("sleep 60 &\necho $! > {}\nsleep 60", pid_file.display()),
+        );
+        let started = Instant::now();
+        let result = run_quick(
+            &script,
+            &[],
+            &env_with(&[]),
+            dir.path(),
+            Duration::from_millis(400),
+        );
+        assert_eq!(result.unwrap_err(), QuickError::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let pid: u32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            wait_until_gone(pid, 3),
+            "the helper process was left running"
+        );
+    }
+
+    #[test]
+    fn helpers_left_running_after_a_normal_exit_are_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let script = write_script(
+            dir.path(),
+            "leaves-a-helper",
+            &format!(
+                "sleep 60 > /dev/null 2>&1 &\necho $! > {}\necho finished",
+                pid_file.display()
+            ),
+        );
+        let output = run_quick(
+            &script,
+            &[],
+            &env_with(&[]),
+            dir.path(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(output.stdout, "finished\n");
+        let pid: u32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            wait_until_gone(pid, 3),
+            "the helper process was left running"
+        );
+    }
+
+    #[test]
+    fn output_is_capped_without_blocking_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_script(
+            dir.path(),
+            "chatty",
+            "head -c 300000 /dev/zero | tr '\\0' x; echo; echo end >&2",
+        );
+        let output = run_quick(
+            &script,
+            &[],
+            &env_with(&[]),
+            dir.path(),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(output.stdout.len(), OUTPUT_CAP);
+        assert_eq!(output.stderr, "end\n");
+        assert!(output.status.success());
+        assert!(output.truncated);
+    }
+
+    #[test]
+    fn a_reader_stops_when_asked_even_though_the_pipe_stays_open() {
+        let (reader, _writer) = std::io::pipe().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = spawn_reader(reader, Arc::clone(&stop));
+        thread::sleep(Duration::from_millis(120));
+        assert!(
+            !handle.is_finished(),
+            "the reader gave up while the pipe was still open"
+        );
+        stop.store(true, Ordering::Release);
+        let started = Instant::now();
+        let kept = handle.join().unwrap();
+        assert!(kept.bytes.is_empty());
+        assert!(!kept.truncated);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_reader_keeps_what_arrived_before_it_was_stopped() {
+        use std::io::Write;
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = spawn_reader(reader, Arc::clone(&stop));
+        writer.write_all(b"partial output").unwrap();
+        thread::sleep(Duration::from_millis(200));
+        stop.store(true, Ordering::Release);
+        assert_eq!(handle.join().unwrap().bytes, b"partial output");
+    }
+
+    #[test]
+    fn a_helper_that_escapes_the_group_and_holds_the_pipe_cannot_hold_the_command() {
+        if Command::new("perl").arg("-e").arg("1").status().is_err() {
+            return; // needs perl to start a helper in a new session
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("escaped.pid");
+        let script = write_script(
+            dir.path(),
+            "escapes",
+            &format!(
+                "perl -MPOSIX -e 'POSIX::setsid(); exec \"sleep\", \"30\"' &\necho $! > {}\necho visible",
+                pid_file.display()
+            ),
+        );
+        let started = Instant::now();
+        let output = run_quick(
+            &script,
+            &[],
+            &env_with(&[]),
+            dir.path(),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        // The helper outlives the command and keeps its output pipe open for 30 seconds, but
+        // the call returns after a short wait with what was printed, and its readers have ended.
+        assert_eq!(output.stdout, "visible\n");
+        assert!(elapsed < Duration::from_secs(5), "waited {elapsed:?}");
+        // Clean up the helper this test deliberately left running.
+        let pid: i32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+
+    #[test]
+    fn a_program_that_is_briefly_open_for_writing_is_started_once_it_is_free() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("being-written");
+        let mut file = fs::File::create(&path).unwrap();
+        file.write_all(b"#!/bin/sh\necho started\n").unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o755))
+            .unwrap();
+        // The file stays open for writing for a moment, as when an update is installing.
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            drop(file);
+        });
+        let output = run_quick(
+            &path,
+            &[],
+            &env_with(&[]),
+            dir.path(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        release.join().unwrap();
+        assert_eq!(output.stdout, "started\n");
+    }
+
+    #[test]
+    fn a_program_that_stays_busy_is_reported_as_an_error_after_a_few_tries() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("always-busy");
+        let mut file = fs::File::create(&path).unwrap();
+        file.write_all(b"#!/bin/sh\necho started\n").unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let started = Instant::now();
+        let result = run_quick(
+            &path,
+            &[],
+            &env_with(&[]),
+            dir.path(),
+            Duration::from_secs(5),
+        );
+        drop(file);
+        // Where the system lets a file that is open for writing run, there is nothing to retry.
+        if let Err(err) = result {
+            assert!(matches!(err, QuickError::Spawn(_)), "{err:?}");
+            assert!(started.elapsed() < Duration::from_secs(3));
+        }
+    }
+
+    #[test]
+    fn output_that_fits_is_not_marked_as_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_script(
+            dir.path(),
+            "exactly-the-limit",
+            &format!("head -c {OUTPUT_CAP} /dev/zero | tr '\\0' x"),
+        );
+        let output = run_quick(
+            &script,
+            &[],
+            &env_with(&[]),
+            dir.path(),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(output.stdout.len(), OUTPUT_CAP);
+        assert!(!output.truncated);
+    }
+
+    #[test]
+    fn debug_output_shows_the_size_of_the_output_and_not_the_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_script(dir.path(), "prints-a-secret", "echo sk-secret-value");
+        let output = run_quick(
+            &script,
+            &[],
+            &env_with(&[]),
+            dir.path(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let printed = format!("{output:?}");
+        assert!(!printed.contains("sk-secret-value"), "{printed}");
+        assert!(printed.contains("stdout_bytes"));
+    }
+
+    #[test]
+    fn a_command_that_leaves_its_process_group_is_still_stopped_at_the_timeout() {
+        if Command::new("perl").arg("-e").arg("1").status().is_err() {
+            return; // needs perl to move the command to another process group
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // The command joins the test runner's process group, as a wrapper might leave its own,
+        // so signalling the group it was started in reaches nothing.
+        let script = write_script(
+            dir.path(),
+            "leaves-its-group",
+            "exec perl -e 'setpgrp(0, getpgrp(getppid())); exec \"sleep\", \"20\"'",
+        );
+        let started = Instant::now();
+        let result = run_quick(
+            &script,
+            &[],
+            &env_with(&[]),
+            dir.path(),
+            Duration::from_millis(400),
+        );
+        assert_eq!(result.unwrap_err(), QuickError::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "waited {:?} for a command that had left its group",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_missing_program_reports_a_start_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = run_quick(
+            &dir.path().join("missing"),
+            &[],
+            &env_with(&[]),
+            dir.path(),
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(matches!(err, QuickError::Spawn(_)));
+    }
+}
