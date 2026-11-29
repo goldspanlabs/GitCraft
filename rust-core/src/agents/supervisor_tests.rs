@@ -65,6 +65,9 @@ impl Adapter for FakeAdapter {
         stdout: &str,
         _work_dir: &Path,
     ) -> Result<Finished, String> {
+        if stdout.contains("SLOW-FINISH") {
+            thread::sleep(Duration::from_millis(600));
+        }
         let result: Vec<&str> = stdout
             .lines()
             .filter_map(|line| line.strip_prefix("RESULT: "))
@@ -1070,4 +1073,104 @@ fn runs_cancelled_while_queued_count_toward_the_retention_limit_at_once() {
     assert!(kept.len() <= 4, "{} runs kept", kept.len());
     assert!(kept.iter().any(|s| s.run_id == running));
     supervisor.cancel(&running);
+}
+
+#[test]
+fn a_line_longer_than_the_limit_is_skipped_whole_and_never_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(
+        dir.path(),
+        "agent",
+        "printf 'ACTIVITY: '\nhead -c 70000 /dev/zero | tr '\\0' x\necho\necho 'ACTIVITY: after'\necho 'RESULT: ok'\nprintf 'ACTIVITY: '\nhead -c 70000 /dev/zero | tr '\\0' y",
+    );
+    let supervisor = supervisor(1);
+    let id = supervisor.start_run(request(&script, "go")).unwrap();
+    let snapshot = wait_finished(&supervisor, &id);
+    assert_eq!(snapshot.state, RunState::Succeeded);
+    let activity: Vec<String> = supervisor
+        .poll_events(&id, 0)
+        .into_iter()
+        .filter(|e| e.kind == RunEventKind::Activity)
+        .map(|e| e.text)
+        .collect();
+    // Neither long line gave the adapter a cut prefix, including the one at the very end that
+    // never got a line break.
+    assert_eq!(activity, ["after"]);
+}
+
+#[test]
+fn a_cancel_that_arrives_while_a_run_is_ending_is_honoured() {
+    let dir = tempfile::tempdir().unwrap();
+    // The adapter takes a while to read the result, after the agent has already finished.
+    let script = write_script(dir.path(), "agent", "echo SLOW-FINISH\necho 'RESULT: ok'");
+    let supervisor = supervisor(1);
+    let id = supervisor.start_run(request(&script, "go")).unwrap();
+    wait_running(&supervisor, &id);
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(supervisor.snapshot(&id).unwrap().state, RunState::Running);
+    supervisor.cancel(&id);
+    let snapshot = wait_finished(&supervisor, &id);
+    assert_eq!(snapshot.state, RunState::Cancelled);
+    assert_eq!(snapshot.result_text, None);
+}
+
+#[test]
+fn a_helper_cleaning_up_after_the_request_to_end_is_not_killed_when_the_program_ends_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("cleaned-up");
+    // The helper takes a moment to clean up when asked to end. The program itself ends at
+    // once, so the helper must be given the time, not killed because the program is gone.
+    let script = write_script(
+        dir.path(),
+        "agent",
+        &format!(
+            "sh -c \"trap 'sleep 0.4; touch {}; exit 0' TERM; while true; do sleep 0.1; done\" &\nsleep 60",
+            marker.display()
+        ),
+    );
+    let supervisor = supervisor_with(
+        1,
+        SupervisorLimits {
+            term_grace: Duration::from_secs(3),
+            ..SupervisorLimits::default()
+        },
+    );
+    let mut r = request(&script, "go");
+    r.timeout_secs = 1;
+    let started = Instant::now();
+    let id = supervisor.start_run(r).unwrap();
+    let snapshot = wait_finished(&supervisor, &id);
+    assert_eq!(snapshot.state, RunState::TimedOut);
+    assert!(
+        marker.exists(),
+        "the helper was killed before it had cleaned up"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(7),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn every_concurrent_shutdown_waits_until_the_runs_have_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    // Ignores the request to end, so stopping it takes the whole grace period.
+    let script = write_script(dir.path(), "agent", "trap '' TERM\nsleep 60");
+    let supervisor = Arc::new(supervisor(1));
+    let id = supervisor.start_run(request(&script, "go")).unwrap();
+    wait_running(&supervisor, &id);
+    let callers: Vec<_> = (0..4)
+        .map(|_| {
+            let supervisor = Arc::clone(&supervisor);
+            let id = id.clone();
+            thread::spawn(move || {
+                supervisor.shutdown();
+                supervisor.snapshot(&id).unwrap().state
+            })
+        })
+        .collect();
+    for caller in callers {
+        assert_eq!(caller.join().unwrap(), RunState::Cancelled);
+    }
 }

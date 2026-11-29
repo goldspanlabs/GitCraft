@@ -172,6 +172,10 @@ fn spawn_stdout_reader(
         // collected is dropped, since its end is missing and what is left could hold the start
         // of a secret, and nothing after the gap is joined onto it.
         let mut overflowed = false;
+        // A line longer than `MAX_LINE_BYTES` is skipped whole. Cutting it would give the
+        // adapter a prefix that ends in the middle of whatever was being written, which could
+        // be a secret that can no longer be recognised.
+        let mut skip_line = false;
         let handle_line = |bytes: &[u8]| {
             let text = String::from_utf8_lossy(bytes);
             let read = catch_unwind(AssertUnwindSafe(|| {
@@ -207,16 +211,24 @@ fn spawn_stdout_reader(
             all.extend_from_slice(chunk);
             for &byte in chunk {
                 if byte == b'\n' {
-                    handle_line(&line);
+                    if !skip_line {
+                        handle_line(&line);
+                    }
                     line.clear();
+                    skip_line = false;
+                } else if skip_line {
+                    // The rest of a line that was too long.
                 } else if line.len() < MAX_LINE_BYTES {
                     line.push(byte);
+                } else {
+                    skip_line = true;
+                    line.clear();
                 }
             }
         });
         match end {
             PipeEnd::Closed => {
-                if !line.is_empty() && !overflowed {
+                if !line.is_empty() && !overflowed && !skip_line {
                     handle_line(&line);
                 }
             }
@@ -321,14 +333,24 @@ fn finish_readers(
     (outputs, failed)
 }
 
+/// Whether any process is left in the group led by `leader`.
+fn group_has_members(leader: u32) -> bool {
+    // SAFETY: signal 0 only checks that the group exists. Nothing is sent.
+    let found = unsafe { libc::killpg(leader as libc::pid_t, 0) };
+    found == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
 /// Asks the process group to end, gives it `grace` to do so, then kills it and everything in
-/// it. The direct child is killed as well, because a program can leave the group it started
-/// in, and waiting for it would otherwise never end.
+/// it. The wait lasts until the program **and** everything it started have ended, or `grace`
+/// is up, so a helper that is cleaning up after the request is not killed because the program
+/// itself ended first. The direct child is killed as well, because a program can leave the
+/// group it started in, and waiting for it would otherwise never end.
 fn terminate(child: &mut Child, leader: u32, grace: Duration) {
     signal_group(leader, libc::SIGTERM);
     let until = Instant::now() + grace;
     while Instant::now() < until {
-        if matches!(child.try_wait(), Ok(Some(_))) {
+        let child_ended = matches!(child.try_wait(), Ok(Some(_)));
+        if child_ended && !group_has_members(leader) {
             break;
         }
         thread::sleep(Duration::from_millis(10));

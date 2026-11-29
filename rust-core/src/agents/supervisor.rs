@@ -94,6 +94,9 @@ struct State {
 
 struct Shared {
     state: Mutex<State>,
+    /// Held for the whole of a shutdown, so a second caller waits for the first to finish.
+    /// It is separate from `state`, which the runs need while they end.
+    shutdown_lock: Mutex<()>,
     adapters: Arc<dyn AdapterRegistry>,
     env: EnvSource,
     limits: SupervisorLimits,
@@ -242,7 +245,15 @@ fn run_thread(shared: Arc<Shared>, id: String) {
                 Ok(ended) => {
                     let mut ended = ended;
                     let stderr = std::mem::take(&mut ended.stderr_tail);
-                    finish(&shared, &id, &redactor, ended.outcome, stderr);
+                    // A cancel that came in while the run was ending is honoured: the user
+                    // asked for no result, so none is reported.
+                    let outcome = match ended.outcome {
+                        Outcome::Succeeded(_) if cancel.load(Ordering::Acquire) => {
+                            Outcome::Cancelled
+                        }
+                        other => other,
+                    };
+                    finish(&shared, &id, &redactor, outcome, stderr);
                     return;
                 }
                 Err(_) => Outcome::Failed("An internal error stopped the run.".to_owned()),
@@ -334,6 +345,7 @@ impl AgentSupervisor {
     ) -> Self {
         Self {
             shared: Arc::new(Shared {
+                shutdown_lock: Mutex::new(()),
                 state: Mutex::new(State {
                     runs: HashMap::new(),
                     order: Vec::new(),
@@ -437,6 +449,13 @@ impl AgentSupervisor {
 
     /// Stops every run and waits for them to end. Starting a run afterwards fails.
     pub fn shutdown(&self) {
+        // Only one shutdown runs at a time. Another caller waits here until it is done, so
+        // every caller returns only once the runs have ended.
+        let _only_one = self
+            .shared
+            .shutdown_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let threads = {
             let mut state = self.shared.lock();
             state.shutting_down = true;
