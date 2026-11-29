@@ -117,20 +117,21 @@ struct AgentsSettingsView: View {
 enum AgentTest {
     @MainActor
     static func run(adapter: AgentAdapter, model: AgentModel) async -> String {
-        let choice = model.settings.choice(for: adapter)
-        let env = model.environment(for: adapter)
         // A probe that matches the current path and profile, made now if the choice changed.
         let probe = await model.ensureProbe(for: adapter)
+        // Read after the wait, so the program, model, profile and secrets match.
+        let choice = model.settings.choice(for: adapter)
         let input = CommitMessageInput(
             patch: "diff --git a/hello.txt b/hello.txt\n--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-hello\n+hello, world\n",
             filesChanged: 1, insertions: 1, deletions: 1, truncated: false, excludedPaths: [],
             branch: "main", recentSubjects: [], guidance: nil)
-        let request = buildCommitMessageRequest(
-            adapter: adapter, binaryPath: probe?.binaryPath, input: input,
-            instruction: commitMessagePresets().first?.instruction ?? "", model: choice.model,
-            effort: choice.effort, profileEnv: env.profileEnv, secretEnv: env.secretEnv,
-            timeoutSecs: 120)
         do {
+            let env = try model.environment(for: adapter)
+            let request = buildCommitMessageRequest(
+                adapter: adapter, binaryPath: probe?.binaryPath, input: input,
+                instruction: commitMessagePresets().first?.instruction ?? "", model: choice.model,
+                effort: choice.effort, profileEnv: env.profileEnv, secretEnv: env.secretEnv,
+                timeoutSecs: 120)
             let id = try model.startRun(request)
             guard let snapshot = await model.finish(id) else { return "The test did not finish." }
             switch snapshot.state {
@@ -188,9 +189,19 @@ private struct AgentRow: View {
             TextField("Custom path", text: customPathBinding, prompt: Text("Use the one found"))
                 // The program is looked for again when the person is done typing, not on each key.
                 .onSubmit { Task { await model.recheck(adapter) } }
-            Picker("Model", selection: modelBinding) {
-                Text("Default").tag("")
-                ForEach(agentModelPresets(adapter: adapter), id: \.self) { Text($0).tag($0) }
+            // Any model name can be typed. The presets are shortcuts, and empty is the agent's own default.
+            HStack {
+                TextField("Model", text: modelBinding, prompt: Text("Default"))
+                let presets = agentModelPresets(adapter: adapter)
+                if !presets.isEmpty {
+                    Menu("Presets") {
+                        Button("Default") { modelBinding.wrappedValue = "" }
+                        ForEach(presets, id: \.self) { preset in
+                            Button(preset) { modelBinding.wrappedValue = preset }
+                        }
+                    }
+                    .fixedSize()
+                }
             }
             Picker("Effort", selection: effortBinding) {
                 Text("Default").tag("")
@@ -378,7 +389,9 @@ private struct ProfileEditor: View {
     }
 
     private func remove(_ variable: AgentProfileVariable) {
-        if variable.isSecret { model.setSecret("", profileID: profileID, name: variable.name) }
+        // If the Keychain item cannot be deleted, the variable stays so it can be tried again,
+        // and the error is shown. Otherwise adding the name again would pick the old secret up.
+        if variable.isSecret, !model.setSecret("", profileID: profileID, name: variable.name) { return }
         model.update { settings in
             guard let index = settings.profiles.firstIndex(where: { $0.id == profileID }) else { return }
             settings.profiles[index].variables.removeAll { $0.name == variable.name }

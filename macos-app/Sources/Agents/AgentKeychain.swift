@@ -3,7 +3,9 @@ import Security
 
 /// Where secret profile values are kept. The real one is the Keychain; tests use memory.
 protocol AgentSecretStore {
-    func secret(profileID: String, name: String) -> String?
+    /// The saved value, or nil when none is saved. Any other failure (access denied, a locked
+    /// Keychain) is thrown, so a key that exists is never mistaken for one that does not.
+    func secret(profileID: String, name: String) throws -> String?
     /// Whether a secret is saved, without reading its value. The Agents pane asks this just by
     /// being open, and reading the value could make the Keychain prompt.
     func hasSecret(profileID: String, name: String) -> Bool
@@ -33,14 +35,15 @@ struct AgentKeychain: AgentSecretStore {
         ]
     }
 
-    func secret(profileID: String, name: String) -> String? {
+    func secret(profileID: String, name: String) throws -> String? {
         var request = query(account(profileID, name))
         request[kSecReturnData as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
-        guard SecItemCopyMatching(request as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data
-        else { return nil }
+        let status = SecItemCopyMatching(request as CFDictionary, &item)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess else { throw AgentKeychainError(status: status) }
+        guard let data = item as? Data else { return nil }
         return String(data: data, encoding: .utf8)
     }
 
@@ -82,9 +85,10 @@ struct AgentKeychain: AgentSecretStore {
         ]
         request[kSecReturnData as String] = false
         var items: CFTypeRef?
-        guard SecItemCopyMatching(request as CFDictionary, &items) == errSecSuccess,
-              let rows = items as? [[String: Any]]
-        else { return }
+        let listed = SecItemCopyMatching(request as CFDictionary, &items)
+        if listed == errSecItemNotFound { return }
+        guard listed == errSecSuccess else { throw AgentKeychainError(status: listed) }
+        guard let rows = items as? [[String: Any]] else { return }
         for row in rows {
             guard let account = row[kSecAttrAccount as String] as? String,
                   account.hasPrefix(profileID + "/")
@@ -99,7 +103,7 @@ struct AgentKeychain: AgentSecretStore {
 final class InMemoryAgentSecretStore: AgentSecretStore {
     private var values: [String: String] = [:]
 
-    func secret(profileID: String, name: String) -> String? { values["\(profileID)/\(name)"] }
+    func secret(profileID: String, name: String) throws -> String? { values["\(profileID)/\(name)"] }
 
     func hasSecret(profileID: String, name: String) -> Bool { values["\(profileID)/\(name)"] != nil }
 

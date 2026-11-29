@@ -33,12 +33,10 @@ extension RepoTab {
         }
         let settings = model.settings
         let adapter = AgentSettings.adapter(forKey: settings.commitMessageAdapter)
-        let choice = settings.choice(for: adapter)
         let instruction = commitMessagePresets()
             .first { $0.id == (presetID ?? settings.commitMessagePresetID) }?.instruction
             ?? commitMessagePresets().first?.instruction ?? ""
         let session = self.session
-        let env = model.environment(for: adapter)
         let patchLimit = Self.commitMessagePatchLimit
         // What the composer held when this started. The draft is only put in if it still does.
         let startingSummary = commitSummary
@@ -62,6 +60,10 @@ extension RepoTab {
                 let probe = await model.ensureProbe(for: adapter)
                 // Cancel may have been pressed during the check, before any run exists.
                 if Task.isCancelled || !isCurrent() { return }
+                // Read now, after the last wait, so the program, model, profile and secrets all
+                // come from the same choice. Nothing is awaited between here and the run.
+                let choice = model.settings.choice(for: adapter)
+                let env = try model.environment(for: adapter)
                 let request = buildCommitMessageRequest(
                     adapter: adapter, binaryPath: probe?.binaryPath, input: input,
                     instruction: instruction, model: choice.model, effort: choice.effort,
@@ -71,7 +73,9 @@ extension RepoTab {
                 let snapshot = await model.finish(id) { snapshot in
                     generation.phase = .running(queued: snapshot.state == .queued)
                 }
-                guard let self, isCurrent() else { return }
+                // Cancel may have come while the run was ending, when it was too late for the
+                // core to stop it. A cancelled draft is never put in the composer.
+                guard let self, isCurrent(), !Task.isCancelled else { return }
                 self.applyCommitMessage(
                     snapshot, adapter: adapter, startingSummary: startingSummary,
                     startingBody: startingBody)

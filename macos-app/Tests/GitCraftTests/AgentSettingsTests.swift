@@ -1,6 +1,15 @@
 import XCTest
 @testable import GitCraft
 
+/// A store whose Keychain refuses every read and delete, as when access is denied.
+private struct DeniedSecretStore: AgentSecretStore {
+    struct Denied: Error {}
+    func secret(profileID: String, name: String) throws -> String? { throw Denied() }
+    func hasSecret(profileID: String, name: String) -> Bool { true }
+    func setSecret(_ value: String?, profileID: String, name: String) throws { throw Denied() }
+    func removeSecrets(profileID: String) throws { throw Denied() }
+}
+
 final class AgentSettingsTests: XCTestCase {
     private func temporaryURL() -> URL {
         FileManager.default.temporaryDirectory
@@ -73,14 +82,14 @@ final class AgentSettingsTests: XCTestCase {
         }
         model.setSecret("sk-test-value", profileID: "p1", name: "ANTHROPIC_API_KEY")
 
-        let env = model.environment(for: .claudeCode)
+        let env = try model.environment(for: .claudeCode)
         XCTAssertEqual(env.profileEnv.map(\.name), ["ANTHROPIC_BASE_URL"])
         XCTAssertEqual(env.secretEnv.map(\.name), ["ANTHROPIC_API_KEY"])
         XCTAssertEqual(env.secretEnv.first?.value, "sk-test-value")
 
         // Another adapter has no profile, so it gets nothing.
-        XCTAssertTrue(model.environment(for: .codex).profileEnv.isEmpty)
-        XCTAssertTrue(model.environment(for: .codex).secretEnv.isEmpty)
+        XCTAssertTrue(try model.environment(for: .codex).profileEnv.isEmpty)
+        XCTAssertTrue(try model.environment(for: .codex).secretEnv.isEmpty)
 
         model.removeProfile(id: "p1")
         XCTAssertFalse(model.hasSecret(profileID: "p1", name: "ANTHROPIC_API_KEY"))
@@ -102,5 +111,31 @@ final class AgentSettingsTests: XCTestCase {
         XCTAssertTrue(secrets.hasSecret(profileID: "p1", name: "KEY"))
         try secrets.setSecret("", profileID: "p1", name: "KEY")
         XCTAssertFalse(secrets.hasSecret(profileID: "p1", name: "KEY"))
+    }
+
+    @MainActor
+    func testKeychainFailuresStopARunAndKeepTheProfile() throws {
+        let url = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let model = AgentModel(
+            store: AgentSettingsStore(url: url), secrets: DeniedSecretStore(),
+            supervisor: AgentSupervisor(maxConcurrent: 1))
+        model.update { settings in
+            settings.profiles = [
+                AgentProfile(
+                    id: "p1", name: "Proxy",
+                    variables: [AgentProfileVariable(name: "ANTHROPIC_API_KEY", isSecret: true)])
+            ]
+            var choice = settings.choice(for: .claudeCode)
+            choice.profileID = "p1"
+            settings.setChoice(choice, for: .claudeCode)
+        }
+        // A key that exists but cannot be read is an error, not an agent run without it.
+        XCTAssertThrowsError(try model.environment(for: .claudeCode))
+        // A failed delete reports false and leaves the profile for a retry.
+        XCTAssertFalse(model.setSecret("", profileID: "p1", name: "ANTHROPIC_API_KEY"))
+        model.removeProfile(id: "p1")
+        XCTAssertEqual(model.settings.profiles.count, 1)
+        XCTAssertNotNil(model.settingsError)
     }
 }

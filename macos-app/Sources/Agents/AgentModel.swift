@@ -77,13 +77,19 @@ final class AgentModel: ObservableObject {
         }
     }
 
-    func setSecret(_ value: String, profileID: String, name: String) {
+    /// Saves a secret to the Keychain, or removes it when `value` is empty. Returns whether that
+    /// worked. On failure the error is shown, and the caller keeps the variable it was
+    /// changing, so no credential is left behind with nothing to retry from.
+    @discardableResult
+    func setSecret(_ value: String, profileID: String, name: String) -> Bool {
         do {
             try secrets.setSecret(value, profileID: profileID, name: name)
             invalidateStaleProbes()
             settingsError = nil
+            return true
         } catch {
-            settingsError = "Could not save to the Keychain: \(error.localizedDescription)"
+            settingsError = "Could not change the Keychain: \(error.localizedDescription)"
+            return false
         }
     }
 
@@ -91,8 +97,15 @@ final class AgentModel: ObservableObject {
         secrets.hasSecret(profileID: profileID, name: name)
     }
 
+    /// Removes a profile and its Keychain items. If the Keychain cannot be cleared, the profile
+    /// stays, so the person can try again, and the error is shown.
     func removeProfile(id: String) {
-        try? secrets.removeSecrets(profileID: id)
+        do {
+            try secrets.removeSecrets(profileID: id)
+        } catch {
+            settingsError = "Could not remove the profile's secrets from the Keychain: \(error.localizedDescription)"
+            return
+        }
         update { settings in
             settings.profiles.removeAll { $0.id == id }
             for (key, var choice) in settings.choices where choice.profileID == id {
@@ -103,8 +116,10 @@ final class AgentModel: ObservableObject {
     }
 
     /// The environment for an adapter's profile: plain variables, and secrets read from the
-    /// Keychain now. Secrets go to the core with the run and are not kept.
-    func environment(for adapter: AgentAdapter) -> (profileEnv: [EnvVar], secretEnv: [EnvVar]) {
+    /// Keychain now. Secrets go to the core with the run and are not kept. A secret that cannot
+    /// be read (access denied, locked Keychain) is an error, so the run does not start without
+    /// the credentials that were chosen.
+    func environment(for adapter: AgentAdapter) throws -> (profileEnv: [EnvVar], secretEnv: [EnvVar]) {
         guard let profile = settings.profile(id: settings.choice(for: adapter).profileID) else {
             return ([], [])
         }
@@ -112,7 +127,7 @@ final class AgentModel: ObservableObject {
         var secret: [EnvVar] = []
         for variable in profile.variables where !variable.name.isEmpty {
             if variable.isSecret {
-                if let value = secrets.secret(profileID: profile.id, name: variable.name) {
+                if let value = try secrets.secret(profileID: profile.id, name: variable.name) {
                     secret.append(EnvVar(name: variable.name, value: value))
                 }
             } else {
