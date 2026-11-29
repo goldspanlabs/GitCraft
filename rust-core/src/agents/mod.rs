@@ -22,6 +22,7 @@ mod status;
 mod supervisor;
 #[cfg(test)]
 mod supervisor_tests;
+pub mod tasks;
 mod types;
 mod validation;
 

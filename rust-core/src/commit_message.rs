@@ -1,0 +1,471 @@
+//! Reading the staged changes for a commit message: which files to send, what to leave out,
+//! and how much of the patch fits.
+//!
+//! What is sent goes to the user's agent and from there to its provider, so the rules lean
+//! towards leaving things out: files that look like secrets are never sent, and the user is
+//! told which files were left out and why.
+
+use std::{ffi::OsString, fs};
+
+use crate::{
+    agents::tasks::commit_message::{CommitMessageInput, CommitMessageOptions},
+    git_cli, GitCraftError, RepoSession,
+};
+
+const RECENT_SUBJECTS: &str = "10";
+const GUIDANCE_FILES: [&str; 2] = ["AGENTS.md", "CONTRIBUTING.md"];
+const GUIDANCE_MAX_CHARS: usize = 3000;
+/// At most this many paths, and this many bytes of paths, on one `git diff` command line.
+const BATCH_MAX_PATHS: usize = 100;
+const BATCH_MAX_ARG_BYTES: usize = 32 * 1024;
+
+const LOCKFILES: [&str; 11] = [
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "Cargo.lock",
+    "Package.resolved",
+    "Gemfile.lock",
+    "poetry.lock",
+    "go.sum",
+    "Podfile.lock",
+    "composer.lock",
+    "bun.lockb",
+];
+const GENERATED_DIRS: [&str; 4] = ["node_modules", "vendor", "dist", "build"];
+const SECRET_SUFFIXES: [&str; 7] = [".pem", ".key", ".p12", ".pfx", ".keystore", ".jks", ".kdbx"];
+const SECRET_PREFIXES: [&str; 5] = ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "credentials"];
+/// A file like `.env.example` is meant to be committed, and holds no secrets.
+const TEMPLATE_SUFFIXES: [&str; 4] = [".example", ".sample", ".template", ".dist"];
+
+struct StagedFile {
+    path: String,
+    added: u32,
+    deleted: u32,
+    binary: bool,
+}
+
+/// Why `path` looks like it holds a secret, if it does.
+fn secret_reason(path: &str) -> bool {
+    let components: Vec<&str> = path.split('/').collect();
+    let name = components
+        .last()
+        .copied()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if TEMPLATE_SUFFIXES
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+    {
+        return false;
+    }
+    components
+        .iter()
+        .take(components.len().saturating_sub(1))
+        .any(|dir| *dir == ".ssh" || *dir == ".aws")
+        || name == ".env"
+        || name.starts_with(".env.")
+        || name == "secrets"
+        || name.starts_with("secrets.")
+        || SECRET_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
+        || SECRET_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
+/// Why a staged file is left out, before the generated-file attribute is looked at.
+fn exclusion_reason(file: &StagedFile) -> Option<&'static str> {
+    if secret_reason(&file.path) {
+        return Some("looks like a secret");
+    }
+    if file.binary {
+        return Some("binary file");
+    }
+    let name = file.path.rsplit('/').next().unwrap_or(&file.path);
+    if LOCKFILES.contains(&name) {
+        return Some("lockfile");
+    }
+    let dirs_only = file.path.rsplit_once('/').map_or("", |(dirs, _)| dirs);
+    if dirs_only
+        .split('/')
+        .any(|dir| GENERATED_DIRS.contains(&dir))
+        || file.path.starts_with("Sources/Generated/")
+        || file.path.contains("/Sources/Generated/")
+    {
+        return Some("generated or vendored");
+    }
+    None
+}
+
+/// The staged files with their line counts. A name that is not valid text is returned apart,
+/// because it cannot be given back to git as an argument.
+fn parse_numstat(bytes: &[u8]) -> (Vec<StagedFile>, Vec<String>) {
+    let mut files = Vec::new();
+    let mut unreadable = Vec::new();
+    for record in bytes.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        let mut parts = record.splitn(3, |&b| b == b'\t');
+        let (Some(added), Some(deleted), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let count = |field: &[u8]| {
+            std::str::from_utf8(field)
+                .ok()
+                .and_then(|t| t.parse::<u32>().ok())
+        };
+        let binary = added == b"-" || deleted == b"-";
+        match String::from_utf8(path.to_vec()) {
+            Ok(path) => files.push(StagedFile {
+                path,
+                added: count(added).unwrap_or(0),
+                deleted: count(deleted).unwrap_or(0),
+                binary,
+            }),
+            Err(_) => unreadable.push(String::from_utf8_lossy(path).into_owned()),
+        }
+    }
+    (files, unreadable)
+}
+
+/// Paths that a `.gitattributes` file marks as generated.
+fn generated_by_attribute(repo: &std::path::Path, paths: &[&str]) -> Vec<String> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let input: Vec<u8> = paths.iter().flat_map(|p| p.bytes().chain([0])).collect();
+    let Ok(output) = git_cli::run_with_env(
+        repo,
+        &["check-attr", "-z", "--stdin", "linguist-generated"],
+        &[],
+        Some(input),
+    ) else {
+        return Vec::new();
+    };
+    let fields: Vec<&str> = output.split('\0').collect();
+    fields
+        .chunks(3)
+        .filter(|chunk| chunk.len() == 3 && matches!(chunk[2], "set" | "true"))
+        .map(|chunk| chunk[0].to_owned())
+        .collect()
+}
+
+/// The sections of a patch, one per file, each starting at a `diff --git` line.
+fn split_sections(patch: &str) -> Vec<String> {
+    let mut sections: Vec<String> = Vec::new();
+    for line in patch.split_inclusive('\n') {
+        if line.starts_with("diff --git ") || sections.is_empty() {
+            sections.push(String::new());
+        }
+        if let Some(current) = sections.last_mut() {
+            current.push_str(line);
+        }
+    }
+    sections.retain(|section| !section.trim().is_empty());
+    sections
+}
+
+/// The first `max_chars` characters of `text`.
+fn first_chars(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().nth(max_chars) {
+        Some((end, _)) => &text[..end],
+        None => text,
+    }
+}
+
+impl RepoSession {
+    /// Reads the staged changes for a commit message.
+    ///
+    /// Files that look like secrets, binary files, lock files, and generated or vendored files
+    /// are left out and listed with the reason. The rest are included, smallest first, until
+    /// `options.max_patch_bytes` is used up. A file is included whole or not at all.
+    pub fn commit_message_input(
+        &self,
+        options: CommitMessageOptions,
+    ) -> Result<CommitMessageInput, GitCraftError> {
+        let quiet = git_cli::run_status(&self.path, &["diff", "--cached", "--quiet"])?;
+        match quiet.status.code() {
+            Some(0) => return Err(GitCraftError::message("Nothing is staged.")),
+            Some(1) => {}
+            _ => {
+                return Err(GitCraftError::message(
+                    "The staged changes could not be read.",
+                ))
+            }
+        }
+
+        let numstat = git_cli::run_bytes(
+            &self.path,
+            &["diff", "--cached", "--numstat", "-z", "--no-renames"],
+        )?;
+        let (staged, unreadable) = parse_numstat(&numstat);
+        let files_changed = (staged.len() + unreadable.len()) as u32;
+        let insertions = staged.iter().filter(|f| !f.binary).map(|f| f.added).sum();
+        let deletions = staged.iter().filter(|f| !f.binary).map(|f| f.deleted).sum();
+
+        let mut excluded: Vec<String> = unreadable
+            .iter()
+            .map(|name| format!("{name} (name is not readable text)"))
+            .collect();
+        let mut candidates: Vec<&StagedFile> = Vec::new();
+        for file in &staged {
+            match exclusion_reason(file) {
+                Some(reason) => excluded.push(format!("{} ({reason})", file.path)),
+                None => candidates.push(file),
+            }
+        }
+        let names: Vec<&str> = candidates.iter().map(|f| f.path.as_str()).collect();
+        let generated = generated_by_attribute(&self.path, &names);
+        candidates.retain(|file| {
+            if generated.contains(&file.path) {
+                excluded.push(format!("{} (marked as generated)", file.path));
+                false
+            } else {
+                true
+            }
+        });
+
+        // The patch of each included file, in batches so that a command line never gets too long.
+        let mut pieces: Vec<(u32, String, String)> = Vec::new(); // (lines changed, path, patch)
+        let mut sorted: Vec<&StagedFile> = candidates.clone();
+        sorted.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+        let mut batch: Vec<&StagedFile> = Vec::new();
+        let mut batch_bytes = 0;
+        let mut batches: Vec<Vec<&StagedFile>> = Vec::new();
+        for file in sorted {
+            if !batch.is_empty()
+                && (batch.len() >= BATCH_MAX_PATHS
+                    || batch_bytes + file.path.len() > BATCH_MAX_ARG_BYTES)
+            {
+                batches.push(std::mem::take(&mut batch));
+                batch_bytes = 0;
+            }
+            batch_bytes += file.path.len() + 1;
+            batch.push(file);
+        }
+        if !batch.is_empty() {
+            batches.push(batch);
+        }
+        for batch in batches {
+            // Paths are matched exactly: a file named `*.rs` or `:(top)x` must not select
+            // other files, including ones that were left out.
+            let mut args: Vec<&str> = vec![
+                "diff",
+                "--cached",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-renames",
+                "-U3",
+                "--",
+            ];
+            args.extend(batch.iter().map(|f| f.path.as_str()));
+            let text = git_cli::run_with_env(
+                &self.path,
+                &args,
+                &[("GIT_LITERAL_PATHSPECS", OsString::from("1"))],
+                None,
+            )?;
+            let sections = split_sections(&text);
+            if sections.len() == batch.len() {
+                for (file, section) in batch.iter().zip(sections) {
+                    pieces.push((file.added + file.deleted, file.path.clone(), section));
+                }
+            } else {
+                // The sections cannot be matched to the files, so the batch is kept as one piece.
+                let lines = batch.iter().map(|f| f.added + f.deleted).sum();
+                let label = batch
+                    .iter()
+                    .map(|f| f.path.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                pieces.push((lines, label, text));
+            }
+        }
+
+        pieces.sort_by(|a, b| (a.0, a.1.as_bytes()).cmp(&(b.0, b.1.as_bytes())));
+        let budget = options.max_patch_bytes as usize;
+        let mut patch = String::new();
+        let mut truncated = false;
+        for (_, path, piece) in pieces {
+            if !truncated && patch.len() + piece.len() <= budget {
+                patch.push_str(&piece);
+            } else {
+                // Larger pieces would not fit either, so everything from here is left out.
+                truncated = true;
+                excluded.push(format!("{path} (over the size limit)"));
+            }
+        }
+
+        let branch =
+            match git_cli::run_status(&self.path, &["symbolic-ref", "--short", "-q", "HEAD"]) {
+                Ok(out) if out.status.success() => out.stdout.trim().to_owned(),
+                _ => "(detached HEAD)".to_owned(),
+            };
+        let recent_subjects =
+            match git_cli::run_status(&self.path, &["log", "-n", RECENT_SUBJECTS, "--format=%s"]) {
+                Ok(out) if out.status.success() => out
+                    .stdout
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                // A repository with no commits yet has no history to follow.
+                _ => Vec::new(),
+            };
+        let guidance = GUIDANCE_FILES.iter().find_map(|name| {
+            let text = fs::read_to_string(self.path.join(name)).ok()?;
+            let text = first_chars(text.trim(), GUIDANCE_MAX_CHARS);
+            (!text.is_empty()).then(|| format!("{name}:\n{text}"))
+        });
+
+        Ok(CommitMessageInput {
+            patch,
+            files_changed,
+            insertions,
+            deletions,
+            truncated,
+            excluded_paths: excluded,
+            branch,
+            recent_subjects,
+            guidance,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(path: &str, binary: bool) -> StagedFile {
+        StagedFile {
+            path: path.to_owned(),
+            added: 1,
+            deleted: 0,
+            binary,
+        }
+    }
+
+    #[test]
+    fn secret_looking_files_are_recognised_but_templates_are_not() {
+        for path in [
+            ".env",
+            "config/.env",
+            ".env.local",
+            ".env.production",
+            "server.pem",
+            "keys/private.KEY",
+            "cert.p12",
+            "id_rsa",
+            "id_ed25519.pub",
+            "credentials.json",
+            "secrets.yml",
+            "secrets",
+            ".ssh/config",
+            "home/.aws/credentials",
+            "app.keystore",
+            "vault.kdbx",
+        ] {
+            assert!(secret_reason(path), "{path}");
+        }
+        for path in [
+            ".env.example",
+            ".env.sample",
+            "config/.env.template",
+            ".env.dist",
+            "src/environment.rs",
+            "keyboard.swift",
+            "secrets_manager.rs",
+            "README.md",
+            "docs/ssh.md",
+            "src/.sshconfig",
+        ] {
+            assert!(!secret_reason(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn the_reasons_for_leaving_a_file_out_are_checked_in_order() {
+        assert_eq!(
+            exclusion_reason(&file(".env", true)),
+            Some("looks like a secret")
+        );
+        assert_eq!(
+            exclusion_reason(&file("logo.png", true)),
+            Some("binary file")
+        );
+        assert_eq!(
+            exclusion_reason(&file("web/package-lock.json", false)),
+            Some("lockfile")
+        );
+        assert_eq!(
+            exclusion_reason(&file("Cargo.lock", false)),
+            Some("lockfile")
+        );
+        for path in [
+            "node_modules/x/index.js",
+            "a/vendor/lib.c",
+            "dist/app.js",
+            "build/out.txt",
+            "Sources/Generated/Models.swift",
+            "macos-app/Sources/Generated/Models.swift",
+        ] {
+            assert_eq!(
+                exclusion_reason(&file(path, false)),
+                Some("generated or vendored"),
+                "{path}"
+            );
+        }
+        for path in [
+            "src/main.rs",
+            "distance.rs",
+            "builder/mod.rs",
+            "my-vendor.txt",
+            "Sources/App/main.swift",
+        ] {
+            assert_eq!(exclusion_reason(&file(path, false)), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn numstat_is_read_with_binary_and_unreadable_names() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"3\t1\tsrc/a.rs\0");
+        bytes.extend_from_slice(b"-\t-\tlogo.png\0");
+        bytes.extend_from_slice(b"0\t5\tname with spaces.txt\0");
+        bytes.extend_from_slice(b"1\t1\tbad\xff.txt\0");
+        let (files, unreadable) = parse_numstat(&bytes);
+        let summary: Vec<(&str, u32, u32, bool)> = files
+            .iter()
+            .map(|f| (f.path.as_str(), f.added, f.deleted, f.binary))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("src/a.rs", 3, 1, false),
+                ("logo.png", 0, 0, true),
+                ("name with spaces.txt", 0, 5, false)
+            ]
+        );
+        assert_eq!(unreadable.len(), 1);
+        assert!(unreadable[0].starts_with("bad"));
+        assert_eq!(parse_numstat(b"").0.len(), 0);
+    }
+
+    #[test]
+    fn a_patch_is_split_into_one_section_per_file() {
+        let patch = "diff --git a/a b/a\n+1\ndiff --git a/b b/b\n+2\n+3\n";
+        assert_eq!(
+            split_sections(patch),
+            ["diff --git a/a b/a\n+1\n", "diff --git a/b b/b\n+2\n+3\n"]
+        );
+        assert!(split_sections("").is_empty());
+        assert!(split_sections("\n\n").is_empty());
+    }
+
+    #[test]
+    fn first_chars_counts_characters_not_bytes() {
+        assert_eq!(first_chars("héllo wörld", 5), "héllo");
+        assert_eq!(first_chars("abc", 10), "abc");
+        assert_eq!(first_chars("", 3), "");
+    }
+}

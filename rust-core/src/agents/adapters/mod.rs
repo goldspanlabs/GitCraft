@@ -1,8 +1,12 @@
 //! What differs between agents: how to start one for a task and how to read what it prints.
 //!
 //! The supervisor and runner know nothing about any particular agent. They ask an [`Adapter`]
-//! for the command to run and give it the output to read. Adapters for Claude Code and Codex
-//! are added in milestone 4. Until then the registry has none, and the tests use fakes.
+//! for the command to run and give it the output to read. The adapters for Claude Code and
+//! Codex are in `claude` and `codex`. They were written from the vendors' documentation and
+//! have not yet been checked against the real programs.
+
+pub mod claude;
+pub mod codex;
 
 use std::{
     ffi::OsString,
@@ -73,11 +77,242 @@ pub trait AdapterRegistry: Send + Sync {
     fn get(&self, adapter: AgentAdapter) -> Option<Arc<dyn Adapter>>;
 }
 
-/// The adapters built into GitCraft. None are added yet.
+/// The adapters built into GitCraft.
 pub struct BuiltinAdapters;
 
 impl AdapterRegistry for BuiltinAdapters {
-    fn get(&self, _adapter: AgentAdapter) -> Option<Arc<dyn Adapter>> {
-        None
+    fn get(&self, adapter: AgentAdapter) -> Option<Arc<dyn Adapter>> {
+        match adapter {
+            AgentAdapter::ClaudeCode => Some(Arc::new(claude::ClaudeCodeAdapter)),
+            AgentAdapter::Codex => Some(Arc::new(codex::CodexAdapter)),
+        }
+    }
+}
+
+/// The built-in adapters, run through the supervisor with small shell scripts standing in for
+/// the real programs. These check that the pieces fit together (what is passed to the program
+/// and how its answer comes back). They cannot check what the real programs print.
+#[cfg(test)]
+mod end_to_end_tests {
+    use std::{ffi::OsString, fs, path::Path, time::Duration};
+
+    use super::BuiltinAdapters;
+    use crate::agents::{
+        quick::test_support::write_script,
+        tasks::commit_message::{
+            build_commit_message_request, parse_commit_message_result, preset, CommitMessageInput,
+        },
+        AgentAdapter, AgentSupervisor, EnvSource, RunSnapshot, RunState, SupervisorLimits,
+    };
+
+    fn input() -> CommitMessageInput {
+        CommitMessageInput {
+            patch: "diff --git a/a.txt b/a.txt\n+hello\n".into(),
+            files_changed: 1,
+            insertions: 1,
+            deletions: 0,
+            truncated: false,
+            excluded_paths: vec![".env (looks like a secret)".into()],
+            branch: "main".into(),
+            recent_subjects: vec!["Fix the thing".into()],
+            guidance: None,
+        }
+    }
+
+    fn supervisor() -> AgentSupervisor {
+        AgentSupervisor::with_parts(
+            1,
+            std::sync::Arc::new(BuiltinAdapters),
+            EnvSource {
+                app_env: vec![(OsString::from("HOME"), OsString::from("/home/test"))],
+                path: OsString::from("/usr/bin:/bin"),
+            },
+            SupervisorLimits {
+                term_grace: Duration::from_millis(300),
+                ..SupervisorLimits::default()
+            },
+        )
+    }
+
+    fn wait(supervisor: &AgentSupervisor, id: &str) -> RunSnapshot {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let snapshot = supervisor.snapshot(id).unwrap();
+            if snapshot.state.is_finished() {
+                return snapshot;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "still {:?}",
+                snapshot.state
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn nul_separated(path: &Path) -> Vec<String> {
+        fs::read(path)
+            .unwrap()
+            .split(|&b| b == 0)
+            .filter(|part| !part.is_empty())
+            .map(|part| String::from_utf8_lossy(part).into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_commit_message_comes_back_from_claude_code_with_the_right_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let (argv, stdin) = (dir.path().join("argv"), dir.path().join("stdin"));
+        let script = write_script(
+            dir.path(),
+            "claude",
+            &format!(
+                "printf '%s\\0' \"$@\" > {}\ncat > {}\nprintf '%s' '{{\"is_error\":false,\"structured_output\":{{\"summary\":\"Add a greeting.\",\"description\":\"So it says hello.\"}},\"modelUsage\":{{\"claude-test\":{{}}}},\"usage\":{{\"input_tokens\":7,\"output_tokens\":3}}}}'",
+                argv.display(),
+                stdin.display()
+            ),
+        );
+        let request = build_commit_message_request(
+            AgentAdapter::ClaudeCode,
+            Some(script.to_string_lossy().into_owned()),
+            &input(),
+            preset("imperative").unwrap().instruction,
+            Some("sonnet".into()),
+            Some("low".into()),
+            vec![],
+            vec![],
+            30,
+        );
+        let supervisor = supervisor();
+        let id = supervisor.start_run(request).unwrap();
+        let snapshot = wait(&supervisor, &id);
+        assert_eq!(snapshot.state, RunState::Succeeded, "{snapshot:?}");
+
+        let draft = parse_commit_message_result(&snapshot.result_text.unwrap()).unwrap();
+        assert_eq!(draft.summary, "Add a greeting");
+        assert_eq!(draft.description, "So it says hello.");
+        assert_eq!(snapshot.model_used.as_deref(), Some("claude-test"));
+        assert_eq!(
+            (snapshot.input_tokens, snapshot.output_tokens),
+            (Some(7), Some(3))
+        );
+
+        let args = nul_separated(&argv);
+        assert_eq!(args[0], "-p");
+        assert!(args[1].starts_with("Write a Git commit message"));
+        assert_eq!(args[2..4], ["--output-format", "json"]);
+        assert_eq!(
+            args[args.len() - 4..],
+            ["--model", "sonnet", "--effort", "low"]
+        );
+        assert!(args.contains(&"--no-session-persistence".to_owned()));
+        let sent = fs::read_to_string(&stdin).unwrap();
+        assert!(sent.contains("STAGED PATCH\ndiff --git a/a.txt b/a.txt\n+hello"));
+        assert!(sent.contains(".env (looks like a secret)"));
+        assert!(
+            !args.iter().any(|a| a.contains("+hello")),
+            "the patch must not be an argument"
+        );
+    }
+
+    #[test]
+    fn a_commit_message_comes_back_from_codex_with_the_schema_file_and_prompt_on_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let (argv, stdin, schema) = (
+            dir.path().join("argv"),
+            dir.path().join("stdin"),
+            dir.path().join("schema-seen"),
+        );
+        let script = write_script(
+            dir.path(),
+            "codex",
+            &format!(
+                "printf '%s\\0' \"$@\" > {}\ncat > {}\ncp schema.json {}\nprintf '%s' '{{\"summary\":\"Add a greeting\",\"description\":\"\"}}' > result.json\necho '{{\"type\":\"turn.completed\"}}'",
+                argv.display(),
+                stdin.display(),
+                schema.display()
+            ),
+        );
+        let request = build_commit_message_request(
+            AgentAdapter::Codex,
+            Some(script.to_string_lossy().into_owned()),
+            &input(),
+            preset("conventional").unwrap().instruction,
+            None,
+            None,
+            vec![],
+            vec![],
+            30,
+        );
+        let supervisor = supervisor();
+        let id = supervisor.start_run(request).unwrap();
+        let snapshot = wait(&supervisor, &id);
+        assert_eq!(snapshot.state, RunState::Succeeded, "{snapshot:?}");
+        assert_eq!(
+            parse_commit_message_result(&snapshot.result_text.unwrap())
+                .unwrap()
+                .summary,
+            "Add a greeting"
+        );
+        let args = nul_separated(&argv);
+        assert_eq!(args[0], "exec");
+        assert_eq!(args.last().unwrap(), "-");
+        assert!(args.contains(&"read-only".to_owned()));
+        assert!(fs::read_to_string(&schema)
+            .unwrap()
+            .contains("\"required\""));
+        let sent = fs::read_to_string(&stdin).unwrap();
+        assert!(sent.starts_with("Write a Git commit message"));
+        assert!(sent.contains("Conventional Commits"));
+        assert!(sent.contains("STAGED PATCH\ndiff --git a/a.txt b/a.txt"));
+    }
+
+    #[test]
+    fn an_agent_that_reports_an_error_gives_its_message_to_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = write_script(
+            dir.path(),
+            "claude",
+            "echo '{\"is_error\":true,\"result\":\"Not logged in. Run claude auth login.\"}'\nexit 1",
+        );
+        let supervisor = supervisor();
+        let request = build_commit_message_request(
+            AgentAdapter::ClaudeCode,
+            Some(claude.to_string_lossy().into_owned()),
+            &input(),
+            "Write a message.",
+            None,
+            None,
+            vec![],
+            vec![],
+            30,
+        );
+        let id = supervisor.start_run(request).unwrap();
+        let snapshot = wait(&supervisor, &id);
+        assert_eq!(snapshot.state, RunState::Failed);
+        assert_eq!(
+            snapshot.error.as_deref(),
+            Some("Not logged in. Run claude auth login.")
+        );
+    }
+
+    #[test]
+    fn a_run_without_a_program_path_fails_with_a_clear_message() {
+        let supervisor = supervisor();
+        let request = build_commit_message_request(
+            AgentAdapter::Codex,
+            None,
+            &input(),
+            "Write a message.",
+            None,
+            None,
+            vec![],
+            vec![],
+            30,
+        );
+        let id = supervisor.start_run(request).unwrap();
+        let snapshot = wait(&supervisor, &id);
+        assert_eq!(snapshot.state, RunState::Failed);
+        assert!(snapshot.error.unwrap().contains("not found"));
     }
 }

@@ -104,7 +104,7 @@ pub fn parse_claude_status(stdout: &str) -> StatusReading {
 }
 
 /// Parses a JSON object that may have other lines (such as warnings) around it.
-fn parse_json_object(text: &str) -> Option<serde_json::Value> {
+pub(crate) fn parse_json_object(text: &str) -> Option<serde_json::Value> {
     let trimmed = text.trim();
     let candidate = match (trimmed.find('{'), trimmed.rfind('}')) {
         (Some(start), Some(end)) if start < end => &trimmed[start..=end],

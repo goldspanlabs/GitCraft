@@ -83,6 +83,15 @@ impl Adapter for FakeAdapter {
     }
 }
 
+/// A registry with no adapters at all.
+struct NoAdapters;
+
+impl AdapterRegistry for NoAdapters {
+    fn get(&self, _adapter: AgentAdapter) -> Option<Arc<dyn Adapter>> {
+        None
+    }
+}
+
 struct FakeRegistry;
 
 impl AdapterRegistry for FakeRegistry {
@@ -714,7 +723,7 @@ fn an_adapter_that_cannot_build_the_command_fails_the_run_with_its_message() {
 #[test]
 fn an_agent_without_an_adapter_fails_clearly() {
     let supervisor =
-        AgentSupervisor::with_parts(1, Arc::new(BuiltinAdapters), env_source(), fast_limits());
+        AgentSupervisor::with_parts(1, Arc::new(NoAdapters), env_source(), fast_limits());
     let mut r = request(Path::new("/bin/true"), "go");
     r.binary_path = None;
     let id = supervisor.start_run(r).unwrap();
