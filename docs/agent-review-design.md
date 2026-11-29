@@ -46,7 +46,7 @@ The same foundation also powers a much smaller feature that many Git clients now
 |---|---|
 | **Agent definition** | A user-configured way to run an agent CLI: command template, environment allowlist, output adapter, capabilities. |
 | **Agent task** | What a run is for. Today `review` (a branch diff, in a read-only worktree) and `commit_message` (staged changes, in an empty directory). Each task kind defines its input, prompt, and output format. |
-| **Agent run** | One execution of an agent definition for a task, with a prompt, an event stream, and a result. |
+| **Agent run** | One execution of an agent definition for a task, with a model and effort, a prompt, an event stream, and a result. |
 | **Finding** | One structured review observation from an agent, pinned to a commit SHA, file, and line range. A finding is a kind of review comment. |
 | **Review comment** | A finding or a comment the user wrote, with a status and an optional thread. Comments are what get triaged, exported, and posted. See *Review flow*. |
 | **Review conversation** | The thread between the user and the review agent for one review: pasted context, steering messages, questions, and the agent's answers and proposals. |
@@ -90,6 +90,10 @@ env_allow    = ["PATH", "HOME", "ANTHROPIC_API_KEY"]   # allowlist, not inherit-
 adapter      = "claude-stream-json"
 capabilities = ["read_only_mode", "structured_output", "resume"]
 read_only_args = ["--permission-mode", "plan"]          # always appended: every run is a review
+model_args     = ["--model", "{model}"]                 # omitted when the user picks "Agent default"
+effort_args    = ["--effort", "{effort}"]               # omitted when no effort is chosen
+model_presets  = ["sonnet", "opus", "haiku"]            # shortcuts shown in the picker, not an exhaustive list
+effort_levels  = ["low", "medium", "high", "xhigh", "max"]
 ```
 
 - **Presets** for common CLIs, plus a fully custom command.
@@ -137,6 +141,31 @@ Consequences:
 - **Structured findings:** Claude and Codex can enforce a JSON schema on the final output, so the schema-in-prompt approach can be replaced by native schema output for them. Gemini needs schema-in-prompt with parsing.
 - **Read-only:** Claude and Codex have documented read-only options. Gemini CLI does not, so under the rule that every agent must declare a read-only mode, it stays unavailable for review runs until a verified read-only configuration is found.
 - **Codex has its own review command** (`codex review` takes a base branch, commit, or uncommitted changes). Whether it supports structured output was not documented, so the first Codex adapter uses `codex exec` and revisits `codex review` later.
+
+### Model and effort
+
+The start sheet lets the user choose which model reviews and how much reasoning effort it spends, because a quick look at a small change and a careful look at an auth rewrite should not cost the same.
+
+**What the agents document** (checked against each vendor's docs for this design. Some pages were only available as summaries, and gaps are marked):
+
+| | Claude Code | Codex CLI | Gemini CLI |
+|---|---|---|---|
+| **Choose a model (headless)** | `--model <alias or full ID>`. Aliases include `sonnet`, `opus`, `haiku`, `fable`, with `[1m]` variants. `ANTHROPIC_MODEL` and a settings key also work | `--model` / `-m`, or the `model` config key. `-c key=value` overrides any config key for a run (documented only in a summary) | `--model` / `-m`, `GEMINI_MODEL`, or `model.name` in settings |
+| **Choose effort** | `--effort low`, `medium`, `high`, `xhigh`, `max` (the available levels depend on the model). `CLAUDE_CODE_EFFORT_LEVEL` overrides the flag | Config key `model_reasoning_effort` (examples `low` to `xhigh` and above, depends on the model). No `exec` flag is documented, so it would go through `-c`, which is not verified for `exec` | No effort flag. Thinking is set through `thinkingConfig` in settings (`thinkingBudget` or `thinkingLevel`), not per run |
+| **List models** | No command. The model that ran appears in the JSON output (`modelUsage`) | `codex debug models` (marked experimental, schema undocumented), or the app-server `model/list`, which returns each model's supported reasoning levels | None documented. `/model` is an interactive dialog |
+| **Behind a gateway** | The base URL does not choose the model. `ANTHROPIC_DEFAULT_*_MODEL` maps aliases to gateway model names, and a mistyped name fails only on the first request | `model_catalog_url` on a provider supplies the gateway's model list | Not applicable (no documented gateway setting) |
+
+**Design:**
+
+- **"Agent default" is the default choice.** GitCraft passes nothing, so the user's own CLI configuration decides (their configured model, their effort). This respects users who have tuned their setup, and it works with gateways and subscriptions where model names differ.
+- **A picker with presets and a custom field.** The agent definition lists preset model names (`model_presets`) to show as shortcuts, and a **Custom…** field accepts any string, which is required for gateway-specific names. The model value is passed as its own argument, never through a shell, and checked against a conservative character set.
+- **Live lists only where cheap and documented.** For Codex, GitCraft may read the model catalog (`codex debug models`, or the app-server's `model/list`) to fill the picker and to know which effort levels each model supports. Both are experimental or summary-level in the docs, so presets plus Custom must work without them. Claude and Gemini have no listing mechanism, so they use presets plus Custom.
+- **Effort control.** A small control (Default, Low, Medium, High, Max) shown only when the agent definition declares `effort_args`. When the selected model's supported levels are known (Codex's catalog, or Claude's documented per-model support), unsupported levels are disabled. Otherwise all levels are offered and the CLI rejects an unsupported one, which the run reports clearly. Gemini has no per-run effort control, so the sheet shows none for it.
+- **Depth shortcuts.** *Quick* (a fast model at low effort), *Standard* (the agent default), and *Thorough* (the strongest model at high effort). Each agent definition maps the three to concrete settings, and the user can edit the mapping in the Agents pane. One click gives a sensible pair for users who do not want to think about it.
+- **Defaults per task kind.** Settings keep a default model and effort for each agent and task kind, so commit message generation can use a fast, cheap setting while reviews use a stronger one. The sheet pre-fills from these and from the last choice for the repository.
+- **Cost hint.** Higher effort and larger models use more of the user's subscription or gateway budget. The sheet shows a short note and the diff size, but no dollar figure, because GitCraft cannot know the user's plan.
+- **Recorded on the run.** The requested model and effort are stored with each run and shown in the review header and in the reviews list, so a past review says how it was produced. Where the agent reports the model that actually ran (Claude's JSON output does), that is recorded too, since a fallback or alias can make it differ from what was requested.
+- **Follow-ups.** Follow-up turns in the conversation use the same model and effort by default, with a per-message override in the composer.
 
 ### Agent accounts in Settings
 
@@ -256,7 +285,7 @@ A **✨ Generate** action in the commit composer drafts a summary and descriptio
 - **How it runs.** The agent runs in an empty temporary directory, not in the repository, with the diff passed as data and tools disabled where the CLI allows it. This keeps repository-level agent configuration from loading (see *Safety*, the strip rule) and means no worktree is needed. Short timeout, cancel button, and the same concurrency cap as reviews.
 - **Size.** Large diffs are truncated with a visible notice, and lockfiles, binary files, and generated files are left out.
 - **Prompts.** Presets (for example a short imperative subject, conventional commits, and a longer explanation) plus user-defined custom prompts, managed in Settings. The default matches this repository's own convention of a short imperative subject. A preset can be set per repository.
-- **Agent choice.** A default agent per task kind, so a user can use a cheaper model or a different profile for commit messages than for reviews.
+- **Agent, model, and effort choice.** A default agent, model, and effort per task kind (see *Model and effort*), so a user can use a fast, cheap setting for commit messages and a stronger one for reviews. Commit messages default to a low-effort setting.
 - **Privacy.** The staged diff goes to the user's agent and, from there, to that agent's provider or gateway. GitCraft sends it nowhere else. A one-time notice names the agent that will receive diffs when the user turns the feature on. Staged changes can contain secrets, so files that look secret (`.env` files, key and certificate files) are excluded by default and the exclusions are shown. The feature has an off switch in Settings, and while it is off the Generate button is not shown and nothing is sent.
 - **Identifiers for UI tests.** For example `generate-commit-message` and `commit-message-preset`.
 
@@ -369,6 +398,7 @@ The sheet contains:
 - **Branch and base.** The base is picked automatically (the upstream, else the default branch) and can be changed from a picker. Show the merge-base and the commit count.
 - **Diff size,** for example "12 files, +340 −90", with a warning when it is very large.
 - **Agent and profile,** with its status from discovery. A signed-out or missing agent shows the fix (the sign-in instructions, or a link to the Agents pane) right there, so a run never fails because setup was skipped. The start button stays disabled until the chosen agent is ready.
+- **Model and effort,** with a depth shortcut (Quick, Standard, Thorough). See *Model and effort*. The defaults come from Settings and the last choice for this repository, so most reviews need no changes here.
 - **Context field and the focus toggles.** The field is shown at a larger size directly in the sheet, without its expand button, so the sheet never opens a second sheet. In the Review tab's conversation composer the expand button works as described in *Context input*, since no sheet is open there.
 - A one-line note that the review runs in a separate worktree and does not touch the working copy or the checked-out branch.
 - **Start Review.** Holding ⌥ while choosing the menu entry, or a setting, skips the sheet and starts immediately with the last-used settings.
@@ -690,8 +720,10 @@ The `GitHost` interface and contract tests are defined in phase 2's design work,
 9. A verified read-only configuration for Gemini CLI, and whether Codex's `codex review` supports structured output.
 10. Whether any of the three agents accepts input mid-run, and each agent's resume command. The review conversation is designed to work without either, so this only improves it.
 11. Whether per-repository standing instructions can be shared with a team (for example through a committed file), and if so where it lives. For now they are local and never committed.
-12. Whether to also pin reviewed commits with a hidden ref (for example under `refs/gitcraft/`) so they survive garbage collection and incremental re-review works after a branch is deleted, or to rely on the stored diff snapshot alone. A ref is a visible change inside the repository, while a snapshot is not. This design starts with snapshots.
-13. What retention default and limits to use for archived reviews, if any.
-14. Whether to add a toolbar button once the reviews list exists. It is left out of the first version and decided later.
-15. Whether posted comments carry an "AI-assisted" label by default, off by default, or ask each time.
-16. How findings should be shared with teammates who do not use GitCraft, beyond Markdown export.
+12. How the model picker learns available models: Codex's `codex debug models` is marked experimental and its schema is undocumented, and the app-server `model/list` is only described in a summary. Presets plus a custom field work without either, so this is an enhancement. Also unverified: whether Codex's `-c model_reasoning_effort=…` works on `codex exec`, and whether Claude's `--model` accepts the `[1m]` suffix.
+13. Gemini CLI's own docs say it was replaced by a different CLI for unpaid-tier and Google One users in June 2026, and that it is not optimized for newer Gemini models. Check this before investing in a Gemini adapter, and re-verify its model and thinking settings against the current docs.
+14. Whether to also pin reviewed commits with a hidden ref (for example under `refs/gitcraft/`) so they survive garbage collection and incremental re-review works after a branch is deleted, or to rely on the stored diff snapshot alone. A ref is a visible change inside the repository, while a snapshot is not. This design starts with snapshots.
+15. What retention default and limits to use for archived reviews, if any.
+16. Whether to add a toolbar button once the reviews list exists. It is left out of the first version and decided later.
+17. Whether posted comments carry an "AI-assisted" label by default, off by default, or ask each time.
+18. How findings should be shared with teammates who do not use GitCraft, beyond Markdown export.
