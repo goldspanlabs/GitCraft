@@ -1743,6 +1743,64 @@ fn discard_all_keeps_the_checkout_of_a_submodule_that_is_only_staged() {
     }
 }
 
+/// Starts a two-commit cherry-pick or revert that conflicts on the first commit, then
+/// resolves and commits that one with plain `git commit`. Git removes its `*_HEAD` marker
+/// but still has the second commit queued.
+fn repo_paused_between_sequence_commits(operation: &str) -> tempfile::TempDir {
+    let dir = repo_with_conflicting_branch();
+    let session = open(dir.path());
+    let result = if operation == "cherry-pick" {
+        run_git(dir.path(), &["switch", "-q", "other"]);
+        write(dir.path(), "second.txt", "second\n");
+        run_git(dir.path(), &["add", "second.txt"]);
+        run_git(dir.path(), &["commit", "-qm", "second"]);
+        run_git(dir.path(), &["switch", "-q", "main"]);
+        Command::new("git")
+            .args(["cherry-pick", "other~1", "other"])
+            .current_dir(dir.path())
+            .output()
+    } else {
+        write(dir.path(), "second.txt", "second\n");
+        run_git(dir.path(), &["add", "second.txt"]);
+        run_git(dir.path(), &["commit", "-qm", "second"]);
+        write(dir.path(), "a.txt", "later\n");
+        run_git(dir.path(), &["commit", "-qam", "later"]);
+        Command::new("git")
+            .args(["revert", "--no-edit", "HEAD~2", "HEAD~1"])
+            .current_dir(dir.path())
+            .output()
+    };
+    assert!(!result.unwrap().status.success(), "expected a conflict");
+    write(dir.path(), "a.txt", "resolved\n");
+    session.stage("a.txt".into()).unwrap();
+    run_git(dir.path(), &["commit", "-qm", "resolved by hand"]);
+    dir
+}
+
+#[test]
+fn a_sequence_paused_between_commits_is_still_in_progress() {
+    for operation in ["cherry-pick", "revert"] {
+        let dir = repo_paused_between_sequence_commits(operation);
+        let session = open(dir.path());
+        write(dir.path(), "untracked.txt", "untracked\n");
+
+        let status = session.status().unwrap();
+        assert_eq!(status.is_cherry_picking, operation == "cherry-pick");
+        assert_eq!(status.is_reverting, operation == "revert");
+        assert!(!session.discard_all_if_idle().unwrap(), "{operation}");
+        assert!(dir.path().join("untracked.txt").exists());
+
+        // The banner's Continue finishes the queued commit.
+        if operation == "cherry-pick" {
+            session.continue_cherry_pick().unwrap();
+        } else {
+            session.continue_revert().unwrap();
+        }
+        let status = session.status().unwrap();
+        assert!(!status.is_cherry_picking && !status.is_reverting);
+    }
+}
+
 #[test]
 fn discard_all_if_idle_leaves_a_merge_another_session_started() {
     let dir = repo_with_conflicting_branch();

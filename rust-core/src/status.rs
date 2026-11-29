@@ -97,13 +97,20 @@ impl RepoSession {
                 "rebase-apply",
                 "CHERRY_PICK_HEAD",
                 "REVERT_HEAD",
+                "sequencer/todo",
             ])
             .unwrap_or_default();
         let exists = |i: usize| markers.get(i).is_some_and(|p| p.exists());
         let is_merging = exists(0);
         let is_rebasing = exists(1) || exists(2);
-        let is_cherry_picking = exists(3);
-        let is_reverting = exists(4);
+        // Committing a resolved conflict by hand removes the `*_HEAD` marker while later
+        // commits of a sequence stay queued; the todo list says which operation that is.
+        let todo = markers
+            .get(5)
+            .and_then(|path| std::fs::read(path).ok())
+            .unwrap_or_default();
+        let is_cherry_picking = exists(3) || todo.starts_with(b"pick ");
+        let is_reverting = exists(4) || todo.starts_with(b"revert ");
         let files: Vec<String> = all_paths.into_iter().collect();
         Ok(RepoStatus {
             is_clean: staged_files.is_empty() && unstaged_files.is_empty(),

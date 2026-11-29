@@ -396,9 +396,11 @@ pub struct RepoStatus {
     pub is_clean: bool,
     pub is_merging: bool,
     pub is_rebasing: bool,
-    /// A cherry-pick stopped partway, usually on a conflict (`CHERRY_PICK_HEAD` exists).
+    /// A cherry-pick stopped partway, usually on a conflict (`CHERRY_PICK_HEAD` exists, or
+    /// picks are still queued).
     pub is_cherry_picking: bool,
-    /// A revert stopped partway, usually on a conflict (`REVERT_HEAD` exists).
+    /// A revert stopped partway, usually on a conflict (`REVERT_HEAD` exists, or reverts
+    /// are still queued).
     pub is_reverting: bool,
     pub has_conflicts: bool,
 }
