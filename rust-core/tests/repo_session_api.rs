@@ -1814,6 +1814,19 @@ fn discard_all_refuses_to_write_tracked_files_into_a_nested_repository() {
 }
 
 #[test]
+fn discard_all_refuses_to_delete_staged_files_that_now_sit_in_a_nested_repository() {
+    for dir in [init_repo_with_commit(), init_repo()] {
+        fs::create_dir(dir.path().join("folder")).unwrap();
+        write(dir.path(), "folder/file.txt", "staged\n");
+        run_git(dir.path(), &["add", "folder/file.txt"]);
+        // The folder becomes a repository afterwards, and the file is edited again.
+        init_nested_repo(dir.path(), "folder", "file.txt");
+
+        assert_discard_refused_keeping_nested_repo(dir.path(), "folder", "file.txt");
+    }
+}
+
+#[test]
 fn discard_all_keeps_a_nested_repository_over_a_staged_file_before_the_first_commit() {
     let dir = init_repo();
     write(dir.path(), "a.txt", "staged\n");

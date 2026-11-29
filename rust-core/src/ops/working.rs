@@ -115,9 +115,9 @@ impl RepoSession {
             // A path staged for removal and now ignored survives the clean, but the reset
             // would write the committed file over it. Refuse before changing anything.
             IgnoredPaths::read(&self.path)?.check_tree(&self.path, "HEAD", "discard")?;
-            // The clean leaves nested repositories, which the reset would then replace.
-            self.check_nested_repositories()?;
         }
+        // The clean leaves nested repositories, which what follows would reach into.
+        self.check_nested_repositories(has_head)?;
         // Clean first, while the working tree's ignore rules still apply: a reset can take
         // away an uncommitted `.gitignore` rule, and cleaning after it would delete the files
         // that rule protected.
@@ -137,13 +137,21 @@ impl RepoSession {
         Ok(())
     }
 
-    /// Refuses if writing out HEAD's files would reach into a nested repository: one that
-    /// now stands where a file belongs, somewhere under it, or in place of a parent folder.
-    fn check_nested_repositories(&self) -> Result<(), GitCraftError> {
-        let tree = git_cli::run_bytes(&self.path, &["ls-tree", "--full-tree", "-r", "-z", "HEAD"])?;
+    /// Refuses if writing out HEAD's files, or removing staged ones, would reach into a
+    /// nested repository: one that now stands where a file belongs, somewhere under it, or
+    /// in place of a parent folder.
+    fn check_nested_repositories(&self, has_head: bool) -> Result<(), GitCraftError> {
+        let mut listing = git_cli::run_bytes(&self.path, &["ls-files", "--stage", "-z"])?;
+        if has_head {
+            listing.extend(git_cli::run_bytes(
+                &self.path,
+                &["ls-tree", "--full-tree", "-r", "-z", "HEAD"],
+            )?);
+        }
         let mut plain_folders = HashSet::new();
-        // Each entry is "<mode> <type> <oid>\t<path>"; submodules (commits) aren't written.
-        for entry in tree.split(|byte| *byte == 0) {
+        // Entries of both listings start with the mode and end with "\t<path>". Submodules
+        // (mode 160000) are left alone.
+        for entry in listing.split(|byte| *byte == 0) {
             let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
                 continue;
             };
