@@ -35,6 +35,24 @@ pub fn run_git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+/// Stages a file under `path` directly in the index, without creating it on disk. This
+/// works for names the filesystem rejects, such as non-UTF-8 names on APFS.
+#[cfg(unix)]
+pub fn stage_index_only(dir: &Path, path: &[u8], contents: &str) {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    write(dir, ".git/index-only-contents", contents);
+    let blob = run_git(dir, &["hash-object", "-w", ".git/index-only-contents"]);
+    let mut entry = format!("100644,{},", blob.trim()).into_bytes();
+    entry.extend_from_slice(path);
+    let status = Command::new("git")
+        .args(["update-index", "--add", "--cacheinfo"])
+        .arg(OsStr::from_bytes(&entry))
+        .current_dir(dir)
+        .status()
+        .expect("failed to invoke git");
+    assert!(status.success(), "could not stage an index-only entry");
+}
+
 pub fn configure_git_identity(dir: &Path) {
     run_git(dir, &["config", "user.name", "GitCraft Tester"]);
     run_git(dir, &["config", "user.email", "tester@gitcraft.local"]);
