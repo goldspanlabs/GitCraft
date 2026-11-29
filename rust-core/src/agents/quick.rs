@@ -23,11 +23,27 @@ use super::ChildEnv;
 /// command cannot block on a full pipe.
 const OUTPUT_CAP: usize = 64 * 1024;
 
-#[derive(Debug)]
 pub struct QuickOutput {
     pub status: ExitStatus,
     pub stdout: String,
     pub stderr: String,
+    /// Whether either stream had more output than was kept. A secret can be cut in two at the
+    /// limit, and the part that is left cannot be recognised and removed, so anything that
+    /// parses or shows this output must not trust it when this is set.
+    pub truncated: bool,
+}
+
+// Output can contain whatever the agent printed, including credentials, so `Debug` shows only
+// its size.
+impl std::fmt::Debug for QuickOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuickOutput")
+            .field("status", &self.status)
+            .field("stdout_bytes", &self.stdout.len())
+            .field("stderr_bytes", &self.stderr.len())
+            .field("truncated", &self.truncated)
+            .finish()
+    }
 }
 
 impl QuickOutput {
@@ -53,6 +69,14 @@ impl std::fmt::Display for QuickError {
     }
 }
 
+/// What a reader thread kept from one stream.
+#[derive(Default)]
+struct Captured {
+    bytes: Vec<u8>,
+    /// Some output was read and dropped because of `OUTPUT_CAP`.
+    truncated: bool,
+}
+
 /// How often a reader thread looks up from waiting for output to see whether it was told to
 /// stop. A stopped reader ends within about this long.
 const READ_POLL_MS: i32 = 50;
@@ -67,10 +91,10 @@ const READ_POLL_MS: i32 = 50;
 fn spawn_reader<R: Read + AsRawFd + Send + 'static>(
     mut pipe: R,
     stop: Arc<AtomicBool>,
-) -> JoinHandle<Vec<u8>> {
+) -> JoinHandle<Captured> {
     thread::spawn(move || {
         let fd = pipe.as_raw_fd();
-        let mut kept = Vec::new();
+        let mut kept = Captured::default();
         let mut chunk = [0u8; 8192];
         while !stop.load(Ordering::Acquire) {
             let mut poll_fd = libc::pollfd {
@@ -94,8 +118,9 @@ fn spawn_reader<R: Read + AsRawFd + Send + 'static>(
             match pipe.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    let room = OUTPUT_CAP.saturating_sub(kept.len());
-                    kept.extend_from_slice(&chunk[..n.min(room)]);
+                    let room = OUTPUT_CAP.saturating_sub(kept.bytes.len());
+                    kept.bytes.extend_from_slice(&chunk[..n.min(room)]);
+                    kept.truncated |= n > room;
                 }
             }
         }
@@ -108,9 +133,9 @@ fn spawn_reader<R: Read + AsRawFd + Send + 'static>(
 /// here, whatever way the command ended.
 fn finish_readers(
     stop: &AtomicBool,
-    readers: [Option<JoinHandle<Vec<u8>>>; 2],
+    readers: [Option<JoinHandle<Captured>>; 2],
     grace: Duration,
-) -> [Vec<u8>; 2] {
+) -> [Captured; 2] {
     let deadline = Instant::now() + grace;
     while Instant::now() < deadline && readers.iter().flatten().any(|reader| !reader.is_finished())
     {
@@ -157,6 +182,17 @@ fn kill_group(leader: u32) {
     }
 }
 
+/// Ends a command that is still running, and everything it started, and collects it.
+///
+/// The group is signalled for the helpers it started. The command itself is killed directly as
+/// well, because a program can move out of the group it was started in, and then signalling the
+/// group misses it and waiting for it would never end.
+fn stop_command(child: &mut Child, leader: u32) {
+    kill_group(leader);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Runs `program` with `args` in `cwd`, with exactly the environment `env` and no standard
 /// input, and waits at most `timeout`.
 ///
@@ -201,15 +237,13 @@ pub fn run_quick(
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(err) => {
-                kill_group(leader);
-                let _ = child.wait();
+                stop_command(&mut child, leader);
                 finish_readers(&stop, readers, Duration::from_millis(250));
                 return Err(QuickError::Spawn(err.to_string()));
             }
         }
         if Instant::now() >= deadline {
-            kill_group(leader);
-            let _ = child.wait();
+            stop_command(&mut child, leader);
             finish_readers(&stop, readers, Duration::from_millis(250));
             return Err(QuickError::TimedOut);
         }
@@ -227,8 +261,9 @@ pub fn run_quick(
     let [stdout, stderr] = finish_readers(&stop, readers, grace);
     Ok(QuickOutput {
         status,
-        stdout: String::from_utf8_lossy(&stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        stdout: String::from_utf8_lossy(&stdout.bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr.bytes).into_owned(),
+        truncated: stdout.truncated || stderr.truncated,
     })
 }
 
@@ -436,6 +471,7 @@ mod tests {
         assert_eq!(output.stdout.len(), OUTPUT_CAP);
         assert_eq!(output.stderr, "end\n");
         assert!(output.status.success());
+        assert!(output.truncated);
     }
 
     #[test]
@@ -451,7 +487,8 @@ mod tests {
         stop.store(true, Ordering::Release);
         let started = Instant::now();
         let kept = handle.join().unwrap();
-        assert!(kept.is_empty());
+        assert!(kept.bytes.is_empty());
+        assert!(!kept.truncated);
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
@@ -464,7 +501,7 @@ mod tests {
         writer.write_all(b"partial output").unwrap();
         thread::sleep(Duration::from_millis(200));
         stop.store(true, Ordering::Release);
-        assert_eq!(handle.join().unwrap(), b"partial output");
+        assert_eq!(handle.join().unwrap().bytes, b"partial output");
     }
 
     #[test]
@@ -558,6 +595,72 @@ mod tests {
             assert!(matches!(err, QuickError::Spawn(_)), "{err:?}");
             assert!(started.elapsed() < Duration::from_secs(3));
         }
+    }
+
+    #[test]
+    fn output_that_fits_is_not_marked_as_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_script(
+            dir.path(),
+            "exactly-the-limit",
+            &format!("head -c {OUTPUT_CAP} /dev/zero | tr '\\0' x"),
+        );
+        let output = run_quick(
+            &script,
+            &[],
+            &env_with(&[]),
+            dir.path(),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(output.stdout.len(), OUTPUT_CAP);
+        assert!(!output.truncated);
+    }
+
+    #[test]
+    fn debug_output_shows_the_size_of_the_output_and_not_the_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_script(dir.path(), "prints-a-secret", "echo sk-secret-value");
+        let output = run_quick(
+            &script,
+            &[],
+            &env_with(&[]),
+            dir.path(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let printed = format!("{output:?}");
+        assert!(!printed.contains("sk-secret-value"), "{printed}");
+        assert!(printed.contains("stdout_bytes"));
+    }
+
+    #[test]
+    fn a_command_that_leaves_its_process_group_is_still_stopped_at_the_timeout() {
+        if Command::new("perl").arg("-e").arg("1").status().is_err() {
+            return; // needs perl to move the command to another process group
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // The command joins the test runner's process group, as a wrapper might leave its own,
+        // so signalling the group it was started in reaches nothing.
+        let script = write_script(
+            dir.path(),
+            "leaves-its-group",
+            "exec perl -e 'setpgrp(0, getpgrp(getppid())); exec \"sleep\", \"20\"'",
+        );
+        let started = Instant::now();
+        let result = run_quick(
+            &script,
+            &[],
+            &env_with(&[]),
+            dir.path(),
+            Duration::from_millis(400),
+        );
+        assert_eq!(result.unwrap_err(), QuickError::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "waited {:?} for a command that had left its group",
+            started.elapsed()
+        );
     }
 
     #[test]

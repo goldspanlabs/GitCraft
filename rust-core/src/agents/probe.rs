@@ -89,6 +89,10 @@ pub fn probe_agent(
         cwd.path(),
         env.status_timeout,
     ) {
+        Ok(output) if output.truncated => {
+            probe.auth = Some(AgentAuthState::CannotTell);
+            probe.problem = Some("The sign-in status output was too long to read.".to_owned());
+        }
         Ok(output) => {
             // Removed before parsing, so a shortened detail cannot keep the start of a secret.
             let stdout = redactor.redact(&output.stdout);
@@ -360,13 +364,13 @@ mod tests {
         let home = root.path().join("home");
         let node_bin = home.join(".nvm/versions/node/v22.1.0/bin");
         // `claude` starts `node` by name, as an npm-installed script does, and `node` is only
-        // in the folder beside it, which is not on the app's PATH.
-        write_script(
-            &node_bin,
-            "node",
-            "case \"$1\" in --version) echo 'node-ran' ;; esac",
-        );
-        write_script(&node_bin, "claude", "exec node \"$@\"");
+        // in the folder beside it, which is not on the app's PATH. `node` is a link to the
+        // system's `echo`, so that the script starts a program that is not being written at
+        // that moment (a freshly written script can fail to start with "Text file busy" when
+        // other tests start processes at the same time).
+        fs::create_dir_all(&node_bin).unwrap();
+        std::os::unix::fs::symlink("/bin/echo", node_bin.join("node")).unwrap();
+        write_script(&node_bin, "claude", "exec node node-ran");
         let probe = probe_agent(
             AgentAdapter::ClaudeCode,
             None,
@@ -384,8 +388,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let node_bin = home.join(".nvm/versions/node/v22.1.0/bin");
-        write_script(&node_bin, "node", "echo 'node-ran'");
-        write_script(&node_bin, "claude", "exec node \"$@\"");
+        fs::create_dir_all(&node_bin).unwrap();
+        std::os::unix::fs::symlink("/bin/echo", node_bin.join("node")).unwrap();
+        write_script(&node_bin, "claude", "exec node node-ran");
         let probe = probe_agent(
             AgentAdapter::ClaudeCode,
             None,
@@ -486,6 +491,49 @@ mod tests {
         );
         assert_eq!(probe.auth, Some(AgentAuthState::Ready));
         assert_eq!(probe.auth_detail.as_deref(), Some("***"));
+    }
+
+    #[test]
+    fn output_cut_off_at_the_limit_is_not_used_so_half_a_secret_cannot_show() {
+        let root = tempfile::tempdir().unwrap();
+        // Just under the 64 KiB limit of blank lines, then the secret, which the limit splits.
+        write_script(
+            &root.path().join("bin"),
+            "claude",
+            "case \"$1\" in --version) head -c 65530 /dev/zero | tr '\\0' '\\n'; echo secretvalue ;; *) exit 0 ;; esac",
+        );
+        let profile = [var("PROXY_AUTH_TOKEN", "secretvalue")];
+        let probe = probe_agent(
+            AgentAdapter::ClaudeCode,
+            None,
+            &profile,
+            &[],
+            &machine(root.path()),
+        );
+        assert_eq!(probe.version, None);
+        let problem = probe.problem.unwrap();
+        assert!(problem.contains("too much output"), "{problem}");
+        assert!(!problem.contains("secret"), "{problem}");
+    }
+
+    #[test]
+    fn a_status_that_is_too_long_to_read_leaves_the_state_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        write_script(
+            &root.path().join("bin"),
+            "claude",
+            "case \"$1\" in --version) echo 1.0 ;; *) head -c 100000 /dev/zero | tr '\\0' x ;; esac",
+        );
+        let probe = probe_agent(
+            AgentAdapter::ClaudeCode,
+            None,
+            &[],
+            &[],
+            &machine(root.path()),
+        );
+        assert_eq!(probe.version.as_deref(), Some("1.0"));
+        assert_eq!(probe.auth, Some(AgentAuthState::CannotTell));
+        assert!(probe.problem.unwrap().contains("too long"));
     }
 
     #[test]

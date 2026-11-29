@@ -313,6 +313,11 @@ pub fn read_version(
 ) -> Result<String, String> {
     let output = run_quick(program, &["--version"], child_env, cwd, timeout)
         .map_err(|err| format!("Asking for the version {err}."))?;
+    // A secret can be cut in two where the output was cut off, and the part that is left
+    // cannot be recognised and removed, so cut-off output is not used.
+    if output.truncated {
+        return Err("The program printed too much output.".to_owned());
+    }
     let line = output
         .stdout
         .lines()
