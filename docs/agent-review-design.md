@@ -89,7 +89,47 @@ read_only_args = ["--permission-mode", "plan"]          # always appended: every
 
 ### Subscriptions and credentials
 
-GitCraft runs the user's installed agent CLI as a subprocess. The CLI uses its own login (a subscription or an API key already in the user's environment). GitCraft never reads, stores, or forwards those credentials, and it does not extract OAuth tokens from any tool. Using the official CLIs as intended keeps GitCraft on the right side of provider terms.
+GitCraft runs the user's installed agent CLI as a subprocess. The CLI uses its own login (a subscription or an API key). GitCraft never reads, stores, or forwards a subscription's OAuth tokens, and it does not extract them from any tool or proxy requests through a subscription. Using the official CLIs as intended keeps GitCraft on the right side of provider terms.
+
+Users still set up and manage this from GitCraft's own Settings page. GitCraft helps with the login but does not hold the result. See *Agent accounts in Settings*.
+
+### Agent accounts in Settings
+
+A new **Agents** pane in Settings (`Settings/SettingsView.swift` today) is where users bring their subscriptions. For each agent definition it shows:
+
+- **Installed:** whether the CLI is found, and its version. If missing, show the install instructions or link for that CLI, and a field to point at a custom path.
+- **Signed in:** whether the CLI reports an authenticated session, and as which account or plan where the CLI says so. GitCraft finds this out by running the CLI's own status command (or a cheap no-op call where there is no status command) and reading the result. It does not look inside the CLI's credential storage.
+- **Actions:**
+  - **Sign in:** runs the CLI's own login flow. Most CLIs open a browser for the subscription login, and GitCraft launches that command in an embedded terminal view (or the user's terminal app) so the CLI handles the whole exchange. When it finishes, GitCraft re-checks the status. The login result lives where the CLI keeps it.
+  - **Sign out:** runs the CLI's own sign-out command.
+  - **Test agent:** a small read-only run that confirms the agent can authenticate, start, and produce output the adapter can parse.
+- **Usage and limits,** where the CLI exposes them, shown as informational text next to the concurrency cap.
+
+For users who pay through an API key instead of a subscription:
+
+- The pane has a field to enter the key. It is saved to the **macOS Keychain**, never to config files, the repository, or logs.
+- GitCraft passes the key to that one agent's process as the environment variable the CLI expects, for the length of the run, and to no other process. Service tokens such as GitHub's stay excluded from every agent environment.
+- Entering a key is optional. Users who already have a key in their shell environment can list it on the agent's environment allowlist and store nothing in GitCraft.
+
+What the pane deliberately does not do:
+
+- It does not ask for a subscription password or session cookie.
+- It does not copy a CLI's stored OAuth tokens into the Keychain or anywhere else, and does not reuse them for direct API calls or for other tools. A subscription only ever authenticates the CLI it was issued to.
+- It does not log in on the user's behalf. The login happens in the CLI's own flow.
+
+Each agent's sign-in, status, and test commands are part of its definition, next to its run command, so adding an agent includes saying how to check and start its login:
+
+```toml
+[agent.claude.auth]
+status_cmd  = ["claude", "auth", "status"]     # exit code and output say whether signed in
+login_cmd   = ["claude", "auth", "login"]
+logout_cmd  = ["claude", "auth", "logout"]
+api_key_env = "ANTHROPIC_API_KEY"              # set from the Keychain when the user stores a key
+```
+
+These command names are illustrative. Check each CLI's current documentation when writing its preset, since login commands and status output differ between CLIs and change between versions. If a CLI has no scriptable status command, the pane shows "can't tell" and relies on **Test agent**.
+
+Reviewers wait for a signed-in agent: **launching a review with an agent that is not signed in opens the Agents pane** to the right row, instead of failing mid-run.
 
 ### Output adapters
 
@@ -310,13 +350,13 @@ src/host/      mod.rs (trait, models, registry), github.rs
 - Findings appear as annotations in the existing diff view, with accept, dismiss, and copy actions (see *Acting on findings*).
 - The Context field described in *Review context* reuses the expanding-editor pattern from the commit description (`ExpandedDescriptionSheet`, generalized with a title parameter) but not its line-joining inline editor.
 - State follows the existing `RepoTab` pattern, with review state in its own extension file.
-- Agent settings go under `Settings/`. GitHub login UI and Keychain access live in the Swift layer.
+- The **Agents** settings pane goes under `Settings/` (see *Agent accounts in Settings*). Keychain access, embedded-terminal sign-in, and GitHub login UI live in the Swift layer. The Rust core runs the status and test commands and reports the results through the UDL.
 
 ## Phases
 
 Each phase should ship and be useful on its own.
 
-1. **Single-branch AI review.** Pick a branch and a base and get a review, with no connection or ticket needed. Worktree per run, the supervisor, one adapter, schema-in-prompt findings, annotations in the diff view, the inferred context bundle (diff, commit messages, branch name, conventions), the Context text area for pasted ticket text, links, and notes, the intent-vs-diff check, and local storage. No GitHub.
+1. **Single-branch AI review.** Pick a branch and a base and get a review, with no connection or ticket needed. Includes the Agents settings pane for one agent: install check, sign-in status, sign in and out through the CLI's own flow, API key in the Keychain, and Test agent. Worktree per run, the supervisor, one adapter, schema-in-prompt findings, annotations in the diff view, the inferred context bundle (diff, commit messages, branch name, conventions), the Context text area for pasted ticket text, links, and notes, the intent-vs-diff check, and local storage. No GitHub.
 2. **Multi-branch board.** Review queue with concurrency cap, cost estimates, cancel and retry, the reviewer focus map, and cross-branch conflict warnings using `git merge-tree`.
 3. **Incremental re-review.** Re-review only what changed since the last reviewed commit, with finding re-mapping across new commits and rebases, and export of accepted findings (see *Acting on findings*).
 4. **GitHub.** The `GitHost` interface and GitHub implementation, login flows, push findings as review comments, pull in existing threads, check status, and open a change request. Also: ticket-link detection in PR text and fetching linked GitHub issues as review context.
@@ -342,6 +382,7 @@ The `GitHost` interface and contract tests are defined in phase 1's design work,
 | Subscription limits exhausted by parallel runs | Low default concurrency, estimates before launch, visible usage |
 | Agent CLIs change flags or output | Adapters isolated per agent, "Test agent" dry run, raw output fallback |
 | Scope creep into a second product | Phase 1 must stand alone. Later phases are separately decidable |
+| A CLI changes its login or status commands | Per-agent auth commands in the definition, "can't tell" state, Test agent as the fallback check |
 | Credential leakage | Keychain only, never persisted in Rust, excluded from agent environments, secret scanning |
 | Findings drift after rebases | Anchoring with explicit `stale` state, never silent loss |
 | A review agent writes to the repo despite read-only flags | Read-only flags required, throwaway detached worktree, post-run check that nothing changed |
