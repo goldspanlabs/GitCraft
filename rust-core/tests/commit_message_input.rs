@@ -495,12 +495,11 @@ fn a_file_that_becomes_a_symbolic_link_shows_both_sides() {
 #[cfg(unix)]
 #[test]
 fn files_with_unreadable_names_still_count_in_the_totals() {
-    use std::os::unix::ffi::OsStrExt;
     let dir = init_repo_with_commit();
-    let name = std::ffi::OsStr::from_bytes(b"bad\xff.txt");
-    fs::write(dir.path().join(name), "one\ntwo\nthree\n").unwrap();
     write(dir.path(), "ok.txt", "fine\n");
     stage(dir.path());
+    // Last, because `git add -A` would drop an entry that has no file on disk.
+    stage_index_only(dir.path(), b"bad\xff.txt", "one\ntwo\nthree\n");
     let got = input(dir.path());
     assert_eq!(got.files_changed, 2);
     assert_eq!(got.insertions, 4);
