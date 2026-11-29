@@ -640,3 +640,96 @@ fn checkout_redo_refuses_a_target_branch_that_moved_externally() {
     assert_eq!(state(dir.path()), before);
     assert_eq!(rev(dir.path(), "other"), new);
 }
+
+#[test]
+fn dangling_lock_symlinks_refuse_keep_undo_without_partial_changes() {
+    use std::os::unix::fs::symlink;
+    let dir = init_repo_with_commit();
+    let session = open(dir.path());
+    write(dir.path(), "new.txt", "valuable bytes\n");
+    session.stage_all().unwrap();
+    let moved = session.commit("new file".into()).unwrap().unwrap();
+    for lock in [
+        ".git/HEAD.lock",
+        ".git/index.lock",
+        ".git/refs/heads/main.lock",
+    ] {
+        let lock = dir.path().join(lock);
+        symlink("missing-lock-target", &lock).unwrap();
+        let before = state(dir.path());
+        assert!(replay(&session, &moved, false).is_err());
+        assert_eq!(state(dir.path()), before);
+        assert_eq!(
+            fs::read(dir.path().join("new.txt")).unwrap(),
+            b"valuable bytes\n"
+        );
+        assert_eq!(
+            fs::read_link(&lock).unwrap(),
+            Path::new("missing-lock-target")
+        );
+        fs::remove_file(lock).unwrap();
+    }
+    replay(&session, &moved, false).unwrap();
+    replay(&session, &moved, true).unwrap();
+    assert_eq!(head(dir.path()), moved.after.oid);
+}
+
+#[test]
+fn case_variant_ignored_collisions_follow_the_checkout_filesystem() {
+    for checkout in [false, true] {
+        // Same-name leaf, local directory blocking target file, local file blocking
+        // target directory, and a harmless sibling under a differently cased directory.
+        for shape in ["leaf", "local-dir", "target-dir", "sibling"] {
+            let dir = init_repo_with_commit();
+            run_git(dir.path(), &["checkout", "-b", "source"]);
+            let target_path = if matches!(shape, "target-dir" | "sibling") {
+                fs::create_dir(dir.path().join("collision")).unwrap();
+                "collision/committed"
+            } else {
+                "collision"
+            };
+            let target = commit_file(dir.path(), target_path, "committed\n", "target");
+            run_git(dir.path(), &["checkout", "main"]);
+            let session = open(dir.path());
+            let moved = if checkout {
+                session.checkout_branch("source".into()).unwrap().unwrap()
+            } else {
+                session.cherry_pick(target).unwrap().unwrap()
+            };
+            if checkout {
+                session
+                    .undo_checkout(moved.after.clone(), moved.before.clone())
+                    .unwrap();
+            } else {
+                replay(&session, &moved, false).unwrap();
+            }
+            write(dir.path(), ".git/info/exclude", "COLLISION\n");
+            let local = if matches!(shape, "local-dir" | "sibling") {
+                fs::create_dir(dir.path().join("COLLISION")).unwrap();
+                "COLLISION/local.txt"
+            } else {
+                "COLLISION"
+            };
+            write(dir.path(), local, "valuable local bytes\n");
+            let case_insensitive = fs::symlink_metadata(dir.path().join("collision")).is_ok();
+            let before = state(dir.path());
+            let result = if checkout {
+                session.undo_checkout(moved.before.clone(), moved.after.clone())
+            } else {
+                replay(&session, &moved, true)
+            };
+            if case_insensitive && shape != "sibling" {
+                assert!(result.is_err(), "checkout={checkout}, shape={shape}");
+                assert_eq!(state(dir.path()), before);
+            } else {
+                result.unwrap();
+                assert_eq!(head(dir.path()), moved.after.oid);
+            }
+            assert_eq!(
+                fs::read(dir.path().join(local)).unwrap(),
+                b"valuable local bytes\n"
+            );
+            eprintln!("case-insensitive={case_insensitive}, checkout={checkout}, shape={shape}");
+        }
+    }
+}

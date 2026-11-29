@@ -435,10 +435,12 @@ impl RepoSession {
             names.push(lock);
         }
         for lock in self.git_paths(&names)? {
-            if lock.try_exists()? {
-                return Err(GitCraftError::message(
+            match std::fs::symlink_metadata(lock) {
+                Ok(_) => return Err(GitCraftError::message(
                     "Another Git operation has locked this checkout. Retry undo or redo when it finishes.",
-                ));
+                )),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
         }
         Ok(())
@@ -453,23 +455,61 @@ impl RepoSession {
             return Ok(());
         }
         let tree = git_cli::run(&self.path, &["ls-tree", "-r", "--name-only", "-z", target])?;
-        let tracked: std::collections::HashSet<_> =
-            tree.split('\0').filter(|p| !p.is_empty()).collect();
-        let mut directories = std::collections::HashSet::new();
-        for path in &tracked {
-            for (index, _) in path.match_indices('/') {
-                directories.insert(&path[..index]);
+        use std::{collections::HashSet, io::ErrorKind, os::unix::fs::MetadataExt, path::Path};
+        let identity = |metadata: std::fs::Metadata| (metadata.dev(), metadata.ino());
+        let mut files = HashSet::new();
+        let mut directories = HashSet::new();
+        let mut visited = HashSet::new();
+        for path in local.split('\0').filter(|p| !p.is_empty()) {
+            files.insert(identity(std::fs::symlink_metadata(self.path.join(path))?));
+            for parent in Path::new(path)
+                .ancestors()
+                .skip(1)
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                if visited.insert(parent) {
+                    directories
+                        .insert(identity(std::fs::symlink_metadata(self.path.join(parent))?));
+                }
             }
         }
-        for path in local.split('\0').filter(|p| !p.is_empty()) {
-            let collision = tracked.contains(path)
-                || directories.contains(path)
-                || path
-                    .match_indices('/')
-                    .any(|(index, _)| tracked.contains(&path[..index]));
+        // Ask the filesystem to resolve names rather than approximating its case or
+        // Unicode normalization rules. A target leaf may alias a local leaf or a
+        // directory containing local data. A target ancestor may alias a local file.
+        for path in tree.split('\0').filter(|p| !p.is_empty()) {
+            let collision = match std::fs::symlink_metadata(self.path.join(path)) {
+                Ok(metadata) => {
+                    let id = identity(metadata);
+                    files.contains(&id) || directories.contains(&id)
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => false,
+                Err(error) if error.kind() == ErrorKind::NotADirectory => {
+                    let mut blocked = false;
+                    for parent in Path::new(path)
+                        .ancestors()
+                        .skip(1)
+                        .filter(|p| !p.as_os_str().is_empty())
+                    {
+                        match std::fs::symlink_metadata(self.path.join(parent)) {
+                            Ok(metadata) => {
+                                blocked = files.contains(&identity(metadata));
+                                break;
+                            }
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    ErrorKind::NotFound | ErrorKind::NotADirectory
+                                ) => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                    blocked
+                }
+                Err(error) => return Err(error.into()),
+            };
             if collision {
                 return Err(GitCraftError::message(format!(
-                    "Move or stash the untracked or ignored path '{path}' first: this would overwrite it."
+                    "Move or stash the untracked or ignored data at '{path}' first: this would overwrite it."
                 )));
             }
         }
