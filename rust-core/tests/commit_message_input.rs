@@ -491,3 +491,22 @@ fn a_file_that_becomes_a_symbolic_link_shows_both_sides() {
     assert!(got.patch.contains("deleted file mode"), "{}", got.patch);
     assert!(got.patch.contains("new file mode 120000"), "{}", got.patch);
 }
+
+#[cfg(unix)]
+#[test]
+fn files_with_unreadable_names_still_count_in_the_totals() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = init_repo_with_commit();
+    let name = std::ffi::OsStr::from_bytes(b"bad\xff.txt");
+    fs::write(dir.path().join(name), "one\ntwo\nthree\n").unwrap();
+    write(dir.path(), "ok.txt", "fine\n");
+    stage(dir.path());
+    let got = input(dir.path());
+    assert_eq!(got.files_changed, 2);
+    assert_eq!(got.insertions, 4);
+    assert!(!got.patch.contains("three"), "{}", got.patch);
+    assert!(got
+        .excluded_paths
+        .iter()
+        .any(|p| p.contains("not readable")));
+}

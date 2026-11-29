@@ -103,7 +103,7 @@ fn exclusion_reason(file: &StagedFile) -> Option<&'static str> {
 
 /// The staged files with their line counts. A name that is not valid text is returned apart,
 /// because it cannot be given back to git as an argument.
-fn parse_numstat(bytes: &[u8]) -> (Vec<StagedFile>, Vec<String>) {
+fn parse_numstat(bytes: &[u8]) -> (Vec<StagedFile>, Vec<(String, u32, u32)>) {
     let mut files = Vec::new();
     let mut unreadable = Vec::new();
     for record in bytes.split(|&b| b == 0).filter(|r| !r.is_empty()) {
@@ -125,7 +125,16 @@ fn parse_numstat(bytes: &[u8]) -> (Vec<StagedFile>, Vec<String>) {
                 deleted: count(deleted).unwrap_or(0),
                 binary,
             }),
-            Err(_) => unreadable.push(String::from_utf8_lossy(path).into_owned()),
+            // The name cannot be used, but the line counts still belong in the totals.
+            Err(_) => unreadable.push((
+                String::from_utf8_lossy(path).into_owned(),
+                if binary { 0 } else { count(added).unwrap_or(0) },
+                if binary {
+                    0
+                } else {
+                    count(deleted).unwrap_or(0)
+                },
+            )),
         }
     }
     (files, unreadable)
@@ -354,12 +363,25 @@ impl RepoSession {
         )?;
         let (staged, unreadable) = parse_numstat(&numstat);
         let files_changed = (staged.len() + unreadable.len()) as u32;
-        let insertions = staged.iter().filter(|f| !f.binary).map(|f| f.added).sum();
-        let deletions = staged.iter().filter(|f| !f.binary).map(|f| f.deleted).sum();
+        let insertions: u32 = staged
+            .iter()
+            .filter(|f| !f.binary)
+            .map(|f| f.added)
+            .sum::<u32>()
+            + unreadable.iter().map(|(_, added, _)| added).sum::<u32>();
+        let deletions: u32 = staged
+            .iter()
+            .filter(|f| !f.binary)
+            .map(|f| f.deleted)
+            .sum::<u32>()
+            + unreadable
+                .iter()
+                .map(|(_, _, deleted)| deleted)
+                .sum::<u32>();
 
         let mut excluded: Vec<String> = unreadable
             .iter()
-            .map(|name| format!("{name} (name is not readable text)"))
+            .map(|(name, _, _)| format!("{name} (name is not readable text)"))
             .collect();
         let mut candidates: Vec<&StagedFile> = Vec::new();
         for file in &staged {
@@ -595,7 +617,9 @@ mod tests {
             ]
         );
         assert_eq!(unreadable.len(), 1);
-        assert!(unreadable[0].starts_with("bad"));
+        assert!(unreadable[0].0.starts_with("bad"));
+        // Its line counts are kept for the totals.
+        assert_eq!((unreadable[0].1, unreadable[0].2), (1, 1));
         assert_eq!(parse_numstat(b"").0.len(), 0);
     }
 
