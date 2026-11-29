@@ -153,6 +153,8 @@ final class RepoTab: ObservableObject, Identifiable {
     @Published var searchQuery = ""
     /// The commit message being typed. Only the composer's fields watch it.
     let commitDraft = CommitDraft()
+    /// Progress of an agent-written commit message. Only the composer's controls watch it.
+    let commitMessageGeneration = CommitMessageGeneration()
     /// Whether the draft has no summary to commit, the one thing about the message that the
     /// rest of the tab's views depend on.
     @Published private(set) var isCommitSummaryBlank = true
@@ -581,6 +583,8 @@ final class RepoTab: ObservableObject, Identifiable {
     }
 
     func stopWatcher() {
+        // A commit message being drafted is stopped with the tab, along with its agent run.
+        cancelCommitMessageGeneration()
         autoFetchTask?.cancel()
         autoFetchTask = nil
         if let sortObserver {
@@ -648,6 +652,8 @@ final class RepoTab: ObservableObject, Identifiable {
         closeCompare()
         comparableBranchTips = []
         compareDefaultBranch = nil
+        // A draft being written was for the old checkout, and would block this one.
+        cancelCommitMessageGeneration()
         session = next
         activeCheckoutPath = canonical
         // Steps name a commit and branch, not a checkout, so they mustn't follow the tab to

@@ -148,7 +148,15 @@ fn generated_by_attribute(repo: &std::path::Path, paths: &[&str]) -> Vec<String>
     let input: Vec<u8> = paths.iter().flat_map(|p| p.bytes().chain([0])).collect();
     let Ok(output) = git_cli::run_with_env(
         repo,
-        &["check-attr", "-z", "--stdin", "linguist-generated"],
+        // `--cached` reads the attributes as staged, so an edit to `.gitattributes` that is not
+        // staged cannot change what is left out.
+        &[
+            "check-attr",
+            "--cached",
+            "-z",
+            "--stdin",
+            "linguist-generated",
+        ],
         &[],
         Some(input),
     ) else {

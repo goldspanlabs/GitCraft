@@ -1,0 +1,141 @@
+import XCTest
+@testable import GitCraft
+
+/// A store whose Keychain refuses every read and delete, as when access is denied.
+private struct DeniedSecretStore: AgentSecretStore {
+    struct Denied: Error {}
+    func secret(profileID: String, name: String) throws -> String? { throw Denied() }
+    func hasSecret(profileID: String, name: String) -> Bool { true }
+    func setSecret(_ value: String?, profileID: String, name: String) throws { throw Denied() }
+    func removeSecrets(profileID: String) throws { throw Denied() }
+}
+
+final class AgentSettingsTests: XCTestCase {
+    private func temporaryURL() -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("agent-settings-\(UUID().uuidString)")
+            .appendingPathComponent("agents.json")
+    }
+
+    func testSecretValuesAreNeverWritten() throws {
+        let url = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        var settings = AgentSettings()
+        settings.profiles = [
+            AgentProfile(
+                id: "p1", name: "Work proxy",
+                variables: [
+                    AgentProfileVariable(name: "ANTHROPIC_BASE_URL", value: "https://proxy.example.com"),
+                    AgentProfileVariable(name: "ANTHROPIC_API_KEY", value: "sk-must-not-be-saved", isSecret: true),
+                ])
+        ]
+        try AgentSettingsStore(url: url).save(settings)
+        let text = try String(contentsOf: url, encoding: .utf8)
+        XCTAssertFalse(text.contains("sk-must-not-be-saved"))
+        XCTAssertTrue(text.contains("https://proxy.example.com"))
+
+        let loaded = AgentSettingsStore(url: url).load()
+        XCTAssertEqual(loaded.profiles.first?.variables.last?.value, "")
+        XCTAssertEqual(loaded.profiles.first?.variables.last?.isSecret, true)
+    }
+
+    func testMissingOrNewerFilesGiveDefaults() throws {
+        let url = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        XCTAssertEqual(AgentSettingsStore(url: url).load(), AgentSettings())
+
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(#"{"version": 99, "enabled": true}"#.utf8).write(to: url)
+        XCTAssertFalse(AgentSettingsStore(url: url).load().enabled)
+
+        try Data("not json".utf8).write(to: url)
+        XCTAssertEqual(AgentSettingsStore(url: url).load(), AgentSettings())
+    }
+
+    func testAIFeaturesStartOff() {
+        let settings = AgentSettings()
+        XCTAssertFalse(settings.enabled)
+        XCTAssertFalse(settings.privacyNoticeAcknowledged)
+    }
+
+    @MainActor
+    func testEnvironmentReadsSecretsFromTheStoreAndKeepsThemApart() throws {
+        let url = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let secrets = InMemoryAgentSecretStore()
+        let model = AgentModel(
+            store: AgentSettingsStore(url: url), secrets: secrets,
+            supervisor: AgentSupervisor(maxConcurrent: 1))
+        model.update { settings in
+            settings.profiles = [
+                AgentProfile(
+                    id: "p1", name: "Proxy",
+                    variables: [
+                        AgentProfileVariable(name: "ANTHROPIC_BASE_URL", value: "https://proxy.example.com"),
+                        AgentProfileVariable(name: "ANTHROPIC_API_KEY", isSecret: true),
+                    ])
+            ]
+            var choice = settings.choice(for: .claudeCode)
+            choice.profileID = "p1"
+            settings.setChoice(choice, for: .claudeCode)
+        }
+        model.setSecret("sk-test-value", profileID: "p1", name: "ANTHROPIC_API_KEY")
+
+        let env = try model.environment(for: .claudeCode)
+        XCTAssertEqual(env.profileEnv.map(\.name), ["ANTHROPIC_BASE_URL"])
+        XCTAssertEqual(env.secretEnv.map(\.name), ["ANTHROPIC_API_KEY"])
+        XCTAssertEqual(env.secretEnv.first?.value, "sk-test-value")
+
+        // Another adapter has no profile, so it gets nothing.
+        XCTAssertTrue(try model.environment(for: .codex).profileEnv.isEmpty)
+        XCTAssertTrue(try model.environment(for: .codex).secretEnv.isEmpty)
+
+        model.removeProfile(id: "p1")
+        XCTAssertFalse(model.hasSecret(profileID: "p1", name: "ANTHROPIC_API_KEY"))
+        XCTAssertNil(model.settings.choice(for: .claudeCode).profileID)
+    }
+
+    func testOnlyQueuedAndRunningRunsAreUnfinished() {
+        XCTAssertFalse(RunState.queued.isFinished)
+        XCTAssertFalse(RunState.running.isFinished)
+        for state in [RunState.succeeded, .failed, .cancelled, .timedOut] {
+            XCTAssertTrue(state.isFinished)
+        }
+    }
+
+    func testAskingWhetherASecretIsSavedDoesNotNeedItsValue() throws {
+        let secrets = InMemoryAgentSecretStore()
+        XCTAssertFalse(secrets.hasSecret(profileID: "p1", name: "KEY"))
+        try secrets.setSecret("sk-test-value", profileID: "p1", name: "KEY")
+        XCTAssertTrue(secrets.hasSecret(profileID: "p1", name: "KEY"))
+        try secrets.setSecret("", profileID: "p1", name: "KEY")
+        XCTAssertFalse(secrets.hasSecret(profileID: "p1", name: "KEY"))
+    }
+
+    @MainActor
+    func testKeychainFailuresStopARunAndKeepTheProfile() throws {
+        let url = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let model = AgentModel(
+            store: AgentSettingsStore(url: url), secrets: DeniedSecretStore(),
+            supervisor: AgentSupervisor(maxConcurrent: 1))
+        model.update { settings in
+            settings.profiles = [
+                AgentProfile(
+                    id: "p1", name: "Proxy",
+                    variables: [AgentProfileVariable(name: "ANTHROPIC_API_KEY", isSecret: true)])
+            ]
+            var choice = settings.choice(for: .claudeCode)
+            choice.profileID = "p1"
+            settings.setChoice(choice, for: .claudeCode)
+        }
+        // A key that exists but cannot be read is an error, not an agent run without it.
+        XCTAssertThrowsError(try model.environment(for: .claudeCode))
+        // A failed delete reports false and leaves the profile for a retry.
+        XCTAssertFalse(model.setSecret("", profileID: "p1", name: "ANTHROPIC_API_KEY"))
+        model.removeProfile(id: "p1")
+        XCTAssertEqual(model.settings.profiles.count, 1)
+        XCTAssertNotNil(model.settingsError)
+    }
+}

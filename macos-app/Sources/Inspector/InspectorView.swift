@@ -322,20 +322,23 @@ private struct CommitMessageFields: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            TextField("Commit summary…", text: summary)
-                .textFieldStyle(.plain)
-                .lineLimit(1)
-                .onChange(of: draft.summary) { _, newValue in
-                    // Pasted text can carry line breaks; a summary is one line.
-                    if newValue.contains(where: \.isNewline) {
-                        tab.commitSummary = newValue.joinedOntoOneLine
+            HStack(spacing: 6) {
+                TextField("Commit summary…", text: summary)
+                    .textFieldStyle(.plain)
+                    .lineLimit(1)
+                    .onChange(of: draft.summary) { _, newValue in
+                        // Pasted text can carry line breaks; a summary is one line.
+                        if newValue.contains(where: \.isNewline) {
+                            tab.commitSummary = newValue.joinedOntoOneLine
+                        }
                     }
-                }
-                .font(.system(size: 12))
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
-                .inputFieldBox()
-                .accessibilityIdentifier("commit-summary")
+                    .font(.system(size: 12))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .inputFieldBox()
+                    .accessibilityIdentifier("commit-summary")
+                GenerateCommitMessageControls(tab: tab, draft: draft)
+            }
 
             ZStack(alignment: .topLeading) {
                 CommitBodyTextEditor(text: $draft.body)
@@ -368,6 +371,73 @@ private struct CommitMessageFields: View {
                 ExpandedDescriptionSheet(text: $draft.body)
             }
             .inputFieldBox()
+        }
+    }
+}
+
+/// The Generate button and its style menu. Hidden until AI features are turned on in Settings.
+private struct GenerateCommitMessageControls: View {
+    let tab: RepoTab
+    @ObservedObject var draft: CommitDraft
+    @ObservedObject private var model = AgentModel.shared
+    @ObservedObject private var generation: CommitMessageGeneration
+    @State private var confirmReplace = false
+    @State private var pendingPreset: String?
+
+    init(tab: RepoTab, draft: CommitDraft) {
+        self.tab = tab
+        self.draft = draft
+        _generation = ObservedObject(wrappedValue: tab.commitMessageGeneration)
+    }
+
+    var body: some View {
+        // A draft already being made keeps its Cancel button even if AI features are turned off.
+        if model.isEnabled || generation.isActive {
+            HStack(spacing: 2) {
+                if generation.isActive {
+                    ProgressView().controlSize(.small)
+                    Button("Cancel") { tab.cancelCommitMessageGeneration() }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                } else {
+                    Button {
+                        start(preset: nil)
+                    } label: {
+                        Image(systemName: "sparkles")
+                    }
+                    .buttonStyle(.plain)
+                    .help("Write a commit message from the staged changes")
+                    .accessibilityIdentifier("generate-commit-message")
+
+                    Menu {
+                        ForEach(commitMessagePresets(), id: \.id) { preset in
+                            Button(preset.title) { start(preset: preset.id) }
+                        }
+                    } label: {
+                        Image(systemName: "chevron.down")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("Choose a style")
+                    .accessibilityIdentifier("commit-message-preset")
+                }
+            }
+            .confirmationDialog(
+                "Replace the message you have typed?", isPresented: $confirmReplace
+            ) {
+                Button("Replace", role: .destructive) { tab.generateCommitMessage(presetID: pendingPreset) }
+                Button("Cancel", role: .cancel) {}
+            }
+        }
+    }
+
+    private func start(preset: String?) {
+        if draft.summary.trimmed.isEmpty && draft.body.trimmed.isEmpty {
+            tab.generateCommitMessage(presetID: preset)
+        } else {
+            pendingPreset = preset
+            confirmReplace = true
         }
     }
 }

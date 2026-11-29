@@ -1,8 +1,21 @@
 import AppKit
 import SwiftUI
 
-/// Contents of the app's Settings window (GitCraft ▸ Settings… / ⌘,).
+/// Contents of the app's Settings window (GitCraft ▸ Settings… / ⌘,): General and Agents tabs.
 struct SettingsView: View {
+    var body: some View {
+        TabView {
+            GeneralSettingsView()
+                .tabItem { Label("General", systemImage: "gearshape") }
+            AgentsSettingsView()
+                .tabItem { Label("Agents", systemImage: "sparkles") }
+                .accessibilityIdentifier("agents-settings")
+        }
+    }
+}
+
+/// The original settings form, now the General tab.
+struct GeneralSettingsView: View {
     @AppStorage(AppearancePreference.storageKey)
     private var appearanceRaw = AppearancePreference.system.rawValue
 
