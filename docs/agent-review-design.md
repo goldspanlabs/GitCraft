@@ -1,10 +1,14 @@
-# Agent review: design
+# Agents in GitCraft: design
 
 Status: draft for discussion. Nothing here is implemented yet.
 
+This document covers one shared **agent foundation** (finding the user's installed agent CLIs, checking they work, running them safely) and two features built on it: **AI code review** of branches and **AI commit message generation**. The file name is kept for link stability.
+
 ## Problem
 
-Developers increasingly get code from AI agents, and reviewing it is now the bottleneck. A web PR page is a poor place to review ten agent-written branches at once. GitCraft already understands the commit graph and linked worktrees locally, so it can act as a control room for reviewing code that agents (or people) have already written: launch review agents, watch them work, triage what they find, and move branches through review to merge. The agents GitCraft launches only review. They never write code.
+Developers increasingly get code from AI agents, and reviewing it is now the bottleneck. A web PR page is a poor place to review ten agent-written branches at once. GitCraft already understands the commit graph and linked worktrees locally, so it can act as a control room for reviewing code that agents (or people) have already written: launch review agents, watch them work, triage what they find, and move branches through review to merge. The agents GitCraft launches only review (and draft commit messages). They never write code.
+
+The same foundation also powers a much smaller feature that many Git clients now offer: drafting a commit message from the staged changes. It is built first because it is the smallest consumer of the foundation and proves it.
 
 ## Goals
 
@@ -15,6 +19,8 @@ Developers increasingly get code from AI agents, and reviewing it is now the bot
 - Manage the PR flow, local-first, with an optional GitHub link.
 - Review any branch diff with no setup, the way Copilot reviews a PR: pick a branch and a base, and get findings. No git service connection, ticket, or written intent is required.
 - Infer context from the branch itself, and let users enrich it with links to related tickets when they have them.
+- Build one agent foundation (discovery, accounts, profiles, a supervisor, adapters) that review and commit message generation both use, and that later features can reuse.
+- Generate commit messages from staged changes with the user's own agent, the way Tower does.
 
 ## Non-goals
 
@@ -22,7 +28,7 @@ Developers increasingly get code from AI agents, and reviewing it is now the bot
 - No auto-merge by default. A human always clicks merge.
 - No git hosts beyond GitHub for now. The interface is designed so that another can be added later.
 - No embedded model API clients.
-- **No code-writing agents.** GitCraft does not launch agents that edit files, commit, or push. It reviews branches that already exist. Fixing findings happens outside GitCraft, in the user's editor or coding agent.
+- **No code-writing agents.** GitCraft does not launch agents that edit files, commit, or push. It reviews branches that already exist. Fixing findings happens outside GitCraft, in the user's editor or coding agent. Agents return only text or structured data (findings, a commit message draft). GitCraft, not an agent, places any result in the app, and the user confirms it.
 
 ## Principles
 
@@ -30,14 +36,16 @@ Developers increasingly get code from AI agents, and reviewing it is now the bot
 2. **Findings are data.** Review output is structured records pinned to a commit, not a chat transcript.
 3. **Bring your own agent.** Users supply agent CLIs that already carry their own login.
 4. **Rust core owns the logic.** The Swift side reaches git, worktrees, processes, and GitHub only through the Rust core (see `AGENTS.md`). The logic stays testable on Linux.
-5. **Review only, least privilege.** Every agent GitCraft launches is a read-only reviewer, and agents never see service tokens.
+5. **Read-only, least privilege.** Every agent GitCraft launches is read-only and returns text or structured data. Agents never see service tokens, and never apply their own results.
+6. **One foundation.** Features add a task kind on top of shared agent definitions, discovery, profiles, and the supervisor. They do not add their own way of finding or authenticating agents.
 
 ## Concepts
 
 | Concept | Meaning |
 |---|---|
 | **Agent definition** | A user-configured way to run an agent CLI: command template, environment allowlist, output adapter, capabilities. |
-| **Agent run** | One review execution of an agent definition against a read-only worktree, with a prompt, an event stream, and a result. |
+| **Agent task** | What a run is for. Today `review` (a branch diff, in a read-only worktree) and `commit_message` (staged changes, in an empty directory). Each task kind defines its input, prompt, and output format. |
+| **Agent run** | One execution of an agent definition for a task, with a prompt, an event stream, and a result. |
 | **Finding** | One structured review observation, pinned to a commit SHA, file, and line range. |
 | **Context bundle** | Everything a reviewer run is given besides the diff: inferred context, user-supplied notes and links, and optional ticket content. See *Review context*. |
 | **Review** | The local review object for a branch: head and base, status, findings, run history, optional remote link. This is GitCraft's local "PR". |
@@ -128,13 +136,13 @@ Consequences:
 
 ### Agent accounts in Settings
 
-A new **Agents** pane in Settings (`Settings/SettingsView.swift` today) is where users bring their subscriptions. For each agent definition it shows:
+A new **Agents** pane in Settings (`Settings/SettingsView.swift` today) is where users bring their subscriptions. **The first release follows Tower's model:** [Tower's AI Commits](https://www.git-tower.com/help/guides/working-copy/committing-with-ai/mac) supports Claude Code and Codex, finds the CLI, and expects the user to have signed in with the CLI beforehand. It has a provider picker, an enable switch, and custom prompts, and no sign-in screen of its own (none is described in its docs). GitCraft starts the same way, so the first release has discovery, status, instructions, keys and gateways, and Test agent, and leaves in-app sign-in to a later phase (see *In-app sign-in*). It improves on Tower in one respect: Tower requires the CLI to be on the `PATH`, and GitCraft's discovery also finds CLIs installed under the user's profile (see *Discovering installed agents*). For each agent definition the pane shows:
 
 - **Installed:** whether the CLI is found, and its version. If missing, show the install instructions or link for that CLI, and a field to point at a custom path.
 - **Signed in:** whether the CLI reports an authenticated session, and as which account or plan where the CLI says so. GitCraft finds this out by running the CLI's own status command (or a cheap no-op call where there is no status command) and reading the result. It does not look inside the CLI's credential storage.
 - **Actions:**
-  - **Sign in:** starts the agent's own login and shows progress in a native sheet. The user normally never sees a terminal. See *Sign-in flow* below. The login result lives where the agent keeps it.
-  - **Sign out:** runs the CLI's own sign-out command.
+  - **How to sign in** (when signed out): shows the exact command to run in a terminal (for example `claude auth login` or `codex login`) with a **Copy command** button, and **Re-check** to refresh the status once the user has done it. The login itself happens in the CLI, outside GitCraft.
+  - **Re-check:** runs discovery and the status command again.
   - **Test agent:** a small read-only run that confirms the agent can authenticate, start, and produce output the adapter can parse.
 - **Usage and limits,** where the CLI exposes them, shown as informational text next to the concurrency cap.
 
@@ -148,7 +156,7 @@ What the pane deliberately does not do:
 
 - It does not ask for a subscription password or session cookie.
 - It does not copy a CLI's stored OAuth tokens into the Keychain or anywhere else, and does not reuse them for direct API calls or for other tools. A subscription only ever authenticates the CLI it was issued to.
-- It does not log in on the user's behalf. The login happens in the CLI's own flow.
+- It does not log in on the user's behalf in the first release. The login happens in the CLI's own flow, in the user's terminal.
 
 #### Proxies and custom endpoints
 
@@ -164,9 +172,9 @@ Many users, especially at work, reach models through a gateway such as LiteLLM i
 - **Same safety rules.** Gateway keys go only to the agent they belong to, only for the length of a run, and never to a reviewer's other tools. GitHub and other service tokens stay excluded. Because a gateway key is a credential someone else issued, **Test agent** and error messages redact it.
 - **Cost and limits** for gateway users come from the gateway, so GitCraft shows run usage only if the agent reports it and does not assume subscription limits when a profile is a custom endpoint.
 
-#### Sign-in flow
+#### In-app sign-in (later phase)
 
-GitCraft follows how existing agent clients do this, rather than inventing a flow:
+Not part of the first release. If it is built later, GitCraft should follow how existing agent clients do it rather than inventing a flow:
 
 - **Zed** runs external agents (Claude, Codex, Gemini CLI) and leaves sign-in and billing to each agent. A key stored in Zed's own provider settings is not carried over to an agent. GitCraft does the same: a key entered in the Agents pane goes only to the agent it was entered for.
 - **The Claude Code VS Code extension** shows a Sign in button, opens the browser, and completes there. No terminal is involved in the normal path. Its public issue reports also show where this goes wrong: the browser step finishes but the extension never receives the result, the button does nothing, and localhost redirects fail in remote environments such as Codespaces. GitCraft needs a graceful fallback for each of those.
@@ -190,7 +198,7 @@ Failure handling, based on the problems seen in other clients:
 - **Login finished but status still says signed out:** the row shows "Signed in, not confirmed" and offers **Test agent**.
 - **Cancel** ends the login process and leaves the previous state unchanged.
 
-Each agent's definition says which of these it supports, next to its run command:
+Each agent's definition says which of these it supports, next to its run command. `status_cmd` is used from the first release. The login and logout commands are used only if in-app sign-in is built:
 
 ```toml
 [agent.claude.auth]
@@ -203,7 +211,7 @@ api_key_env = "ANTHROPIC_API_KEY"         # set from the Keychain when the user 
 
 These command names are illustrative. Check each agent's current documentation when writing its preset, since login commands and status output differ between agents and change between versions. If an agent has no scriptable status command, the pane shows "can't tell" and relies on **Test agent**.
 
-Reviewers wait for a signed-in agent: **launching a review with an agent that is not signed in opens the Agents pane** to the right row, instead of failing mid-run.
+Tasks wait for a ready agent: **launching a review or generating a commit message with an agent that is not signed in opens the Agents pane** to the right row, with the sign-in instructions, instead of failing mid-run.
 
 ### Output adapters
 
@@ -211,10 +219,10 @@ An adapter turns an agent's stdout/stderr into normalized run events. The first 
 
 Two ways to get findings back, in order:
 
-1. **Schema in the prompt (phase 1).** The prompt includes the finding JSON schema, and the supervisor parses and validates the final output. Invalid items are dropped and counted, not guessed at.
+1. **Schema in the prompt (first adapters).** The prompt includes the finding JSON schema, and the supervisor parses and validates the final output. Invalid items are dropped and counted, not guessed at.
 2. **Local MCP server (later).** GitCraft exposes a `report_finding` tool on a local MCP server so findings stream in live and are structured by construction. This is optional because it needs agent support for MCP.
 
-The Agent Client Protocol (ACP) standardizes sign-in and sessions for editors and clients (see *Sign-in flow*). None of the vendor documentation read for Claude Code, Codex, or Gemini CLI mentions ACP, so it cannot be the primary adapter on the strength of those docs. It may still be available through third-party ACP wrappers around these agents, which this design has not checked. The primary adapters therefore target each CLI's documented headless interface (see *Agent reference*), and ACP stays an optional adapter for agents that implement it. ACP exists in two protocol versions (v1, and a v2 with renamed methods such as `auth/login` and `auth/logout`), so pick the version the target agent implements.
+The Agent Client Protocol (ACP) standardizes sign-in and sessions for editors and clients (see *In-app sign-in*). None of the vendor documentation read for Claude Code, Codex, or Gemini CLI mentions ACP, so it cannot be the primary adapter on the strength of those docs. It may still be available through third-party ACP wrappers around these agents, which this design has not checked. The primary adapters therefore target each CLI's documented headless interface (see *Agent reference*), and ACP stays an optional adapter for agents that implement it. ACP exists in two protocol versions (v1, and a v2 with renamed methods such as `auth/login` and `auth/logout`), so pick the version the target agent implements.
 
 ### Concurrency and cost
 
@@ -232,6 +240,21 @@ Subscriptions have usage limits, and parallel runs burn them quickly.
 - **Strip agent project configuration from the review worktree.** Reviewing a branch means opening code that may not be trusted, and agents load configuration from the project folder: Claude Code's docs state that `claude -p` runs a project's `.claude/settings.json` hooks and `.mcp.json` servers even in a folder the user never trusted, unless `--bare` is used; Gemini CLI reads project `.gemini/settings.json` and loads a project `.env` file; Codex loads project `.codex/config.toml` for trusted projects. A hostile branch could use these to run commands or redirect traffic. The Claude docs also say `--bare` never reads OAuth or Keychain credentials, so subscription users cannot use it. So GitCraft removes agent configuration from the throwaway worktree before the run (`.claude/`, `.mcp.json`, `.gemini/`, `.codex/`, and `.env` files), and passes repository guidance such as `AGENTS.md` and `CLAUDE.md` as labeled data in the context bundle instead of letting the agent load it. Users keep their own user-level configuration, which is theirs and trusted.
 - **Runs happen in a throwaway detached worktree,** never in the user's checkout, so even a misbehaving agent cannot touch their working files.
 - **Destructive operations** (discard, hard reset, force push, amend on pushed commits) keep the existing confirmation flow and are never run by an agent on the user's behalf.
+
+## Commit message generation
+
+A **✨ Generate** action in the commit composer drafts a summary and description from the staged changes, using the user's own agent. It is the first feature built on the foundation, and it deliberately mirrors Tower, which sends the staged diff to the user's Claude Code or Codex CLI and states that it operates no AI service of its own.
+
+- **Where.** A Generate button in the commit composer (the summary and description fields in `Inspector/InspectorView.swift`), next to the expand button, with a small preset menu. It is disabled with a hint pointing to the Agents pane when no agent is ready, and when nothing is staged.
+- **Input.** The staged diff (stats and patch, produced by the Rust core), the current branch name, and the last few commit subjects so the message matches the repository's style. Repository guidance such as `AGENTS.md` and `CONTRIBUTING` is included as labeled data. Staged changes only at first. Amend and the squash sheet's message fields are natural follow-ups on the same task kind.
+- **Output.** A small structured result, `{ summary, description }`. If the agent returns plain text, the first line becomes the summary and the rest the description. GitCraft keeps the summary to one line and warns when it is long.
+- **Never automatic.** Generating fills the composer fields and nothing else. It never commits. If the fields already contain text, ask whether to replace it. The existing undo in the description editor still applies, so a bad draft is one ⌘Z away.
+- **How it runs.** The agent runs in an empty temporary directory, not in the repository, with the diff passed as data and tools disabled where the CLI allows it. This keeps repository-level agent configuration from loading (see *Safety*, the strip rule) and means no worktree is needed. Short timeout, cancel button, and the same concurrency cap as reviews.
+- **Size.** Large diffs are truncated with a visible notice, and lockfiles, binary files, and generated files are left out.
+- **Prompts.** Presets (for example a short imperative subject, conventional commits, and a longer explanation) plus user-defined custom prompts, managed in Settings. The default matches this repository's own convention of a short imperative subject. A preset can be set per repository.
+- **Agent choice.** A default agent per task kind, so a user can use a cheaper model or a different profile for commit messages than for reviews.
+- **Privacy.** The staged diff goes to the user's agent and, from there, to that agent's provider or gateway. GitCraft sends it nowhere else. A one-time notice names the agent that will receive diffs when the user turns the feature on. Staged changes can contain secrets, so files that look secret (`.env` files, key and certificate files) are excluded by default and the exclusions are shown. The feature has an off switch in Settings, and while it is off the Generate button is not shown and nothing is sent.
+- **Identifiers for UI tests.** For example `generate-commit-message` and `commit-message-preset`.
 
 ## Acting on findings
 
@@ -331,7 +354,7 @@ Finding {
 
 ## Storage
 
-Review state lives under `.git/gitcraft/` in the repository: reviews, runs, findings, and event logs, in a format chosen during phase 1 (SQLite or JSON files). Rules:
+Review state lives under `.git/gitcraft/` in the repository: reviews, runs, findings, and event logs, in a format chosen during phase 2 (SQLite or JSON files). Rules:
 
 - Never committed, and never contains credentials.
 - Per repository, so it follows the repo and not the app.
@@ -403,8 +426,9 @@ Credential rules:
 New modules, alongside the existing `ops/` and `graph/`:
 
 ```
+src/agents/    mod.rs, definition.rs, discovery.rs, profiles.rs, supervisor.rs (spawn, limits, cancel), adapter/*.rs
+src/agents/tasks/  review.rs, commit_message.rs (input building, prompts, output parsing)
 src/review/    mod.rs, model.rs (review, finding), store.rs, anchor.rs (finding re-mapping), focus.rs
-src/agents/    mod.rs, definition.rs, supervisor.rs (spawn, limits, cancel), adapter/*.rs, prompts.rs
 src/host/      mod.rs (trait, models, registry), github.rs
 ```
 
@@ -414,34 +438,36 @@ src/host/      mod.rs (trait, models, registry), github.rs
 
 ### UniFFI interface
 
-- New dictionaries and enums for `Review`, `Finding`, `AgentRun`, `RunEvent`, and the host models, in `gitcraft_core.udl`.
+- New dictionaries and enums for `AgentDefinition`, `AgentStatus`, `AgentTask`, `AgentRun`, `RunEvent`, `Review`, `Finding`, and the host models, in `gitcraft_core.udl`. Agent status and run events are task-agnostic, so the commit composer and the review board share them.
 - A **callback interface** for run events, so Swift receives output and status changes without polling. This should be reconciled with however the existing file watcher currently reports changes to Swift, so there is one pattern for push-style updates.
 - A callback interface for credential lookup, so the core can request a token without storing one.
 - Regenerate bindings with `make bindings`. Never edit `Sources/Generated/`.
 
 ### macOS app (`macos-app/Sources/`)
 
+- Commit composer: the Generate button and preset menu in the existing commit fields, reusing the commit draft state.
 - A new `Review/` feature folder: the multi-branch board, the run detail view, and the findings triage UI.
 - Findings appear as annotations in the existing diff view, with accept, dismiss, and copy actions (see *Acting on findings*).
 - The Context field described in *Review context* reuses the expanding-editor pattern from the commit description (`ExpandedDescriptionSheet`, generalized with a title parameter) but not its line-joining inline editor.
 - State follows the existing `RepoTab` pattern, with review state in its own extension file.
-- The **Agents** settings pane goes under `Settings/` (see *Agent accounts in Settings*). Keychain access, embedded-terminal sign-in, and GitHub login UI live in the Swift layer. The Rust core runs the status and test commands and reports the results through the UDL.
+- The **Agents** settings pane goes under `Settings/` (see *Agent accounts in Settings*). Keychain access and GitHub login UI live in the Swift layer, and embedded-terminal sign-in does too if it is built later. The Rust core runs the status and test commands and reports the results through the UDL.
 
 ## Phases
 
 Each phase should ship and be useful on its own.
 
-1. **Single-branch AI review.** Pick a branch and a base and get a review, with no connection or ticket needed. Includes the Agents settings pane for one agent: install check, sign-in status, native sign-in sheet (terminal only as a fallback), sign out, API key in the Keychain, and Test agent. Worktree per run, the supervisor, one adapter, schema-in-prompt findings, annotations in the diff view, the inferred context bundle (diff, commit messages, branch name, conventions), the Context text area for pasted ticket text, links, and notes, the intent-vs-diff check, and local storage. No GitHub.
-2. **Multi-branch board.** Review queue with concurrency cap, cost estimates, cancel and retry, the reviewer focus map, and cross-branch conflict warnings using `git merge-tree`.
-3. **Incremental re-review.** Re-review only what changed since the last reviewed commit, with finding re-mapping across new commits and rebases, and export of accepted findings (see *Acting on findings*).
-4. **GitHub.** The `GitHost` interface and GitHub implementation, login flows, push findings as review comments, pull in existing threads, check status, and open a change request. Also: ticket-link detection in PR text and fetching linked GitHub issues as review context.
-5. **Polish.** The local MCP `report_finding` server, reviewer scorecards and more adapters.
+1. **Agent foundation and AI commit messages.** Agent definitions with presets for Claude Code and Codex, discovery (known locations plus the login shell, custom path), version and status checks, the Agents settings pane at the Tower baseline (state, how-to-sign-in instructions, Re-check, Test agent, API key and gateway profiles in the Keychain), the supervisor, and the first adapters. Commit message generation is the first consumer: the Generate button, presets and custom prompts, the off switch, and the privacy notice. No review UI yet. This phase is the smallest useful thing that proves discovery, status, supervision, and parsing end to end.
+2. **Single-branch AI review.** Pick a branch and a base and get a review, with no connection or ticket needed. Worktree per run with agent config stripped, schema-in-prompt findings (or native schema output where the agent supports it), annotations in the diff view, the inferred context bundle (diff, commit messages, branch name, conventions), the Context text area for pasted ticket text, links, and notes, the intent-vs-diff check, and local storage. No GitHub.
+3. **Multi-branch board.** Review queue with concurrency cap, cost estimates, cancel and retry, the reviewer focus map, and cross-branch conflict warnings using `git merge-tree`.
+4. **Incremental re-review.** Re-review only what changed since the last reviewed commit, with finding re-mapping across new commits and rebases, and export of accepted findings (see *Acting on findings*).
+5. **GitHub.** The `GitHost` interface and GitHub implementation, login flows, push findings as review comments, pull in existing threads, check status, and open a change request. Also: ticket-link detection in PR text and fetching linked GitHub issues as review context.
+6. **Polish.** In-app sign-in for agents whose terms allow it (see *In-app sign-in*), the local MCP `report_finding` server, reviewer scorecards, commit message generation for amend and squash, and more adapters.
 
-The `GitHost` interface and contract tests are defined in phase 1's design work, even though the implementation lands in phase 4, so nothing in the pipeline hard-codes GitHub.
+The `GitHost` interface and contract tests are defined in phase 2's design work, even though the implementation lands in phase 5, so nothing in the pipeline hard-codes GitHub.
 
 ## Testing
 
-- Rust integration tests (`rust-core/tests/`, runs on Linux) cover the supervisor with a fake agent script, the adapters with recorded output, finding anchoring across rebases, storage, and the host contract suite against a mock server.
+- Rust integration tests (`rust-core/tests/`, runs on Linux) cover discovery against a fake `PATH` and fake CLIs, status parsing, the supervisor with a fake agent script, commit message input building and output parsing, the adapters with recorded output, finding anchoring across rebases, storage, and the host contract suite against a mock server.
 - The supervisor must be tested for timeouts, cancellation, large outputs, and children that ignore signals.
 - Swift unit tests cover state and view models. UI tests cover the board and triage flows.
 - Swift and UI tests only run on macOS. They must not be claimed as passing from a Linux session.
@@ -456,11 +482,12 @@ The `GitHost` interface and contract tests are defined in phase 1's design work,
 | Prompt injection through diffs | Read-only reviewers, no tokens, minimal environment, untrusted-input handling |
 | Subscription limits exhausted by parallel runs | Low default concurrency, estimates before launch, visible usage |
 | Agent CLIs change flags or output | Adapters isolated per agent, "Test agent" dry run, raw output fallback |
-| Scope creep into a second product | Phase 1 must stand alone. Later phases are separately decidable |
+| Scope creep into a second product | Each phase must stand alone. Later phases are separately decidable |
 | A CLI changes its login or status commands | Per-agent auth commands in the definition, "can't tell" state, Test agent as the fallback check |
 | Browser sign-in finishes but GitCraft never sees it, or can't redirect (remote sessions) | Timeout, Copy link, Paste code, "Signed in, not confirmed" state, Show terminal last resort |
 | Reviewing an untrusted branch runs its agent hooks, MCP servers, or env files | Strip agent config from the review worktree, pass guidance as data, user-level config only |
 | Provider terms restrict third-party sign-in (Claude) | Discover and use the user's existing sign-in, no GitCraft-initiated claude.ai login, API key and gateway profiles |
+| Staged diffs sent to a provider contain secrets | Secret-looking files excluded by default and shown, one-time notice naming the agent, off switch, empty-directory run |
 | Credential leakage | Keychain only, never persisted in Rust, excluded from agent environments, secret scanning |
 | Findings drift after rebases | Anchoring with explicit `stale` state, never silent loss |
 | A review agent writes to the repo despite read-only flags | Read-only flags required, throwaway detached worktree, post-run check that nothing changed |
@@ -468,11 +495,11 @@ The `GitHost` interface and contract tests are defined in phase 1's design work,
 ## Open questions
 
 1. Whether a suggested patch can be applied with one click as an ordinary working-tree change that the user reviews and commits. It would keep agents read-only, since GitCraft and not an agent applies it, but it is a form of code writing the user may not want in a review tool. Default to no.
-2. Findings storage format: SQLite or JSON files. Decide in phase 1 based on query needs for the board.
+2. Findings storage format: SQLite or JSON files. Decide in phase 2 based on query needs for the board.
 3. How much surrounding-code context GitCraft assembles itself versus leaving to the agent to explore in the worktree. Start minimal and measure finding quality.
 4. Whether to support fetching from non-GitHub trackers (Jira, Linear) later, and if so through what credential model, given that GitCraft does not collect third-party credentials today.
 5. Whether the Context field stays one free-form text area or grows into several labeled items (for example "Ticket", "Design notes") that can be toggled on and off per run. Start with one field.
-6. Which agent gets the first adapter.
+6. Which agent gets the first adapter. Claude Code and Codex are the plan for the first release, matching Tower, and Gemini CLI waits on a verified read-only mode.
 7. Whether any of the three agents is reachable over ACP through a maintained wrapper, and if so which protocol version (v1 or v2) to target. Until then, the primary adapters use each CLI's documented headless interface.
 8. Whether Anthropic's terms allow GitCraft to start `claude auth login` on the user's behalf. Confirm before building that button for Claude Code.
 9. A verified read-only configuration for Gemini CLI, and whether Codex's `codex review` supports structured output.
