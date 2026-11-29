@@ -5,10 +5,11 @@ use gitcraft_core::ResetMode;
 fn fixture() -> (tempfile::TempDir, Vec<String>) {
     let dir = init_repo_with_commit();
     let mut oids = vec![head(dir.path())];
+    // Keep these independent of initial a.txt/b.txt on case-insensitive volumes.
     for name in ["A", "B", "C"] {
         oids.push(commit_file(
             dir.path(),
-            &format!("{name}.txt"),
+            &format!("reorder-{name}.txt"),
             &format!("{name}\n"),
             name,
         ));
