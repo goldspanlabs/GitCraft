@@ -373,6 +373,52 @@ mod end_to_end_tests {
     }
 
     #[test]
+    fn listing_mcp_servers_counts_against_the_runs_time_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = dir.path().join("started");
+        // (what a listing does, what the run does, whether the run is reached)
+        let cases = [
+            ("sleep 30", "", false),
+            // Two listings of a second each leave one second of three for the run.
+            (
+                "sleep 1; case \"$*\" in *enabled=false\\}*) echo '[]' ;; *) echo '[{\"name\":\"x\",\"enabled\":true}]' ;; esac",
+                "sleep 30",
+                true,
+            ),
+        ];
+        for (listing, run, reached) in cases {
+            let _ = std::fs::remove_file(&started);
+            let script = write_script(
+                dir.path(),
+                "codex",
+                &format!(
+                    "if [ \"$1\" = mcp ]; then\n  {listing}\n  exit\nfi\ntouch {}\n{run}",
+                    started.display()
+                ),
+            );
+            let request = build_commit_message_request(
+                AgentAdapter::Codex,
+                Some(script.to_string_lossy().into_owned()),
+                &input(),
+                "Write a message.",
+                None,
+                None,
+                vec![],
+                vec![],
+                3,
+            );
+            let supervisor = supervisor();
+            let began = std::time::Instant::now();
+            let id = supervisor.start_run(request).unwrap();
+            let snapshot = wait(&supervisor, &id);
+            let took = began.elapsed();
+            assert_eq!(snapshot.state, RunState::TimedOut, "{snapshot:?}");
+            assert!(took < Duration::from_millis(4500), "{listing}: {took:?}");
+            assert_eq!(started.exists(), reached, "{listing}");
+        }
+    }
+
+    #[test]
     fn a_run_can_be_cancelled_while_codex_lists_its_mcp_servers() {
         let dir = tempfile::tempdir().unwrap();
         let listing = dir.path().join("listing");

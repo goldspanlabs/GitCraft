@@ -421,10 +421,15 @@ pub(crate) fn run_agent(
         Err(err) => return Ended::failed(err.to_string()),
     };
 
-    let limit = PREPARE_TIMEOUT.min(Duration::from_secs(u64::from(request.timeout_secs)));
+    // The run's time limit covers what is asked before it as well as the run itself.
+    let deadline = Instant::now() + Duration::from_secs(u64::from(request.timeout_secs));
     let program = spec.program.clone();
     let prepared = adapter.prepare(&mut spec, &|args| {
         let args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
+        let limit = PREPARE_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
+        if limit.is_zero() {
+            return None;
+        }
         let answer =
             run_quick_unless(&program, &args, &child_env, work.path(), limit, cancel).ok()?;
         (answer.status.success() && !answer.truncated).then_some(answer.stdout)
@@ -434,6 +439,13 @@ pub(crate) fn run_agent(
     if cancel.load(Ordering::Acquire) {
         return Ended {
             outcome: Outcome::Cancelled,
+            stderr_tail: String::new(),
+        };
+    }
+    // Time that ran out is reported as that, whatever the unfinished question looked like.
+    if Instant::now() >= deadline {
+        return Ended {
+            outcome: Outcome::TimedOut,
             stderr_tail: String::new(),
         };
     }
@@ -497,7 +509,6 @@ pub(crate) fn run_agent(
     ];
 
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(u64::from(request.timeout_secs));
     let result: Result<ExitStatus, Stop> = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
