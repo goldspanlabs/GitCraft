@@ -1,0 +1,32 @@
+{
+  "summary": "The tier settings are wired into both commit message generation and Test agent. Codex discovery can select a model from the wrong account or miss models beyond the first page. Review was static.",
+  "intent": {
+    "text": "Stabilize the Agents settings window, present each agent in an aligned card, and replace separate model and effort settings with three tiers. Default to Balance and use Codex’s model catalog to select the newest model in each tier’s family.",
+    "source": "inferred"
+  },
+  "suggested_verdict": "request_changes",
+  "findings": [
+    {
+      "path": "rust-core/src/agents/probe.rs",
+      "line_start": 82,
+      "line_end": 87,
+      "severity": "medium",
+      "category": "correctness",
+      "title": "Avoid selecting Codex models from a different account",
+      "rationale": "A profile with a Keychain-backed Codex API key reaches this branch, but the probe environment omits the key. On a machine also signed in to Codex, the model catalog can reflect the local login while Generate and Test agent run with the profile key. The app then forces a model that the profile account may lack access to, even when its configured default would work.",
+      "suggested_patch": "Leave the catalog empty when the selected profile supplies a credential that the probe cannot use, so the run keeps the provider’s configured model.",
+      "confidence": 0.91
+    },
+    {
+      "path": "rust-core/src/agents/models.rs",
+      "line_start": 154,
+      "line_end": 164,
+      "severity": "medium",
+      "category": "correctness",
+      "title": "Follow Codex model catalog pagination",
+      "rationale": "The request limits the catalog to 100 entries and the client terminates the server after the first response. When Codex returns a continuation cursor, a tier can fall back to the default despite having a model on a later page, or select an older version than the catalog offers.",
+      "suggested_patch": "Use bounded pages and follow the response cursor within the probe deadline, then select the newest version from all returned pages.",
+      "confidence": 0.97
+    }
+  ]
+}
