@@ -546,7 +546,7 @@ Small pull requests, each leaving the project building and the tests passing. Ea
 |---|---|---|---|
 | P0 | Spike (needs a Mac with the real agents) | Section 9's **verify** items for both agents: read-only tool sets, path escape through `..` and symbolic links, no network, permission prompts in `-p` mode, whether `claude` and `codex` accept a worktree as the folder, the review schema accepted by `--json-schema` and `--output-schema` at the size in section 10, the activity event shapes for file reads, the resume commands, and what a review costs on a mid-size diff. Fixtures recorded under `rust-core/tests/fixtures/agents/review/`. The answers and the Codex yes or no go into this document as section 15a. | The answers are written down. No product code. |
 | P1 | Model and store | `review/model.rs`, `store.rs`, `snapshot.rs`, the `flate2` and `serde` (derive) dependencies, the store API, tests. No UDL yet. **Done** (see "Built in P1" below). | Rust tests for storage, snapshots, corruption, locking (39 tests). fmt, clippy. |
-| P2 | Context and focus | `context.rs`, `focus.rs`, `prompt.rs`, `parse.rs`, `markdown.rs`, `anchor.rs`, with the diff-row-with-path function in `diff.rs`. | Rust tests for each. |
+| P2 | Context and focus | `context.rs`, `focus.rs`, `prompt.rs`, `parse.rs`, `markdown.rs`, `anchor.rs`, `rows.rs` (the diff-row-with-path function, kept in `review/` and not in `diff.rs`), and a small refactor of `commit_message.rs` so the same code reads staged changes and a `merge_base..head` range. **Done** (see "Built in P2" below). | Rust tests for each (78 new). fmt, clippy. |
 | P3 | Worktree and run plumbing | `worktree_run.rs`, `RunRequest.work_dir`, the runner change, the task kinds, `tasks/review.rs`, adapter review commands and `supports`. Uses the P0 results. | Rust tests incl. the tamper cases and end-to-end runs with a stand-in agent. |
 | P4 | UDL and bindings | The interface in section 11. `make bindings`. | `cargo build`, Rust tests, bindings generated. `make test-swift` on a Mac. |
 | P5 | Entry points and sheet | `ReviewStartSheet`, `plan_review` and preview, graph, sidebar, and menu entries, ⇧⌘R, preferences, privacy notice. Creates a review and writes the snapshot, no run yet. | Swift unit tests, manual check on a Mac. |
@@ -570,6 +570,35 @@ P1 and P2 do not need a Mac. P0 and P5 to P10 verification does. The order can c
 - `ReviewStore` has `delete_human_comment`, `set_intent`, and `add_snapshot` beyond the list in section 5.
 - `derive_phase` returns `to_triage` for a reviewed branch whose comments are all dismissed and that is not marked ready. A review with no findings therefore shows "to triage" until the user marks it ready. Decide in P6 whether that state needs its own name.
 - Not covered yet: the `LOCK` file is advisory, so a Git process or another tool that ignores it can still write. No test runs two GitCraft processes. Every test here runs on Linux. The macOS filesystem behaviour of `flock` and `fsync` on the directory was not exercised.
+
+### Built in P2, and where it differs from the plan
+
+**Phase 1 code changed.** `commit_message.rs` now has a `DiffSource` (`Staged` or `Range { from, to }`) and a shared `fill_patch_budget`, so a review and a commit message use one set of exclusion and size rules. The secret, lockfile, binary, generated, and size rules are therefore the same in both, and a fix to one fixes both. Phase 1's 27 integration tests and the unit tests pass unchanged. `compare::resolve` and `merge_base` are now `pub(crate)`.
+
+**What it does.**
+
+- **Planning** (`plan_review`): resolves the branch and base, finds the merge base, counts commits, files, and lines, and sizes the patch (read only up to a little over 1 MiB). It reports `NoCommits`, `NoChanges`, or `UnrelatedHistory` as a result, not an error, so the sheet can say why Start is disabled. `size_level` follows the 40-file and 200 KiB warning and the 150-file and 1 MiB confirmation limits.
+- **The picker** (`review_base_candidates`): local branches, then remote branches, then tags, minus the branch itself and any `*/HEAD`. A ref that already contains the branch is listed with "No commits to review", found with one `git for-each-ref --contains`.
+- **The bundle** (`build_review_context`): per-file patches with the phase 1 exclusions and a 100 KiB per-file and 400 KiB total limit, commit messages (a long branch keeps its oldest 50 and newest 50), guidance files, the Context text, standing instructions, the focus map, and detected references. Guidance and line counts are read from the reviewed commit's objects, never from the checkout, and a test changes the checkout to prove it.
+- **One source for the preview and the prompt**: `ReviewContext::data_blocks()`. The preview and both prompts use it, and a test checks the prompt contains every block exactly.
+- **Prompts** keep an instruction (written by GitCraft alone) apart from the data. A test feeds hostile text into every untrusted field and checks none of it reaches the instruction. Each data block is wrapped in markers with a fresh random id that is checked to be absent from every block.
+- **Parsing** drops and counts bad items. It is pure and has no agent dependency.
+- **Markdown** quotes every comment body, so an unclosed code fence or a heading inside one cannot affect the comments after it.
+
+**Differences from the spec.**
+
+- **The default base skips the branch's own remote copy.** The design says to default to the upstream. A feature branch's upstream is usually its own copy on the remote, which adds nothing to review, so `default_review_base` skips an upstream whose name is `<remote>/<branch>` and falls to the repository's default branch. It also checks the candidate leaves something to review.
+- **`base_ref` is stored as the full ref name** (`refs/heads/main`), so a tag and a branch with the same name cannot be confused. The header shows the short name. `branch` and `base` travel as `RefChoice { name, kind }`.
+- **`git check-attr --source` needs git 2.40.** The generated-file rule reads attributes from the reviewed commit with it. On git 2.39, the oldest supported, the command fails and no file is marked generated, so only the path rules apply. A test accepts both outcomes by checking the git version.
+- **Strings over their limit are dropped, not cut** (title 120, category 40, explanation 2,000, patch 4,000 characters), as section 10 says. The summary is the one exception: it is cut to 2,000 characters, since it is not a finding.
+- **The prompt carries two more blocks** than the spec listed: `focus` (the reading order, with reasons) and `dismissed` (what the reviewer already dismissed, with reasons). Both are data.
+- **`anchor.rs`** only places comments inside one diff, as planned. A comment on a line the diff does not show is returned as `outside_diff`.
+- **Reviewed-file line counts** (`line_counts_at`) read up to 300 files of up to 2 MiB each, from the commit. A larger or binary file has no known length, and a comment on it is not checked against one.
+- **Not built, as planned:** callers, callees, and co-change counts. The agent reads the surrounding code itself.
+
+**A bug the tests found in this milestone.** `detect_references` sliced text at byte offsets and would have panicked on a Context containing a character like "é" at the wrong place. It is fixed, and a test with accented and emoji text covers it.
+
+**Not checked.** Everything ran on Linux with a recent git. The 2.39 behaviour of the generated-file rule follows from reading git's behaviour and the guarded test, and the `rust-oldest-git` CI job is what will exercise it.
 
 ## 15a. Spike results
 

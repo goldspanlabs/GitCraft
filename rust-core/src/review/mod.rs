@@ -5,10 +5,18 @@
 //! `allow` below stays until the interface is exposed (P4).
 #![allow(dead_code, unused_imports)]
 
+pub mod anchor;
+pub mod context;
+pub mod focus;
+pub mod markdown;
 pub mod model;
+pub mod parse;
+pub mod prompt;
+pub mod rows;
 pub mod snapshot;
 pub mod store;
 
 pub use model::*;
+pub use rows::ReviewDiffRow;
 pub use snapshot::{SnapshotFile, SnapshotHeader};
 pub use store::{NewSnapshot, ReviewStore};

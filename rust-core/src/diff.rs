@@ -601,6 +601,11 @@ pub fn parse(input: &str) -> io::Result<Vec<DiffRow>> {
     parse_with_ext(input, None)
 }
 
+/// Parses unified diff text into rows, highlighting each file by its extension.
+pub(crate) fn parse_patch(input: &str) -> io::Result<Vec<DiffRow>> {
+    parse_with_ext(input, None)
+}
+
 /// Diffs longer than this are cut off so a huge generated file can't stall the UI.
 const MAX_DIFF_ROWS: usize = 20_000;
 
