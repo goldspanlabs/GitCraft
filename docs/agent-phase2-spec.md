@@ -786,6 +786,21 @@ The core changes section 12a needs: open and resolved comments with threads, rep
 
 **Not checked.** The new follow-up schema has not been run against either agent. The gateway test was not run, since it needs `GITCRAFT_TEST_GATEWAY`.
 
+### Built in P4a, and where it differs from the plan
+
+The core now carries a run from start to finish. Nothing is in the UDL yet (P4b).
+
+- `create_review` saves a snapshot from the repository. Secret, binary, generated, lockfile, and over-100 KiB files are listed without their patch.
+- `prepare_review_run` and `prepare_follow_up_run` resolve the commits once, record the run, make its worktree, and return a `RunRequest`. `finish_review_run` takes the supervisor's last snapshot. `discard_review_run` and `abandoned_review_worktrees` cover the rest.
+- What is held between preparing and finishing is kept in the process, keyed by the shared Git directory, so another `RepoSession` can finish a run.
+- **An answer that cannot be read fails the run**, and its text is kept on the run. This replaces section 10, which saved it as a review with no findings.
+- A follow-up replies and may propose. It never changes a comment, and it runs at the commit of the latest successful review.
+- Each running GitCraft holds a locked file under `gitcraft/owners/`. An active run whose owner is gone is recorded as failed when its review is opened, unless its result or reply was already saved. Files left by ended processes are not removed.
+- The worktree is removed after every run. Keeping it for follow-ups is P9.
+- A run recorded as tampered lists the failed checks only in the result of the call that finished it. The record's error holds their descriptions.
+
+**Not checked.** The follow-up schema has not been run against the real Claude Code or Codex.
+
 ## 15a. Spike results
 
 Run on macOS 27.2.1 with Claude Code 2.1.330, codex-cli 0.171.0, and git 2.54, on 2026-11-30. Fixtures are in `rust-core/tests/fixtures/agents/review/`, cut to the fields an adapter reads, with ids and paths replaced.
