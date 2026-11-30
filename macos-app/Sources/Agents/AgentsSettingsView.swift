@@ -4,7 +4,7 @@ import SwiftUI
 /// Settings ▸ Agents: turn AI features on, choose how commit messages are written, see which
 /// agents were found and whether they are signed in, and set each one up.
 struct AgentsSettingsView: View {
-    @ObservedObject private var model = AgentModel.shared
+    @ObservedObject private var model: AgentModel
     @State private var showPrivacyNotice = false
     @State private var showProfiles = false
     @State private var testResult: [String: String] = [:]
@@ -13,6 +13,10 @@ struct AgentsSettingsView: View {
     @State private var contentHeight: CGFloat = 160
 
     private let adapters: [AgentAdapter] = [.claudeCode, .codex]
+
+    init(model: AgentModel? = nil) {
+        _model = ObservedObject(wrappedValue: model ?? .shared)
+    }
 
     var body: some View {
         Form {
@@ -61,8 +65,10 @@ struct AgentsSettingsView: View {
         }
         .formStyle(.grouped)
         // The window is as tall as the form's content, up to a limit past which it scrolls.
+        // The content insets are left out: they move with the window's height, so counting them
+        // resizes the window without end, which crashes AppKit.
         .onScrollGeometryChange(for: CGFloat.self) { geometry in
-            geometry.contentSize.height + geometry.contentInsets.top + geometry.contentInsets.bottom
+            geometry.contentSize.height.rounded(.up)
         } action: { _, height in
             if height > 0 { contentHeight = height }
         }
