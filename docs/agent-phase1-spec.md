@@ -299,6 +299,7 @@ trait Adapter {
     fn probe_args(&self) -> ...            // version and status commands
     fn parse_status(&self, exit: i32, stdout: &str) -> (AgentAuthState, Option<String>)
     fn build_command(&self, request: &RunRequest, work_dir: &Path) -> CommandSpec
+    fn prepare(&self, spec, ask) -> Result<(), String>    // fit the command to the user's setup
     fn parse_line(&self, line: &str) -> Option<ParsedLine>   // activity, usage, output
     fn finish(&self, exit: i32, stdout: &str, work_dir: &Path) -> Result<Finished, String>
 }
@@ -323,10 +324,11 @@ Not used: `--bare`, because the Claude docs say it never reads subscription cred
 Command, in the empty working directory, with the schema and output file in that directory:
 
 ```
-codex exec --sandbox read-only --json --output-schema schema.json -o result.json --ephemeral --skip-git-repo-check --ignore-rules -c <no-tools settings> [-m M] [-c model_reasoning_effort="E"] -
+codex mcp list --json -c <no-tools settings>
+codex exec --sandbox read-only --json --output-schema schema.json -o result.json --ephemeral --skip-git-repo-check --ignore-rules -c <no-tools settings> [-m M] [-c model_reasoning_effort="E"] [-c 'mcp_servers={"name"={enabled=false},...}'] -
 ```
 
-The result is read from the `-o` file. The "no-tools settings" (`NO_TOOLS` in `adapters/codex.rs`) switch off the shell, code mode, sub-agents, apps, plugins, hooks, skill listings, web search and the rest, and `--ignore-rules` stops the user's rules from letting commands out of the sandbox. Section 12 explains why. Verified against codex-cli 0.171.0.
+The result is read from the `-o` file. The "no-tools settings" (`NO_TOOLS` in `adapters/codex.rs`) switch off the shell, code mode, sub-agents, apps, plugins, hooks, skill listings, web search and the rest, and `--ignore-rules` stops the user's rules from letting commands out of the sandbox. The listing names the user's MCP servers so that the run can switch each one off. Section 12 explains why. Verified against codex-cli 0.171.0.
 
 ### What `finish` returns
 
@@ -461,7 +463,7 @@ Every command was run with the environment the app builds (empty, plus the base 
 
 **Codex run.** `--skip-git-repo-check` exists and is needed (without it: "Not inside a trusted directory"). `-` reads the prompt from standard input. `-c model_reasoning_effort="low"` works. The schema is accepted with `additionalProperties: false`, and refused without it. `result.json` holds exactly the JSON answer, and is left empty when a run fails. The events are `thread.started`, `turn.started`, `item.completed` (an `agent_message`, or an `error` item that is only a warning), then `turn.completed` with `usage` (its `input_tokens` includes cached input) or `error` and `turn.failed` with `error.message`. API errors arrive as JSON text inside the message. A bad key is retried for about ten seconds first. **Fixed:** token counts are read, the nested message is unwrapped, and a 401 says how to sign in.
 
-**Codex could act, not just answer (fixed).** With the original flags, a run could use the shell (a test prompt read a file outside the working folder), ChatGPT app connectors, and image generation. A user's `~/.codex/rules` that allow commands such as `git push` apply to it. The staged diff is untrusted text, so this was open to prompt injection. The adapter now passes `--ignore-rules` and switches the features off. With `features.code_mode_host=false` a prompt that asked the model to read a file or call a test MCP server got nothing: current models reach every tool through code mode. **Limits:** MCP servers in `config.toml` are still started. Their tools cannot be reached through code mode, but a direct call to one runs (see "MCP tools can still be called" below). `--ignore-user-config` would close that but also drops the user's model and provider settings. Re-check this when Codex is updated.
+**Codex could act, not just answer (fixed).** With the original flags, a run could use the shell (a test prompt read a file outside the working folder), ChatGPT app connectors, and image generation. A user's `~/.codex/rules` that allow commands such as `git push` apply to it. The staged diff is untrusted text, so this was open to prompt injection. The adapter now passes `--ignore-rules` and switches the features off. With `features.code_mode_host=false` a prompt that asked the model to read a file or call a test MCP server got nothing: current models reach every tool through code mode. **Limits:** at that time MCP servers in `config.toml` were still started, and a direct call to one of their tools ran. This is fixed (see "MCP tools could still be called" below). `--ignore-user-config` would close that but also drops the user's model and provider settings. Re-check this when Codex is updated.
 
 **Sub-agents and skills (fixed, checked 2026-11-30, codex-cli 0.171.0).** `features.multi_agent=false` did not take sub-agents away from `gpt-6-luna`, `gpt-6.2-sol` or `gpt-6.2-astra`: all three were still offered `collaboration.spawn_agent`, `send_message`, `followup_task`, `interrupt_agent`, `list_agents` and `wait_agent`. These models use the second version of the feature. `gpt-5.6-luna`, which uses the first, was offered none. In a real `--ephemeral` run a spawn **succeeded**, and the sub-agent had the same tools as its parent. The adapter now passes `agents.enabled=false`, which removes them, and `features.multi_agent_v2.enabled=false`, which on its own removed nothing. It also passes `skills.include_instructions=false`, without which the user's skills were listed in the request.
 
@@ -474,11 +476,17 @@ The adapter's flags were run in a new empty folder, both with real models and ag
 | `exec` in the sub-agent | `code-mode host is disabled` | No sub-agent |
 | `exec_command`, `shell` or `view_image` called directly (stand-in) | `unsupported call` | The same |
 | `read_mcp_resource` on the file, through a user's MCP server (stand-in) | The server refused the method | The same |
-| A user's MCP code tool called directly, `mcp__node_repl` `js` (stand-in) | **The file was read**, by parent and sub-agent | **The file was read** |
+| A user's MCP code tool called directly, `mcp__node_repl` `js` (stand-in) | **The file was read**, by parent and sub-agent | **The file was read** until the fix below |
 
-After the change, the tools offered are `functions.exec`, `wait`, `request_user_input` and, for some models, `request_user_input_async` and `send_message_to_user_async`. `exec` cannot be removed by these settings. Its description still names nested tools (`exec_command`, `apply_patch`, MCP resource listing), and models repeat those names when asked what they have, but every call to `exec` fails. The commit message output was correct with all four models, `--ephemeral` added no session file, and `--strict-config --ignore-user-config` accepted the three new settings.
+After these settings, the tools offered are `functions.exec`, `wait`, `request_user_input` and, for some models, `request_user_input_async` and `send_message_to_user_async`. `exec` cannot be removed by these settings. Its description still names nested tools (`exec_command`, `apply_patch`, MCP resource listing), and models repeat those names when asked what they have, but every call to `exec` fails. The commit message output was correct with all four models, `--ephemeral` added no session file, and `--strict-config --ignore-user-config` accepted the three new settings.
 
-**MCP tools can still be called (open).** A server from the user's `config.toml` is started, and Codex runs a direct call to one of its tools although the request never declared it. Asked to make such a call, real `gpt-6-luna` and `gpt-6.2-sol` said they could not (one run each). A custom provider, or any endpoint that returns the call, gets it run. `--sandbox read-only` does not limit reads, and whether such a tool can write or reach the network was not tested.
+**MCP tools could still be called (fixed).** A server from the user's `config.toml` was started, and Codex ran a direct call to one of its tools although the request never declared it. A custom provider, or any endpoint that returned such a call, had it run, from the parent or from a sub-agent. `--sandbox read-only` does not limit reads, and whether such a tool could write or reach the network was not tested. Asked to make such a call, real `gpt-6-luna` and `gpt-6.2-sol` said they could not (one run each).
+
+`-c 'mcp_servers={}'` and `-c orchestrator.mcp.enabled=false` changed nothing. A dotted path cannot name a server with a dot in its name, and naming a server that does not exist stops the run (`invalid transport`). `--ignore-user-config` closes the gap but drops the user's model and provider. So the adapter asks `codex mcp list --json` first, with the run's own settings, folder and environment, then passes one table that switches off every enabled server by name, `-c 'mcp_servers={"a"={enabled=false},...}'`, and lists again. The run is refused if either listing fails or a server is still enabled.
+
+Checked through the supervisor with a throwaway `CODEX_HOME` whose provider was the stand-in API and which held four servers (plain, with a dash, a dot and a space in the name): none was started, and each direct call was `unsupported call`. With the user's real configuration, a real run listed no MCP tool and a commit message still came back. A switched-off server marked `required = true` did not stop a run. The listing took 0.02 to 0.05 s, but about 5 s with a web server that accepted the connection and never answered, because listing asks it how to sign in. Each listing is given 15 s.
+
+Not checked: servers set by an administrator, and a Codex older than 0.171.0 (without `mcp list --json`, every run would be refused). A change to the configuration between the listing and the run is not caught.
 
 **Models and effort.** `--model haiku` resolved to `claude-haiku-5-5`; `sonnet` and `opus` are listed aliases. Codex model names depend on the account and carry versions, so GitCraft reads them from `model/list` and uses the newest luna, sol and astra. The listed Codex models accept `low` to `max`, so `xhigh` and `max` were added. Some also accept `ultra`, which is not offered.
 
@@ -506,7 +514,7 @@ The findings above are recorded, but the spike is not fully closed. Each gap is 
 | Wording of the real Keychain permission prompt | Mac, ad-hoc build, after an update (item 6) | Not checked |
 | Deleting a Keychain item with prompts allowed | Mac (item 6) | Not checked |
 | Claude Code version that added `--safe-mode` and `--strict-mcp-config` | Claude Code release notes or a run against older versions | Partly checked: both flags are in `claude --help` for 2.1.330 (the spike's version). The earliest version that has them is not checked, and older versions fail every run |
-| Codex MCP servers in `config.toml` still start, and a direct call to their tools runs (a stand-in API read a file this way) | Disable each server for the run (not tried), or `--ignore-user-config` | Open. Accepted before it was reproduced, so worth deciding again. See "MCP tools can still be called" |
+| Codex MCP servers set by an administrator | A managed setup | Not checked. The user's own servers are switched off, see "MCP tools could still be called" |
 | Claude on Bedrock, Vertex, and admin-managed settings | Those accounts | Not checked |
 | Real gateway through `ANTHROPIC_BASE_URL` (a LiteLLM-style gateway, set in the user's shell) | A gateway test account. The app does not inherit shell variables, so the profile or **Import from my shell** must carry the value | Deferred (stashed). Tested only against a stand-in gateway. The Codex `config.toml` provider path is not configured by the app either |
 
