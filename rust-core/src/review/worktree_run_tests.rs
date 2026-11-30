@@ -720,3 +720,37 @@ fn a_filter_whose_name_is_not_text_does_not_run_either() {
     f.session.create_review_worktree(RUN, &head).unwrap();
     assert!(!ran.exists());
 }
+
+#[test]
+fn a_ref_log_that_vanishes_during_the_search_is_not_a_failure() {
+    // The user may delete a branch or a checkout while the logs are being read.
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path().join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                for name in 0..20 {
+                    let folder = logs.join(format!("refs/{name}"));
+                    // A branch with a folder in its name, then one by the folder's own name.
+                    fs::create_dir_all(&folder).unwrap();
+                    fs::write(folder.join("log"), "a b Someone <s@x> 0 +0000\n").unwrap();
+                    fs::remove_dir_all(&folder).unwrap();
+                    fs::write(&folder, "a b Someone <s@x> 0 +0000\n").unwrap();
+                    fs::remove_file(&folder).unwrap();
+                }
+                let _ = fs::remove_dir_all(logs.join("refs"));
+            }
+        });
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut failure = None;
+        while failure.is_none() && std::time::Instant::now() < until {
+            let mut found = Vec::new();
+            failure = logs_naming(&logs, &logs, b" run <", &mut found).err();
+        }
+        done.store(true, Ordering::Relaxed);
+        assert!(failure.is_none(), "{failure:?}");
+    });
+}

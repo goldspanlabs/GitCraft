@@ -311,33 +311,52 @@ fn logs_naming(
     committer: &[u8],
     found: &mut Vec<String>,
 ) -> io::Result<()> {
-    let entries = match fs::read_dir(folder) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err),
+    let Some(entries) = unless_gone(fs::read_dir(folder))? else {
+        return Ok(());
     };
     for entry in entries {
-        let entry = entry?;
+        let Some(entry) = unless_gone(entry)? else {
+            continue;
+        };
         let path = entry.path();
-        let kind = entry.file_type()?;
+        let Some(kind) = unless_gone(entry.file_type())? else {
+            continue;
+        };
         if kind.is_dir() {
             logs_naming(logs, &path, committer, found)?;
-        } else if kind.is_file() {
-            let mut reader = BufReader::new(fs::File::open(&path)?);
-            let mut line = Vec::new();
-            while reader.read_until(b'\n', &mut line)? > 0 {
-                // The message after the tab is free text, and is not searched.
-                let entry = line.split(|&b| b == b'\t').next().unwrap_or_default();
-                if entry.windows(committer.len()).any(|part| part == committer) {
-                    let name = path.strip_prefix(logs).unwrap_or(&path);
-                    found.push(name.to_string_lossy().into_owned());
-                    break;
-                }
-                line.clear();
-            }
+        } else if kind.is_file() && unless_gone(log_names(&path, committer))? == Some(true) {
+            let name = path.strip_prefix(logs).unwrap_or(&path);
+            found.push(name.to_string_lossy().into_owned());
         }
     }
     Ok(())
+}
+
+/// `None` for something that went away while the logs were being searched. The user, or the
+/// app, may delete a branch or a checkout at any time, and a folder can take a file's name or
+/// the other way round.
+fn unless_gone<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    use io::ErrorKind::{IsADirectory, NotADirectory, NotFound};
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if matches!(err.kind(), NotFound | NotADirectory | IsADirectory) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Whether an entry of the log at `path` was made by `committer`.
+fn log_names(path: &Path, committer: &[u8]) -> io::Result<bool> {
+    let mut reader = BufReader::new(fs::File::open(path)?);
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line)? > 0 {
+        // The message after the tab is free text, and is not searched.
+        let entry = line.split(|&b| b == b'\t').next().unwrap_or_default();
+        if entry.windows(committer.len()).any(|part| part == committer) {
+            return Ok(true);
+        }
+        line.clear();
+    }
+    Ok(false)
 }
 
 /// The `.git` file of a worktree, if the folder is still a real folder holding a real file.
