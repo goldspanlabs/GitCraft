@@ -24,7 +24,7 @@ pub enum AgentError {
     EmptyPrompt,
     #[error("The timeout must be between 1 and {max} seconds.")]
     InvalidTimeout { max: u32 },
-    #[error("A review needs an existing folder, given as an absolute path, to read.")]
+    #[error("A review, and only a review, takes a folder to read: an existing one, given as an absolute path.")]
     InvalidWorkDir,
     #[error("GitCraft is closing, so no new agent run can start.")]
     ShuttingDown,

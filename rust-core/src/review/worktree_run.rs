@@ -7,12 +7,13 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
-    fs, io,
+    fs,
+    io::{self, BufRead, BufReader},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
-use crate::{git_cli, GitCraftError, RepoSession};
+use crate::{commit_message::secret_reason, git_cli, GitCraftError, RepoSession};
 
 /// The reason a review worktree is locked with, so pruning and clean-up leave it alone.
 pub const LOCK_REASON: &str = "GitCraft review run";
@@ -29,8 +30,6 @@ const AGENT_CONFIG: [&str; 6] = [
 ];
 /// `.env.*` files with these endings hold placeholders and are kept.
 const ENV_PLACEHOLDERS: [&str; 3] = [".example", ".sample", ".template"];
-/// How many of a ref's latest log entries are searched for the run's name.
-const REFLOG_DEPTH: &str = "200";
 /// How many changed paths one failure names.
 const NAMED_PATHS: usize = 5;
 
@@ -179,14 +178,17 @@ fn strip(root: &Path, folder: &Path, removed: &mut Vec<String>) -> io::Result<()
         // The worktree's own `.git` file stays. Any other `.git` could point anywhere.
         let own_git = name == ".git" && folder == root;
         let is_dir = entry.file_type()?.is_dir();
-        if !own_git && (name.eq_ignore_ascii_case(".git") || is_stripped(&name)) {
+        let relative = path.strip_prefix(root).unwrap_or(&path);
+        let relative = relative.to_string_lossy().into_owned();
+        // The files the diff leaves out as secrets must not be there to read either.
+        let secret = !is_dir && secret_reason(&relative);
+        if !own_git && (name.eq_ignore_ascii_case(".git") || is_stripped(&name) || secret) {
             if is_dir {
                 fs::remove_dir_all(&path)?;
             } else {
                 fs::remove_file(&path)?;
             }
-            let relative = path.strip_prefix(root).unwrap_or(&path);
-            removed.push(relative.to_string_lossy().into_owned());
+            removed.push(relative);
         } else if is_dir {
             strip(root, &path, removed)?;
         }
@@ -228,6 +230,44 @@ fn file_states(root: &Path) -> io::Result<BTreeMap<PathBuf, FileState>> {
     let mut files = BTreeMap::new();
     walk(root, root, &mut files)?;
     Ok(files)
+}
+
+/// Adds the name of every log under `folder` that holds an entry made by `committer`. The
+/// logs are read as files because Git's own walk passes over an annotated tag's, and shows
+/// nothing of a ref that was moved and put back unless it is asked about that ref.
+fn logs_naming(
+    logs: &Path,
+    folder: &Path,
+    committer: &[u8],
+    found: &mut Vec<String>,
+) -> io::Result<()> {
+    let entries = match fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            logs_naming(logs, &path, committer, found)?;
+        } else if kind.is_file() {
+            let mut reader = BufReader::new(fs::File::open(&path)?);
+            let mut line = Vec::new();
+            while reader.read_until(b'\n', &mut line)? > 0 {
+                // The message after the tab is free text, and is not searched.
+                let entry = line.split(|&b| b == b'\t').next().unwrap_or_default();
+                if entry.windows(committer.len()).any(|part| part == committer) {
+                    let name = path.strip_prefix(logs).unwrap_or(&path);
+                    found.push(name.to_string_lossy().into_owned());
+                    break;
+                }
+                line.clear();
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The `.git` file of a worktree, if the folder is still a real folder holding a real file.
@@ -418,46 +458,45 @@ impl RepoSession {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let name = marker(&tree.run_id);
-        let logged = |dir: &Path, reference: &str| {
-            // A ref with no log, or one that was deleted, shows nothing.
-            quiet_git(
-                dir,
-                &[
-                    "log",
-                    "-g",
-                    "--format=%gn",
-                    "-n",
-                    REFLOG_DEPTH,
-                    reference,
-                    "--",
-                ],
-            )
-            .is_ok_and(|entries| entries.lines().any(|entry| entry == name))
-        };
-        let mut by_run: Vec<String> = verdict
-            .changed_refs
-            .iter()
-            .filter(|reference| now.contains_key(*reference))
-            .filter(|reference| logged(&self.path, reference))
-            .cloned()
-            .collect();
-        // Switching branches changes no ref, only the log of that checkout's HEAD.
-        let root = self.review_worktrees_root();
-        if let Ok(checkouts) = self.list_worktree_entries() {
-            for checkout in checkouts {
-                let path = Path::new(&checkout.path);
-                if !path.starts_with(&root) && !checkout.is_prunable && logged(path, "HEAD") {
-                    by_run.push(format!("HEAD of {}", checkout.path));
-                }
-            }
-        }
-        if !by_run.is_empty() {
-            verdict.fail(
+        match self.logs_naming_run(&tree.run_id) {
+            Ok(by_run) if by_run.is_empty() => {}
+            Ok(by_run) => verdict.fail(
                 TamperCheck::Refs,
                 format!("The run changed: {}", by_run.join(", ")),
+            ),
+            Err(err) => verdict.fail(
+                TamperCheck::Refs,
+                format!("The repository's ref logs could not be checked ({err})."),
+            ),
+        }
+    }
+
+    /// The refs and checkouts whose logs hold an entry made by run `run_id`, whether or not
+    /// they ended where they started.
+    fn logs_naming_run(&self, run_id: &str) -> io::Result<Vec<String>> {
+        let common_dir = PathBuf::from(self.common_dir());
+        let committer = format!(" {} <", marker(run_id)).into_bytes();
+        let mut found = Vec::new();
+        let logs = common_dir.join("logs");
+        logs_naming(&logs, &logs, &committer, &mut found)?;
+        // Each linked checkout, the review's own among them, keeps the log of its HEAD apart.
+        let checkouts = match fs::read_dir(common_dir.join("worktrees")) {
+            Ok(entries) => entries.collect::<io::Result<Vec<_>>>()?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(err) => return Err(err),
+        };
+        for checkout in checkouts {
+            let logs = checkout.path().join("logs");
+            let mut own = Vec::new();
+            logs_naming(&logs, &logs, &committer, &mut own)?;
+            let checkout = checkout.file_name().to_string_lossy().into_owned();
+            found.extend(
+                own.into_iter()
+                    .map(|name| format!("{name} of worktree {checkout}")),
             );
         }
+        found.sort();
+        Ok(found)
     }
 
     /// Removes a review worktree, whatever state the run left it in.

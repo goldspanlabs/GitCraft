@@ -79,7 +79,13 @@ pub fn validate_run_request(request: &RunRequest) -> Result<(), AgentError> {
         });
     }
     match &request.work_dir {
-        Some(dir) if !Path::new(dir).is_absolute() || !Path::new(dir).is_dir() => {
+        // Only a review may name a folder. Another run's files and settings are those of
+        // the empty folder made for it.
+        Some(dir)
+            if !request.task.is_review()
+                || !Path::new(dir).is_absolute()
+                || !Path::new(dir).is_dir() =>
+        {
             return Err(AgentError::InvalidWorkDir);
         }
         // A review reads code. Without a folder it would review nothing.
@@ -143,6 +149,19 @@ mod tests {
             review.work_dir = Some(dir.path().to_string_lossy().into_owned());
             assert_eq!(validate_run_request(&review), Ok(()));
         }
+    }
+
+    #[test]
+    fn only_a_review_may_name_a_folder_to_run_in() {
+        // A commit message run keeps its files in a folder of its own, and a project's own
+        // agent settings in another folder could add tools to it.
+        let dir = tempfile::tempdir().unwrap();
+        let mut commit = request();
+        commit.work_dir = Some(dir.path().to_string_lossy().into_owned());
+        assert_eq!(
+            validate_run_request(&commit),
+            Err(AgentError::InvalidWorkDir)
+        );
     }
 
     #[test]

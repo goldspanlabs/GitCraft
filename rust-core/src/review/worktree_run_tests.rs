@@ -201,6 +201,41 @@ fn agent_configuration_and_secret_files_are_removed_at_any_depth() {
 }
 
 #[test]
+fn files_left_out_of_the_diff_as_secrets_are_not_there_to_read() {
+    let secrets = [
+        "server.pem",
+        "deploy/ID_RSA",
+        "credentials.json",
+        "credentials/service.json",
+        "app/secrets/db.yml",
+        ".ssh/config.sample",
+        "home/.aws/config",
+        "secrets.toml",
+        "release.keystore",
+    ];
+    let ordinary = ["secrets_manager.rs", "keyboard.swift", "docs/ssh.md"];
+    let files: Vec<(&str, &str)> = secrets
+        .iter()
+        .chain(&ordinary)
+        .map(|name| (*name, "x"))
+        .collect();
+    let f = fixture_with(&files);
+    let tree = f.create();
+    for gone in secrets {
+        assert!(!tree.path().join(gone).exists(), "{gone} is still there");
+        assert!(
+            tree.removed().iter().any(|r| r == gone),
+            "{gone} is not in {:?}",
+            tree.removed()
+        );
+    }
+    for kept in ordinary {
+        assert!(tree.path().join(kept).exists(), "{kept} was removed");
+    }
+    assert_eq!(f.failures(&tree), []);
+}
+
+#[test]
 fn stripping_removes_a_link_and_never_what_it_points_to() {
     let outside = tempfile::tempdir().unwrap();
     put(outside.path(), "precious.txt", "keep me");
@@ -282,6 +317,7 @@ fn a_ref_the_run_moved_created_or_tagged_is_tampering() {
         &["branch", "agent-branch"][..],
         &["update-ref", "refs/heads/main", "HEAD"][..],
         &["tag", "agent-tag"][..],
+        &["tag", "-a", "-m", "m", "agent-annotated"][..],
     ] {
         let f = fixture();
         let tree = f.create();
@@ -299,6 +335,39 @@ fn stashing_in_the_worktree_is_tampering() {
     let tree = f.create();
     put(tree.path(), "b.txt", "changed\n");
     f.as_agent(&tree, &["stash", "-q"]);
+    assert!(f.failures(&tree).contains(&TamperCheck::Refs));
+}
+
+#[test]
+fn a_ref_the_run_moved_and_then_put_back_is_tampering() {
+    for restored_by_the_run in [true, false] {
+        let f = fixture();
+        let tree = f.create();
+        f.as_agent(&tree, &["branch", "-f", "topic", "main"]);
+        let restore = ["branch", "-f", "topic", f.head.as_str()];
+        if restored_by_the_run {
+            f.as_agent(&tree, &restore);
+        } else {
+            git(f.path(), &restore);
+        }
+        let verdict = f.session.verify_review_worktree(&tree);
+        assert!(verdict.changed_refs.is_empty(), "{verdict:?}");
+        assert!(
+            verdict
+                .failures
+                .iter()
+                .any(|x| x.check == TamperCheck::Refs && x.detail.contains("refs/heads/topic")),
+            "{verdict:?}"
+        );
+    }
+}
+
+#[test]
+fn moving_the_worktrees_head_and_putting_it_back_is_tampering() {
+    let f = fixture();
+    let tree = f.create();
+    f.as_agent(&tree, &["checkout", "-q", "--detach", "main"]);
+    f.as_agent(&tree, &["checkout", "-q", "--detach", &f.head]);
     assert!(f.failures(&tree).contains(&TamperCheck::Refs));
 }
 

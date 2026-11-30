@@ -122,7 +122,8 @@ pub struct RunRequest {
     pub secret_env: Vec<EnvVar>,
     pub timeout_secs: u32,
     /// A folder the caller prepared for the agent to run in, such as a review worktree. It is
-    /// never written to or removed by the runner. `None` runs in a new, empty folder.
+    /// never written to or removed by the runner. `None` runs in a new, empty folder. A review
+    /// needs one, and no other task may name one.
     pub work_dir: Option<String>,
 }
 
