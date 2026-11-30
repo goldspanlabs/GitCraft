@@ -298,7 +298,7 @@ fn real_review(adapter: AgentAdapter, model: &str, instruction: Option<&str>) ->
             standing_instructions: vec![],
         })
         .unwrap();
-    let mut prompt = build_review_prompt(&context, ReviewDepth::Quick, &[]);
+    let mut prompt = build_review_prompt(&context, ReviewDepth::Quick, &[], &[]);
     if let Some(instruction) = instruction {
         prompt.instruction = format!("{}\n{instruction}", prompt.instruction);
     }

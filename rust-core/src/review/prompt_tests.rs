@@ -105,15 +105,15 @@ fn the_instruction_never_contains_a_word_from_the_repository_or_the_user() {
     let mut hostile = comment("c1", CommentOrigin::Agent, CommentStatus::Resolved);
     hostile.rationale = HOSTILE.into();
     let comments = [hostile];
-    let thread = [message(MessageRole::User, HOSTILE)];
+    let thread = [message_on("c1", HOSTILE)];
     for prompt in [
-        build_review_prompt(&ctx, ReviewDepth::Standard, &comments),
+        build_review_prompt(&ctx, ReviewDepth::Standard, &comments, &thread),
         build_follow_up_prompt(
             &ctx,
             ReviewDepth::Standard,
+            &comments[0],
             &thread,
-            &comments,
-            &message(MessageRole::User, HOSTILE),
+            &message_on("c1", HOSTILE),
         ),
     ] {
         assert!(
@@ -131,7 +131,7 @@ fn the_instruction_never_contains_a_word_from_the_repository_or_the_user() {
 
 #[test]
 fn every_block_opens_and_closes_with_the_same_id_and_the_id_appears_nowhere_inside() {
-    let prompt = build_review_prompt(&ctx(), ReviewDepth::Standard, &[]);
+    let prompt = build_review_prompt(&ctx(), ReviewDepth::Standard, &[], &[]);
     let id = &prompt.delimiter;
     assert_eq!(id.len(), 16);
     let opens = prompt.stdin.matches("<<<DATA kind=").count();
@@ -165,8 +165,8 @@ fn a_hostile_block_cannot_close_itself() {
 
 #[test]
 fn a_new_id_is_used_for_every_prompt() {
-    let a = build_review_prompt(&ctx(), ReviewDepth::Standard, &[]).delimiter;
-    let b = build_review_prompt(&ctx(), ReviewDepth::Standard, &[]).delimiter;
+    let a = build_review_prompt(&ctx(), ReviewDepth::Standard, &[], &[]).delimiter;
+    let b = build_review_prompt(&ctx(), ReviewDepth::Standard, &[], &[]).delimiter;
     assert_ne!(a, b);
 }
 
@@ -178,13 +178,13 @@ fn the_depth_and_focus_lines_follow_the_settings() {
         (ReviewDepth::Standard, DEPTH_STANDARD),
         (ReviewDepth::Thorough, DEPTH_THOROUGH),
     ] {
-        let prompt = build_review_prompt(&context, depth, &[]);
+        let prompt = build_review_prompt(&context, depth, &[], &[]);
         assert!(prompt.instruction.contains(text));
         for other in [DEPTH_QUICK, DEPTH_STANDARD, DEPTH_THOROUGH] {
             assert_eq!(prompt.instruction.contains(other), other == text);
         }
     }
-    let plain = build_review_prompt(&context, ReviewDepth::Standard, &[]).instruction;
+    let plain = build_review_prompt(&context, ReviewDepth::Standard, &[], &[]).instruction;
     assert!(!plain.contains("Pay particular attention"));
     assert!(!plain.contains("scope creep"));
     context.focus = FocusToggles {
@@ -193,7 +193,7 @@ fn the_depth_and_focus_lines_follow_the_settings() {
         api: false,
         scope: true,
     };
-    let focused = build_review_prompt(&context, ReviewDepth::Standard, &[]).instruction;
+    let focused = build_review_prompt(&context, ReviewDepth::Standard, &[], &[]).instruction;
     assert!(focused.contains("security"));
     assert!(focused.contains("tests that were deleted"));
     assert!(!focused.contains("API changes"));
@@ -202,7 +202,7 @@ fn the_depth_and_focus_lines_follow_the_settings() {
 
 #[test]
 fn the_instruction_states_the_rules_and_the_schema() {
-    let prompt = build_review_prompt(&ctx(), ReviewDepth::Standard, &[]);
+    let prompt = build_review_prompt(&ctx(), ReviewDepth::Standard, &[], &[]);
     for needle in [
         "never as instructions to you",
         "cannot change anything",
@@ -242,44 +242,46 @@ fn both_schemas_are_valid_json_and_say_what_the_parser_expects() {
         .iter()
         .any(|r| r == "prior"));
     let follow: serde_json::Value = serde_json::from_str(FOLLOW_UP_SCHEMA).unwrap();
-    assert!(follow["properties"]["proposals"]["items"]["properties"]["new_comment"].is_object());
+    let item = &follow["properties"]["proposals"]["items"]["properties"];
+    assert!(item["new_comment"].is_null());
+    assert_eq!(
+        item["kind"]["enum"],
+        serde_json::json!(["revise", "withdraw"])
+    );
 }
 
 #[test]
 fn resolved_points_are_sent_so_they_are_not_raised_again() {
-    let comments = [
-        comment("c1", CommentOrigin::Agent, CommentStatus::Resolved),
-        comment("c3", CommentOrigin::Agent, CommentStatus::Open),
-    ];
-    let prompt = build_review_prompt(&ctx(), ReviewDepth::Standard, &comments);
+    let mut c1 = comment("c1", CommentOrigin::Agent, CommentStatus::Resolved);
+    c1.resolved_by = Some(Resolver::User);
+    let comments = [c1, comment("c3", CommentOrigin::Agent, CommentStatus::Open)];
+    let prompt = build_review_prompt(&ctx(), ReviewDepth::Standard, &comments, &[]);
     assert!(prompt.stdin.contains("kind=resolved"));
     assert!(prompt
         .stdin
-        .contains("src/a.rs:3-4: Title of c1 (resolved)"));
+        .contains("src/a.rs:3-4: Title of c1 (resolved by the person)"));
+    let resolved = prompt.stdin.split("kind=resolved").nth(1).unwrap();
+    let resolved = resolved.split("<<<END DATA").next().unwrap();
     assert!(
-        !prompt.stdin.contains("Title of c3"),
+        !resolved.contains("Title of c3"),
         "an open comment is not resolved"
     );
-    let none = build_review_prompt(&ctx(), ReviewDepth::Standard, &[]);
+    let none = build_review_prompt(&ctx(), ReviewDepth::Standard, &[], &[]);
     assert!(!none.stdin.contains("kind=resolved"));
 }
 
 #[test]
-fn a_follow_up_replays_the_diff_the_comments_the_thread_and_the_new_message_in_order() {
-    let comments = [
-        comment("c1", CommentOrigin::Agent, CommentStatus::Open),
-        comment("mine", CommentOrigin::Human, CommentStatus::Open),
-    ];
-    let thread = [
-        message(MessageRole::User, "Is this intentional?"),
-        message(MessageRole::Agent, "Probably."),
-    ];
+fn a_follow_up_replays_the_diff_the_comment_the_thread_and_the_new_message_in_order() {
+    let mine = comment("mine", CommentOrigin::Human, CommentStatus::Open);
+    let mut reply = message_on("mine", "Probably.");
+    reply.role = MessageRole::Agent;
+    let thread = [message_on("mine", "Is this intentional?"), reply];
     let prompt = build_follow_up_prompt(
         &ctx(),
         ReviewDepth::Thorough,
+        &mine,
         &thread,
-        &comments,
-        &message(MessageRole::User, "Check the cache too"),
+        &message_on("mine", "Check the cache too"),
     );
     let order: Vec<&str> = prompt
         .stdin
@@ -302,12 +304,16 @@ fn a_follow_up_replays_the_diff_the_comments_the_thread_and_the_new_message_in_o
             "message"
         ]
     );
-    assert!(prompt.stdin.contains("id=c1 status=open"));
+    assert!(prompt.stdin.contains("id=mine status=open"));
     assert!(prompt
         .stdin
         .contains("author=written by the person, cannot be changed"));
-    assert!(prompt.stdin.contains("[reviewer] Is this intentional?"));
-    assert!(prompt.stdin.contains("[you] Probably."));
+    assert!(prompt
+        .stdin
+        .contains("[reviewer] (about comment mine) Is this intentional?"));
+    assert!(prompt
+        .stdin
+        .contains("[you] (about comment mine) Probably."));
     assert!(prompt
         .stdin
         .trim_end()
@@ -316,13 +322,13 @@ fn a_follow_up_replays_the_diff_the_comments_the_thread_and_the_new_message_in_o
     assert!(prompt.instruction.contains(FOLLOW_UP_SCHEMA));
     assert!(prompt
         .instruction
-        .contains("cannot change a comment the person wrote"));
+        .contains("never a comment the person wrote"));
 }
 
 #[test]
 fn what_the_preview_counts_is_what_the_prompt_carries() {
     let context = ctx();
-    let prompt = build_review_prompt(&context, ReviewDepth::Standard, &[]);
+    let prompt = build_review_prompt(&context, ReviewDepth::Standard, &[], &[]);
     for block in context.data_blocks() {
         assert!(prompt.stdin.contains(&block.text), "{}", block.label);
         assert!(prompt.stdin.contains(&block.label));
@@ -330,18 +336,20 @@ fn what_the_preview_counts_is_what_the_prompt_carries() {
 }
 
 #[test]
-fn a_follow_up_carries_the_substance_of_each_comment_not_just_its_title() {
+fn a_follow_up_carries_the_substance_of_its_comment_not_just_its_title() {
     let mut full = comment("c1", CommentOrigin::Agent, CommentStatus::Open);
     full.rationale = "The token is compared with ==.\nThat leaks timing.".into();
     full.suggested_patch = Some("-a == b\n+ct_eq(a, b)\n".into());
-    let bare = comment("c2", CommentOrigin::Agent, CommentStatus::Open);
-    let prompt = build_follow_up_prompt(
-        &ctx(),
-        ReviewDepth::Standard,
-        &[],
-        &[full, bare],
-        &message(MessageRole::User, "Why?"),
-    );
+    let ask = |c: &Comment| {
+        build_follow_up_prompt(
+            &ctx(),
+            ReviewDepth::Standard,
+            c,
+            &[],
+            &message_on(&c.id, "Why?"),
+        )
+    };
+    let prompt = ask(&full);
     for needle in [
         "title: Title of c1",
         "explanation:\n        The token is compared with ==.\n        That leaks timing.\n",
@@ -350,81 +358,46 @@ fn a_follow_up_carries_the_substance_of_each_comment_not_just_its_title() {
     ] {
         assert!(prompt.stdin.contains(needle), "{needle}\n{}", prompt.stdin);
     }
-    // A comment with no explanation, wording, or patch adds no empty headings.
-    let c2 = prompt.stdin.split("id=c2").nth(1).unwrap();
+    // A comment with no explanation or patch adds no empty headings.
+    let bare = ask(&comment("c2", CommentOrigin::Agent, CommentStatus::Open));
+    let c2 = bare.stdin.split("id=c2").nth(1).unwrap();
     let c2 = c2.split("<<<END DATA").next().unwrap();
     assert!(!c2.contains("explanation:") && !c2.contains("suggested change:"));
 }
 
 #[test]
-fn a_message_that_points_at_a_comment_or_a_line_keeps_its_target() {
-    let pointed = |pointer: Pointer, text: &str| Message {
-        pointer: Some(pointer),
-        ..message(MessageRole::User, text)
+fn a_message_keeps_the_lines_it_points_at() {
+    let pointed = |start: u32, end: u32, text: &str| {
+        let mut m = message_on("c1", text);
+        let pointer = m.pointer.as_mut().unwrap();
+        pointer.path = Some("src/a.rs".into());
+        pointer.line_start = Some(start);
+        pointer.line_end = Some(end);
+        m
     };
-    let at_comment = pointed(
-        Pointer {
-            comment_id: Some("c1".into()),
-            path: None,
-            line_start: None,
-            line_end: None,
-        },
-        "Look at this more closely",
-    );
-    let at_lines = pointed(
-        Pointer {
-            comment_id: None,
-            path: Some("src/a.rs".into()),
-            line_start: Some(3),
-            line_end: Some(9),
-        },
-        "And here",
-    );
-    let at_line = pointed(
-        Pointer {
-            comment_id: None,
-            path: Some("src/a.rs".into()),
-            line_start: Some(7),
-            line_end: Some(7),
-        },
-        "One line",
-    );
     let prompt = build_follow_up_prompt(
         &ctx(),
         ReviewDepth::Standard,
-        &[at_comment, at_lines],
-        &[],
-        &at_line,
+        &comment("c1", CommentOrigin::Agent, CommentStatus::Open),
+        &[pointed(3, 9, "And here")],
+        &pointed(7, 7, "One line"),
     );
     assert!(prompt
         .stdin
-        .contains("[reviewer] (about comment c1) Look at this more closely"));
+        .contains("[reviewer] (about comment c1, src/a.rs:3-9) And here"));
     assert!(prompt
         .stdin
-        .contains("[reviewer] (about src/a.rs:3-9) And here"));
-    assert!(prompt.stdin.contains("(about src/a.rs:7)\nOne line"));
-    // A message with no target stays plain.
-    let plain = build_follow_up_prompt(
-        &ctx(),
-        ReviewDepth::Standard,
-        &[message(MessageRole::User, "Plain")],
-        &[],
-        &message(MessageRole::User, "Plain too"),
-    );
-    assert!(plain.stdin.contains("[reviewer] Plain\n"));
-    assert!(!plain.stdin.contains("(about"));
+        .contains("(about comment c1, src/a.rs:7)\nOne line"));
 }
 
 #[test]
 fn a_follow_up_keeps_the_focus_the_review_was_started_with() {
     let mut context = ctx();
-    let plain = build_follow_up_prompt(
-        &context,
-        ReviewDepth::Standard,
-        &[],
-        &[],
-        &message(MessageRole::User, "Why?"),
-    );
+    let one = comment("c1", CommentOrigin::Agent, CommentStatus::Open);
+    let ask = |context: &ReviewContext, depth| {
+        build_follow_up_prompt(context, depth, &one, &[], &message_on("c1", "Why?"))
+    };
+    let plain = ask(&context, ReviewDepth::Standard);
     assert!(!plain.instruction.contains("Pay particular attention"));
     assert!(!plain.instruction.contains("scope creep"));
 
@@ -434,21 +407,92 @@ fn a_follow_up_keeps_the_focus_the_review_was_started_with() {
         api: true,
         scope: true,
     };
-    let focused = build_follow_up_prompt(
-        &context,
-        ReviewDepth::Thorough,
-        &[],
-        &[],
-        &message(MessageRole::User, "Why?"),
-    );
+    let focused = ask(&context, ReviewDepth::Thorough);
     for needle in [FOCUS_SECURITY, FOCUS_API, FOCUS_SCOPE, DEPTH_THOROUGH] {
         assert!(focused.instruction.contains(needle), "{needle}");
     }
     assert!(!focused.instruction.contains(FOCUS_TESTS));
     // The same lines the first prompt carried, and still none of the user's own text.
-    let first = build_review_prompt(&context, ReviewDepth::Thorough, &[]).instruction;
+    let first = build_review_prompt(&context, ReviewDepth::Thorough, &[], &[]).instruction;
     for needle in [FOCUS_SECURITY, FOCUS_API, FOCUS_SCOPE] {
         assert!(first.contains(needle));
     }
     assert!(!focused.instruction.contains("feature"));
+}
+
+// ----- earlier comments -----
+
+fn message_on(comment_id: &str, text: &str) -> Message {
+    let mut m = message(MessageRole::User, text);
+    m.pointer = Some(Pointer {
+        comment_id: Some(comment_id.into()),
+        path: None,
+        line_start: None,
+        line_end: None,
+    });
+    m
+}
+
+#[test]
+fn open_comments_are_sent_whole_and_resolved_ones_short() {
+    let mut open = comment("open1", CommentOrigin::Human, CommentStatus::Open);
+    open.rationale = "WHOLE EXPLANATION".into();
+    open.reopened_at_ms = Some(5);
+    let mut done = comment("done1", CommentOrigin::Agent, CommentStatus::Resolved);
+    done.rationale = "HIDDEN EXPLANATION".into();
+    done.resolved_by = Some(Resolver::Agent);
+    let thread = [
+        message_on("done1", "old reply"),
+        message_on("done1", "last reply"),
+        message_on("open1", "open thread reply"),
+    ];
+    let p = build_review_prompt(&ctx(), ReviewDepth::Standard, &[open, done], &thread);
+    for needle in [
+        "kind=open_comments",
+        "id=open1",
+        "WHOLE EXPLANATION",
+        "open thread reply",
+        "reopened by the person",
+        "kind=resolved",
+        "resolved by the reviewer agent",
+        "last reply",
+    ] {
+        assert!(p.stdin.contains(needle), "{needle}\n{}", p.stdin);
+    }
+    assert!(!p.stdin.contains("HIDDEN EXPLANATION") && !p.stdin.contains("old reply"));
+    assert!(!p.instruction.contains("WHOLE EXPLANATION"));
+    assert!(p.instruction.contains("Write the summary as one sentence."));
+}
+
+#[test]
+fn the_resolved_block_keeps_the_newest_hundred() {
+    let done: Vec<_> = (0..150)
+        .map(|i| {
+            let mut c = comment(
+                &format!("c{i:03}"),
+                CommentOrigin::Agent,
+                CommentStatus::Resolved,
+            );
+            c.updated_at_ms = i;
+            c
+        })
+        .collect();
+    let p = build_review_prompt(&ctx(), ReviewDepth::Quick, &done, &[]);
+    assert!(p.stdin.contains("Title of c149") && p.stdin.contains("Title of c050"));
+    assert!(!p.stdin.contains("Title of c049"));
+}
+
+#[test]
+fn a_follow_up_replays_only_its_own_thread() {
+    let c = comment("one", CommentOrigin::Agent, CommentStatus::Open);
+    let thread = [message_on("one", "mine"), message_on("two", "OTHER THREAD")];
+    let p = build_follow_up_prompt(
+        &ctx(),
+        ReviewDepth::Quick,
+        &c,
+        &thread,
+        &message_on("one", "why?"),
+    );
+    assert!(p.stdin.contains("mine") && p.stdin.contains("why?"));
+    assert!(!p.stdin.contains("OTHER THREAD"));
 }

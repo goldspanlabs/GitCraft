@@ -10,18 +10,21 @@ use std::{fs::File, io::Read};
 
 use super::{
     context::{DataBlock, ReviewContext},
-    model::{Comment, CommentOrigin, CommentStatus, Message, MessageRole, ReviewDepth},
+    model::{Comment, CommentOrigin, CommentStatus, Message, MessageRole, Resolver, ReviewDepth},
 };
 
 /// The answer of a review run.
 pub const REVIEW_SCHEMA: &str = r#"{"type":"object","properties":{"summary":{"type":"string","maxLength":300},"intent":{"type":"object","properties":{"text":{"type":"string"},"source":{"type":"string","enum":["user","inferred"]}},"required":["text","source"],"additionalProperties":false},"suggested_verdict":{"type":["string","null"],"enum":["approve","comment","request_changes",null]},"findings":{"type":"array","maxItems":30,"items":{"type":"object","properties":{"path":{"type":"string"},"line_start":{"type":"integer","minimum":0},"line_end":{"type":"integer","minimum":0},"severity":{"type":"string","enum":["info","low","medium","high"]},"category":{"type":"string","maxLength":40},"title":{"type":"string","maxLength":120},"rationale":{"type":"string","maxLength":2000},"suggested_patch":{"type":["string","null"],"maxLength":4000},"confidence":{"type":"number","minimum":0,"maximum":1}},"required":["path","line_start","line_end","severity","category","title","rationale","suggested_patch","confidence"],"additionalProperties":false}},"prior":{"type":"array","maxItems":500,"items":{"type":"object","properties":{"id":{"type":"string"},"report":{"type":"string","enum":["still_present","fixed","unknown"]},"path":{"type":["string","null"]},"line_start":{"type":["integer","null"],"minimum":0},"line_end":{"type":["integer","null"],"minimum":0},"reason":{"type":"string","maxLength":500}},"required":["id","report","path","line_start","line_end","reason"],"additionalProperties":false}}},"required":["summary","intent","suggested_verdict","findings","prior"],"additionalProperties":false}"#;
 
 /// The answer of a follow-up turn.
-pub const FOLLOW_UP_SCHEMA: &str = r#"{"type":"object","properties":{"answer":{"type":"string"},"proposals":{"type":"array","maxItems":30,"items":{"type":"object","properties":{"kind":{"type":"string","enum":["revise","add","withdraw"]},"target_comment_id":{"type":["string","null"]},"new_title":{"type":["string","null"],"maxLength":120},"new_rationale":{"type":["string","null"],"maxLength":2000},"new_severity":{"type":["string","null"],"enum":["info","low","medium","high",null]},"new_comment":{"type":["object","null"],"properties":{"path":{"type":"string"},"line_start":{"type":"integer","minimum":0},"line_end":{"type":"integer","minimum":0},"severity":{"type":"string","enum":["info","low","medium","high"]},"category":{"type":"string","maxLength":40},"title":{"type":"string","maxLength":120},"rationale":{"type":"string","maxLength":2000},"suggested_patch":{"type":["string","null"],"maxLength":4000},"confidence":{"type":"number","minimum":0,"maximum":1}},"required":["path","line_start","line_end","severity","category","title","rationale","suggested_patch","confidence"],"additionalProperties":false}},"required":["kind","target_comment_id","new_title","new_rationale","new_severity","new_comment"],"additionalProperties":false}}},"required":["answer","proposals"],"additionalProperties":false}"#;
+pub const FOLLOW_UP_SCHEMA: &str = r#"{"type":"object","properties":{"answer":{"type":"string"},"proposals":{"type":"array","maxItems":30,"items":{"type":"object","properties":{"kind":{"type":"string","enum":["revise","withdraw"]},"target_comment_id":{"type":["string","null"]},"new_title":{"type":["string","null"],"maxLength":120},"new_rationale":{"type":["string","null"],"maxLength":2000},"new_severity":{"type":["string","null"],"enum":["info","low","medium","high",null]}},"required":["kind","target_comment_id","new_title","new_rationale","new_severity"],"additionalProperties":false}}},"required":["answer","proposals"],"additionalProperties":false}"#;
 
 pub const DEPTH_QUICK: &str = "Review quickly. Look at the changed files and the diff. Read other files only when a change cannot be understood without them.";
 pub const DEPTH_STANDARD: &str = "Review the diff carefully. Read the code around a change in the working folder when the change depends on it.";
 pub const DEPTH_THOROUGH: &str = "Review thoroughly. Follow callers and callees of the changed code, read the related tests, and check how the change fits with the rest of the code.";
+
+/// The most resolved comments sent, newest first. Open ones are always all sent.
+const MAX_RESOLVED_SENT: usize = 100;
 
 const FOCUS_SECURITY: &str = "Pay particular attention to security: authentication, input handling, secrets, and permissions.";
 const FOCUS_TESTS: &str =
@@ -123,24 +126,73 @@ fn focus_lines(ctx: &ReviewContext) -> String {
     out
 }
 
-/// The points already resolved, so the agent does not raise them again.
-fn resolved_block(comments: &[Comment]) -> Option<DataBlock> {
-    let lines: Vec<String> = comments
+fn place(c: &Comment) -> String {
+    if c.line_start == 0 {
+        c.path.clone()
+    } else {
+        format!("{}:{}-{}", c.path, c.line_start, c.line_end)
+    }
+}
+
+/// The messages of one comment's thread, oldest first.
+fn thread_of<'a>(thread: &'a [Message], comment_id: &'a str) -> impl Iterator<Item = &'a Message> {
+    thread.iter().filter(move |m| {
+        m.pointer.as_ref().and_then(|p| p.comment_id.as_deref()) == Some(comment_id)
+    })
+}
+
+/// The points already resolved, so the agent does not raise them again. Each is short: what
+/// it was, who resolved it, and the person's last word on it.
+fn resolved_block(comments: &[Comment], thread: &[Message]) -> Option<DataBlock> {
+    let mut resolved: Vec<&Comment> = comments
         .iter()
         .filter(|c| c.status == CommentStatus::Resolved)
-        .map(|c| {
-            let place = if c.line_start == 0 {
-                c.path.clone()
-            } else {
-                format!("{}:{}-{}", c.path, c.line_start, c.line_end)
-            };
-            format!("- {place}: {} (resolved)\n", c.title)
-        })
         .collect();
-    (!lines.is_empty()).then(|| DataBlock {
+    resolved.sort_by_key(|c| std::cmp::Reverse(c.updated_at_ms));
+    resolved.truncate(MAX_RESOLVED_SENT);
+    let mut text = String::new();
+    for c in resolved {
+        let by = match c.resolved_by {
+            Some(Resolver::User) => " by the person",
+            Some(Resolver::Agent) => " by the reviewer agent",
+            None => "",
+        };
+        text.push_str(&format!(
+            "- {}: {} (resolved{by})\n",
+            place(c),
+            c.title.replace('\n', " ")
+        ));
+        if let Some(last) = thread_of(thread, &c.id)
+            .filter(|m| m.role == MessageRole::User)
+            .last()
+        {
+            text.push_str(&format!(
+                "    the person's last reply:\n{}",
+                indented(&last.text)
+            ));
+        }
+    }
+    (!text.is_empty()).then(|| DataBlock {
         kind: "resolved",
         label: "Points already resolved. Do not raise them again without new evidence.".into(),
-        text: lines.concat(),
+        text,
+    })
+}
+
+/// Every open comment in full, with its thread, so the agent can say what became of it.
+fn open_block(comments: &[Comment], thread: &[Message]) -> Option<DataBlock> {
+    let mut text = String::new();
+    for c in comments.iter().filter(|c| c.status == CommentStatus::Open) {
+        describe(&mut text, c);
+        let replies: String = thread_of(thread, &c.id).map(message_line).collect();
+        if !replies.is_empty() {
+            text.push_str(&format!("    thread:\n{}", indented(&replies)));
+        }
+    }
+    (!text.is_empty()).then(|| DataBlock {
+        kind: "open_comments",
+        label: "Comments still open".into(),
+        text,
     })
 }
 
@@ -149,15 +201,17 @@ pub fn build_review_prompt(
     ctx: &ReviewContext,
     depth: ReviewDepth,
     comments: &[Comment],
+    thread: &[Message],
 ) -> ReviewPrompt {
     let mut instruction = format!(
-        "{RULES}\n\n{}\n{}\nAlso state the intent you worked from, and whether it came from the reviewer's notes (\"user\") or from the commit messages and branch name (\"inferred\").\n\nReply with only a JSON object that follows this schema, and nothing else:\n{REVIEW_SCHEMA}\n",
+        "{RULES}\n\n{}\n{}\nAlso state the intent you worked from, and whether it came from the reviewer's notes (\"user\") or from the commit messages and branch name (\"inferred\").\n\nThe \"open_comments\" block lists comments still open. For each one, report in \"prior\" whether it is \"still_present\" (give the new path and lines), \"fixed\", or \"unknown\", with a short reason. Say \"fixed\" only when you have checked the code. Do not repeat an open or resolved point as a new finding unless there is new evidence. Write the summary as one sentence.\n\nReply with only a JSON object that follows this schema, and nothing else:\n{REVIEW_SCHEMA}\n",
         depth_text(depth),
         focus_lines(ctx),
     );
     instruction = instruction.replace("\n\n\n", "\n\n");
     let mut blocks = ctx.data_blocks();
-    blocks.extend(resolved_block(comments));
+    blocks.extend(open_block(comments, thread));
+    blocks.extend(resolved_block(comments, thread));
     let (stdin, delimiter) = render_data(&blocks);
     ReviewPrompt {
         instruction,
@@ -166,46 +220,39 @@ pub fn build_review_prompt(
     }
 }
 
-fn comments_block(comments: &[Comment]) -> DataBlock {
-    let mut text = String::new();
-    for c in comments {
-        let status = match c.status {
-            CommentStatus::Open => "open",
-            CommentStatus::Resolved => "resolved",
-        };
-        let author = match c.origin {
-            CommentOrigin::Agent => "reviewer agent",
-            CommentOrigin::Human => "written by the person, cannot be changed",
-        };
-        let place = if c.line_start == 0 {
-            c.path.clone()
-        } else {
-            format!("{}:{}-{}", c.path, c.line_start, c.line_end)
-        };
-        text.push_str(&format!(
-            "id={} status={status} severity={:?} category={} author={author} at {place}\n    title: {}\n",
-            c.id,
-            c.severity,
-            c.category.replace('\n', " "),
-            c.title.replace('\n', " ")
-        ));
-        // The substance of the comment, so a question about it can be answered. A follow-up
-        // is a fresh session, and none of this can be worked out from the diff.
-        if !c.rationale.trim().is_empty() {
-            text.push_str(&format!("    explanation:\n{}", indented(&c.rationale)));
-        }
-        if let Some(patch) = c
-            .suggested_patch
-            .as_deref()
-            .filter(|p| !p.trim().is_empty())
-        {
-            text.push_str(&format!("    suggested change:\n{}", indented(patch)));
-        }
+/// One comment: what it is, where, and what it says. A later turn is a fresh session, and
+/// none of this can be worked out from the diff.
+fn describe(text: &mut String, c: &Comment) {
+    let status = match c.status {
+        CommentStatus::Open => "open",
+        CommentStatus::Resolved => "resolved",
+    };
+    let author = match c.origin {
+        CommentOrigin::Agent => "reviewer agent",
+        CommentOrigin::Human => "written by the person, cannot be changed",
+    };
+    text.push_str(&format!(
+        "id={} status={status} severity={:?} category={} author={author} at {}\n    title: {}\n",
+        c.id,
+        c.severity,
+        c.category.replace('\n', " "),
+        place(c),
+        c.title.replace('\n', " ")
+    ));
+    // The substance of the comment, so a question about it can be answered. A follow-up
+    // is a fresh session, and none of this can be worked out from the diff.
+    if !c.rationale.trim().is_empty() {
+        text.push_str(&format!("    explanation:\n{}", indented(&c.rationale)));
     }
-    DataBlock {
-        kind: "comments",
-        label: "The current comments".into(),
-        text,
+    if let Some(patch) = c
+        .suggested_patch
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+    {
+        text.push_str(&format!("    suggested change:\n{}", indented(patch)));
+    }
+    if c.reopened_at_ms.is_some() && c.status == CommentStatus::Open {
+        text.push_str("    reopened by the person\n");
     }
 }
 
@@ -237,44 +284,45 @@ fn pointer_text(message: &Message) -> Option<String> {
     (!parts.is_empty()).then(|| format!("(about {})", parts.join(", ")))
 }
 
-fn thread_block(thread: &[Message]) -> DataBlock {
-    let mut text = String::new();
-    for message in thread {
-        let who = match message.role {
-            MessageRole::User => "reviewer",
-            MessageRole::Agent => "you",
-            MessageRole::System => "note",
-        };
-        match pointer_text(message) {
-            Some(about) => text.push_str(&format!("[{who}] {about} {}\n\n", message.text)),
-            None => text.push_str(&format!("[{who}] {}\n\n", message.text)),
-        }
-    }
-    DataBlock {
-        kind: "thread",
-        label: "The conversation so far, oldest first".into(),
-        text,
+fn message_line(message: &Message) -> String {
+    let who = match message.role {
+        MessageRole::User => "reviewer",
+        MessageRole::Agent => "you",
+        MessageRole::System => "note",
+    };
+    match pointer_text(message) {
+        Some(about) => format!("[{who}] {about} {}\n\n", message.text),
+        None => format!("[{who}] {}\n\n", message.text),
     }
 }
 
-/// The prompt of a follow-up turn. It replays the diff, the thread, and the current comments,
-/// since a follow-up does not resume an earlier session (decision D9).
+/// The prompt of a follow-up turn in one comment's thread. It replays the diff, the comment,
+/// and its thread, since a follow-up does not resume an earlier session (decision D9).
 pub fn build_follow_up_prompt(
     ctx: &ReviewContext,
     depth: ReviewDepth,
+    comment: &Comment,
     thread: &[Message],
-    comments: &[Comment],
     new_message: &Message,
 ) -> ReviewPrompt {
     let instruction = format!(
-        "{RULES}\n\n{}\n{}\nThe reviewer has sent a new message, in the last data block. Answer it. You may also propose changes to your own comments: \"revise\" (a new title, explanation, or severity), \"add\" (a new comment), or \"withdraw\". The reviewer accepts or rejects each proposal. You cannot change a comment the person wrote. Do not repeat points already resolved.\n\nReply with only a JSON object that follows this schema, and nothing else:\n{FOLLOW_UP_SCHEMA}\n",
+        "{RULES}\n\n{}\n{}\nThe reviewer has sent a new message about one comment, in the last data block. Answer it. If you wrote that comment, you may also propose to \"revise\" it (a new title, explanation, or severity) or to \"withdraw\" it. The reviewer accepts or rejects each proposal. Propose nothing about another comment, and never a comment the person wrote.\n\nReply with only a JSON object that follows this schema, and nothing else:\n{FOLLOW_UP_SCHEMA}\n",
         depth_text(depth),
         focus_lines(ctx),
     );
+    let mut described = String::new();
+    describe(&mut described, comment);
     let mut blocks = ctx.data_blocks();
-    blocks.push(comments_block(comments));
-    blocks.extend(resolved_block(comments));
-    blocks.push(thread_block(thread));
+    blocks.push(DataBlock {
+        kind: "comments",
+        label: "The comment this thread is about".into(),
+        text: described,
+    });
+    blocks.push(DataBlock {
+        kind: "thread",
+        label: "The thread so far, oldest first".into(),
+        text: thread_of(thread, &comment.id).map(message_line).collect(),
+    });
     blocks.push(DataBlock {
         kind: "message",
         label: "The reviewer's new message".into(),

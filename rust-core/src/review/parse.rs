@@ -535,9 +535,9 @@ pub fn parse_review_result(
     }
 }
 
-/// Reads the answer of a follow-up turn. `comments` are the review's current comments: a
-/// proposal may only name one of the agent's own, never one the user wrote.
-pub fn parse_follow_up_result(text: &str, comments: &[Comment]) -> ParsedFollowUp {
+/// Reads the answer of a follow-up turn in the thread of `thread_comment`. A proposal may
+/// only be about that comment, and only if the agent wrote it.
+pub fn parse_follow_up_result(text: &str, thread_comment: &Comment) -> ParsedFollowUp {
     let Some(object) = extract_object(text) else {
         // An agent that answers in plain words has still answered.
         return ParsedFollowUp {
@@ -557,7 +557,7 @@ pub fn parse_follow_up_result(text: &str, comments: &[Comment]) -> ParsedFollowU
             Some(items) => {
                 dropped_items += items.len().saturating_sub(MAX_ITEMS_CONSIDERED) as u32;
                 for item in items.iter().take(MAX_ITEMS_CONSIDERED) {
-                    match parse_proposal(item, comments) {
+                    match parse_proposal(item, thread_comment) {
                         Some(proposal) if proposals.len() < MAX_PROPOSALS => {
                             proposals.push(proposal)
                         }
@@ -576,7 +576,7 @@ pub fn parse_follow_up_result(text: &str, comments: &[Comment]) -> ParsedFollowU
     }
 }
 
-fn parse_proposal(item: &Value, comments: &[Comment]) -> Option<ParsedProposal> {
+fn parse_proposal(item: &Value, thread_comment: &Comment) -> Option<ParsedProposal> {
     let item = item.as_object()?;
     let kind = match string_field(item, "kind")?
         .trim()
@@ -588,8 +588,7 @@ fn parse_proposal(item: &Value, comments: &[Comment]) -> Option<ParsedProposal> 
         _ => return None,
     };
     let target = string_field(item, "target_comment_id")?;
-    let comment = comments.iter().find(|c| c.id == target)?;
-    if comment.origin == CommentOrigin::Human {
+    if target != thread_comment.id || thread_comment.origin == CommentOrigin::Human {
         return None;
     }
     if kind == ProposalKind::Withdraw {

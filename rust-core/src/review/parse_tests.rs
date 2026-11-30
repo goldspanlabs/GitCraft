@@ -333,11 +333,7 @@ fn a_finding_becomes_an_open_agent_comment_for_the_store() {
 
 fn follow_up(proposals: Vec<serde_json::Value>) -> ParsedFollowUp {
     let text = json!({"answer": "Fixed my note.", "proposals": proposals}).to_string();
-    let comments = [
-        comment("c1", CommentOrigin::Agent),
-        comment("mine", CommentOrigin::Human),
-    ];
-    parse_follow_up_result(&text, &comments)
+    parse_follow_up_result(&text, &comment("c1", CommentOrigin::Agent))
 }
 
 #[test]
@@ -372,7 +368,10 @@ fn a_proposal_about_a_comment_the_user_wrote_or_one_that_does_not_exist_is_dropp
 
 #[test]
 fn a_follow_up_answered_in_plain_words_is_still_an_answer() {
-    let parsed = parse_follow_up_result("It is intentional, so no change.\u{1b}[0m", &[]);
+    let parsed = parse_follow_up_result(
+        "It is intentional, so no change.\u{1b}[0m",
+        &comment("c1", CommentOrigin::Agent),
+    );
     assert_eq!(parsed.answer, "It is intentional, so no change.[0m");
     assert!(parsed.proposals.is_empty());
 }
@@ -523,4 +522,22 @@ fn an_unreadable_answer_reports_every_open_comment_as_unknown() {
     let open = [comment("a", CommentOrigin::Agent)];
     let parsed = parse_review_result("not json", &files(), false, &open);
     assert_eq!(parsed.checks[0].report, Report::Unknown);
+}
+
+#[test]
+fn nothing_can_be_proposed_in_the_thread_of_the_users_comment() {
+    let text = json!({"answer": "ok", "proposals": [
+        {"kind": "withdraw", "target_comment_id": "mine"}
+    ]})
+    .to_string();
+    let parsed = parse_follow_up_result(&text, &comment("mine", CommentOrigin::Human));
+    assert!(parsed.proposals.is_empty());
+    assert_eq!(parsed.dropped_items, 1);
+}
+
+#[test]
+fn a_proposal_about_another_agent_comment_is_dropped() {
+    let parsed = follow_up(vec![json!({"kind": "withdraw", "target_comment_id": "c2"})]);
+    assert!(parsed.proposals.is_empty());
+    assert_eq!(parsed.dropped_items, 1);
 }
