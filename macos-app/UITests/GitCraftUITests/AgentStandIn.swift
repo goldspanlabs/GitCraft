@@ -27,19 +27,29 @@ struct AgentStandIn {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try """
         #!/bin/sh
+        # Notes what a run was given, then waits for as long as the test holds the answer.
+        run() {
+          echo $$ > '\(pidFile.path)'
+          printf '%s\\n' "$@" > '\(promptFile.path)'
+          cat > '\(inputFile.path)'
+          while [ -f '\(hold.path)' ]; do sleep 0.05; done
+        }
+        answer='{"summary":"\(Self.summary)","description":"\(Self.description)"}'
         case "$1" in
           --version) echo '9.9.9 (stand-in)' ;;
           auth)
             if [ -f '\(signedOut.path)' ]; then echo '{"loggedIn": false}'; exit 1; fi
             echo '{"loggedIn": true}' ;;
           login) echo 'Logged in using a stand-in' >&2 ;;
+          exec)
+            # Codex: the answer goes in the file named after -o.
+            run "$@"
+            while [ $# -gt 1 ] && [ "$1" != '-o' ]; do shift; done
+            printf '%s' "$answer" > "$2" ;;
           *)
-            echo $$ > '\(pidFile.path)'
-            printf '%s\\n' "$@" > '\(promptFile.path)'
-            cat > '\(inputFile.path)'
-            while [ -f '\(hold.path)' ]; do sleep 0.05; done
-            printf '%s' '{"is_error":false,"structured_output":{"summary":"\(Self.summary)","description":"\(Self.description)"}}'
-            ;;
+            # Claude Code: the answer is printed, inside its result object.
+            run "$@"
+            printf '{"is_error":false,"structured_output":%s}' "$answer" ;;
         esac
         """.write(to: script, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)

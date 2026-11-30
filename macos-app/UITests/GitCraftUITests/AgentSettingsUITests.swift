@@ -41,16 +41,18 @@ final class AgentSettingsUITests: XCTestCase {
         XCTAssertTrue(waitUntil(timeout: 30) { self.texts("Ready").count == 2 }, app.debugDescription)
     }
 
-    func testTestAgentShowsWhatTheAgentWrote() throws {
+    func testTestAgentShowsWhatEachAgentWrote() throws {
         try launch(aiEnabled: false)
         openAgentsPane()
-        let test = app.buttons.matching(identifier: "agent-test").element(boundBy: 0)
-        XCTAssertTrue(wait(for: test, toSatisfy: "isEnabled == true", timeout: 30))
-
-        test.click()
-
         let result = "Worked. It wrote: \(AgentStandIn.summary)"
-        XCTAssertTrue(waitUntil(timeout: 30) { self.texts(result).count == 1 }, app.debugDescription)
+
+        // Claude Code's row, then Codex's. Each shows its own result.
+        for row in 0..<2 {
+            let test = app.buttons.matching(identifier: "agent-test").element(boundBy: row)
+            XCTAssertTrue(wait(for: test, toSatisfy: "isEnabled == true", timeout: 30))
+            test.click()
+            XCTAssertTrue(waitUntil(timeout: 30) { self.texts(result).count == row + 1 }, app.debugDescription)
+        }
     }
 
     func testTurningOnAIFeaturesAsksFirstAndEnablesGenerate() throws {

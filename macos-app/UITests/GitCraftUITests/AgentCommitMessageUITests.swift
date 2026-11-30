@@ -89,7 +89,8 @@ final class AgentCommitMessageUITests: XCTestCase {
         clickGenerate()
         XCTAssertTrue(waitUntil(timeout: 30) { agent.runProcessID != nil }, "the agent started")
         let process = try XCTUnwrap(agent.runProcessID)
-        let cancel = app.buttons["Cancel"].firstMatch
+        // A link-style button isn't reported as a button, so it is found by id.
+        let cancel = app.element("cancel-commit-message")
         XCTAssertTrue(cancel.waitForExistence(timeout: 10))
         cancel.click()
 
