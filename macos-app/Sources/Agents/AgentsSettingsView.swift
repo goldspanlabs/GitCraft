@@ -35,16 +35,12 @@ struct AgentsSettingsView: View {
             if model.settings.enabled {
                 commitMessageSection
 
-                Section {
-                    ForEach(adapters, id: \.self) { adapter in
-                        AgentRow(
-                            adapter: adapter, model: model,
-                            testResult: testResult[AgentSettings.key(for: adapter)],
-                            isTesting: testing.contains(AgentSettings.key(for: adapter)),
-                            onTest: { test(adapter) })
-                    }
-                } header: {
-                    Text("Agents")
+                ForEach(adapters, id: \.self) { adapter in
+                    AgentRow(
+                        adapter: adapter, showsTitle: adapter == adapters.first, model: model,
+                        testResult: testResult[AgentSettings.key(for: adapter)],
+                        isTesting: testing.contains(AgentSettings.key(for: adapter)),
+                        onTest: { test(adapter) })
                 }
 
                 Section {
