@@ -61,9 +61,12 @@ struct AgentRow: View {
     @ViewBuilder
     private var settingsRows: some View {
         modelRows
-        Picker("Effort", selection: effortBinding) {
-            Text("Default").tag("")
-            ForEach(agentEffortLevels(adapter: adapter), id: \.self) { Text($0).tag($0) }
+        // A tier decides the effort itself.
+        if model.settings.choice(for: adapter).modelTier == nil {
+            Picker("Effort", selection: effortBinding) {
+                Text("Default").tag("")
+                ForEach(agentEffortLevels(adapter: adapter), id: \.self) { Text($0).tag($0) }
+            }
         }
         if !model.settings.profiles.isEmpty {
             Picker("Profile", selection: profileBinding) {
@@ -86,13 +89,18 @@ struct AgentRow: View {
         actionRow
     }
 
-    /// The agent's own default, a preset, or any name typed in.
+    /// The agent's own default, a tier, a model family, or any name typed in.
     @ViewBuilder
     private var modelRows: some View {
         Picker("Model", selection: modelSelectionBinding) {
             Text("Default").tag(AgentModelSelection.standard)
-            ForEach(agentModelPresets(adapter: adapter), id: \.self) {
-                Text($0).tag(AgentModelSelection.preset($0))
+            if !tiers.isEmpty {
+                Divider()
+                ForEach(tiers, id: \.self) { Text($0.title).tag(AgentModelSelection.tier($0)) }
+            }
+            if !families.isEmpty {
+                Divider()
+                ForEach(families, id: \.self) { Text($0).tag(AgentModelSelection.family($0)) }
             }
             Divider()
             Text("Custom…").tag(AgentModelSelection.custom)
@@ -100,6 +108,28 @@ struct AgentRow: View {
         if modelSelection == .custom {
             TextField("Custom model", text: customModelBinding, prompt: Text("Model name"))
         }
+        // Only after a check, which is what lists the models.
+        if probe != nil,
+           let note = AgentProgram.unavailableNote(
+               family: model.modelSetting(for: adapter).unavailable, agent: name)
+        {
+            Text(note).font(.caption).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    /// The tiers that can run, and the saved one even when it can't, so the popup can show it.
+    private var tiers: [AgentModelTier] {
+        let offered = agentOfferedTiers(adapter: adapter, available: probe?.models ?? [])
+        let saved = model.settings.choice(for: adapter).modelTier
+        return AgentModelTier.allChoices.filter { offered.contains($0) || $0 == saved }
+    }
+
+    /// Like `tiers`, for the model families.
+    private var families: [String] {
+        let offered = agentOfferedFamilies(adapter: adapter, available: probe?.models ?? [])
+        let saved = model.settings.choice(for: adapter).model
+        return agentModelFamilies(adapter: adapter).filter { offered.contains($0) || $0 == saved }
     }
 
     private var programRow: some View {
@@ -204,9 +234,10 @@ struct AgentRow: View {
     }
 
     private var modelSelection: AgentModelSelection {
-        .of(
-            model: model.settings.choice(for: adapter).model,
-            presets: agentModelPresets(adapter: adapter), choseCustom: choseCustomModel)
+        let choice = model.settings.choice(for: adapter)
+        return .of(
+            tier: choice.modelTier, model: choice.model,
+            families: agentModelFamilies(adapter: adapter), choseCustom: choseCustomModel)
     }
 
     private var modelSelectionBinding: Binding<AgentModelSelection> {
@@ -216,11 +247,15 @@ struct AgentRow: View {
                 // SwiftUI can set the value already shown, which must not clear a typed name.
                 guard selection != modelSelection else { return }
                 choseCustomModel = selection == .custom
-                // Custom starts empty, which runs the agent's own default until a name is typed.
-                if case .preset(let preset) = selection {
-                    change { $0.model = preset }
-                } else {
-                    change { $0.model = nil }
+                change { choice in
+                    choice.modelTier = nil
+                    // Custom starts empty, which runs the agent's own default until a name is typed.
+                    choice.model = nil
+                    switch selection {
+                    case .tier(let tier): choice.modelTier = tier
+                    case .family(let family): choice.model = family
+                    case .standard, .custom: break
+                    }
                 }
             })
     }

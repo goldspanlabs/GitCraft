@@ -171,7 +171,7 @@ enum AgentTest {
         // A probe that matches the current path and profile, made now if the choice changed.
         let probe = await model.ensureProbe(for: adapter)
         // Read after the wait, so the program, model, profile and secrets match.
-        let choice = model.settings.choice(for: adapter)
+        let setting = model.modelSetting(for: adapter)
         let input = CommitMessageInput(
             patch: "diff --git a/hello.txt b/hello.txt\n--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-hello\n+hello, world\n",
             filesChanged: 1, insertions: 1, deletions: 1, truncated: false, excludedPaths: [],
@@ -180,8 +180,8 @@ enum AgentTest {
             let env = try model.environment(for: adapter)
             let request = buildCommitMessageRequest(
                 adapter: adapter, binaryPath: probe?.binaryPath, input: input,
-                instruction: commitMessagePresets().first?.instruction ?? "", model: choice.model,
-                effort: choice.effort, profileEnv: env.profileEnv, secretEnv: env.secretEnv,
+                instruction: commitMessagePresets().first?.instruction ?? "", model: setting.model,
+                effort: setting.effort, profileEnv: env.profileEnv, secretEnv: env.secretEnv,
                 timeoutSecs: 120)
             let id = try model.startRun(request)
             guard let snapshot = await model.finish(id) else { return "The test did not finish." }

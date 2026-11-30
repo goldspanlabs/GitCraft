@@ -16,6 +16,7 @@ mod discovery;
 mod env;
 mod error;
 pub mod interface;
+mod models;
 mod probe;
 mod quick;
 mod runner;
@@ -35,6 +36,7 @@ pub use env::{
     build_child_env, is_credential_name, is_valid_env_name, validate_env_var, ChildEnv, Redactor,
 };
 pub use error::AgentError;
+pub use models::{AgentListedModel, AgentModelSetting, AgentModelTier};
 pub use probe::probe_agent;
 pub use quick::{run_quick, QuickError, QuickOutput};
 pub use runner::{EnvSource, SupervisorLimits};

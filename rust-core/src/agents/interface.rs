@@ -5,9 +5,10 @@ use crate::GitCraftError;
 
 use super::{
     discovery::DiscoveryEnv,
-    probe,
+    models, probe,
     tasks::commit_message::{self, CommitMessageDraft, CommitMessageInput, CommitMessagePreset},
-    AgentAdapter, AgentProbe, EnvVar, RunRequest,
+    AgentAdapter, AgentListedModel, AgentModelSetting, AgentModelTier, AgentProbe, EnvVar,
+    RunRequest,
 };
 
 /// Looks for the agent on this machine and asks whether it can be used. See
@@ -62,14 +63,42 @@ pub fn agent_install_hint(adapter: AgentAdapter) -> String {
     .to_owned()
 }
 
-/// Model names worth offering as shortcuts. A custom name can always be entered, and an empty
-/// choice leaves the agent's own configuration in charge.
-pub fn agent_model_presets(adapter: AgentAdapter) -> Vec<String> {
-    match adapter {
-        AgentAdapter::ClaudeCode => vec!["sonnet".into(), "opus".into(), "haiku".into()],
-        // The names depend on the account, and there is no documented way to list them.
-        AgentAdapter::Codex => Vec::new(),
-    }
+/// The model families offered for an agent, whether or not they can be offered now.
+pub fn agent_model_families(adapter: AgentAdapter) -> Vec<String> {
+    models::model_families(adapter).map(str::to_owned).to_vec()
+}
+
+/// The families that can be offered, given what a probe listed.
+pub fn agent_offered_families(
+    adapter: AgentAdapter,
+    available: Vec<AgentListedModel>,
+) -> Vec<String> {
+    models::offered_families(adapter, &available)
+}
+
+/// The tiers that can be offered, given what a probe listed.
+pub fn agent_offered_tiers(
+    adapter: AgentAdapter,
+    available: Vec<AgentListedModel>,
+) -> Vec<AgentModelTier> {
+    models::offered_tiers(adapter, &available)
+}
+
+/// The model and effort a saved choice runs. See [`models::resolve_model`].
+pub fn resolve_agent_model(
+    adapter: AgentAdapter,
+    tier: Option<AgentModelTier>,
+    model: Option<String>,
+    effort: Option<String>,
+    available: Vec<AgentListedModel>,
+) -> AgentModelSetting {
+    models::resolve_model(
+        adapter,
+        tier,
+        model.as_deref(),
+        effort.as_deref(),
+        &available,
+    )
 }
 
 /// Effort levels worth offering. A level the model does not support is refused by the agent.
@@ -136,16 +165,19 @@ mod tests {
         assert_eq!(agent_binary_name(AgentAdapter::ClaudeCode), "claude");
         assert_eq!(agent_sign_in_command(AgentAdapter::Codex), "codex login");
         assert_eq!(
-            agent_model_presets(AgentAdapter::ClaudeCode),
-            ["sonnet", "opus", "haiku"]
+            agent_model_families(AgentAdapter::ClaudeCode),
+            ["haiku", "sonnet", "opus"]
         );
-        assert!(agent_model_presets(AgentAdapter::Codex).is_empty());
+        assert_eq!(
+            agent_model_families(AgentAdapter::Codex),
+            ["luna", "sol", "astra"]
+        );
     }
 
     #[test]
     fn every_offered_model_and_effort_passes_request_validation() {
         for adapter in AgentAdapter::ALL {
-            for value in agent_model_presets(adapter)
+            for value in agent_model_families(adapter)
                 .into_iter()
                 .chain(agent_effort_levels(adapter))
             {

@@ -38,6 +38,7 @@ final class CommitMessageGenerationTests: XCTestCase {
         #!/bin/sh
         case "$1" in
           --version) echo '9.9.9 (stand-in)' ;;
+          app-server) exit 0 ;;
           auth) echo '{"loggedIn": true}' ;;
           *)
             echo $$ > '\(pidFile.path)'
@@ -306,7 +307,7 @@ final class CommitMessageGenerationTests: XCTestCase {
         ) -> String? {
             let probe = AgentProbe(
                 adapter: .codex, binaryPath: path, foundVia: nil, version: nil, auth: auth,
-                authDetail: nil, problem: nil)
+                authDetail: nil, problem: nil, models: [])
             return GenerateAvailability.unavailableReason(
                 enabled: enabled, hasStagedChanges: staged, probe: probed ? probe : nil, agent: "Codex")
         }
@@ -431,7 +432,7 @@ final class CommitMessageGenerationTests: XCTestCase {
         func probe(_ path: String?, _ auth: AgentAuthState?, _ problem: String? = nil) -> AgentProbe {
             AgentProbe(
                 adapter: .codex, binaryPath: path, foundVia: nil, version: nil, auth: auth,
-                authDetail: nil, problem: problem)
+                authDetail: nil, problem: problem, models: [])
         }
         XCTAssertEqual(AgentBadge.text(probe: probe(nil, nil), isChecking: false), "Not installed")
         XCTAssertEqual(AgentBadge.text(probe: probe(nil, nil, "bad path"), isChecking: false), "Can't use")
