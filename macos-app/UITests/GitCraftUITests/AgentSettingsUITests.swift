@@ -15,43 +15,63 @@ final class AgentSettingsUITests: XCTestCase {
         if let fixture { try? FileManager.default.removeItem(at: fixture.root) }
     }
 
-    func testBothAgentsAreShownAsReady() throws {
+    func testNoAgentIsShownWhileAIFeaturesAreOff() throws {
         try launch(aiEnabled: false)
+        openAgentsPane()
+
+        XCTAssertTrue(row("agents-enable").waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(row("agent-row-claude").exists)
+        XCTAssertFalse(row("agent-row-codex").exists)
+    }
+
+    func testBothAgentsAreShownAsReadyInCollapsedRows() throws {
+        try launch(aiEnabled: true)
         openAgentsPane()
 
         XCTAssertTrue(row("agent-row-claude").waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertTrue(row("agent-row-codex").exists)
         XCTAssertTrue(waitUntil(timeout: 30) { self.texts("Ready").count == 2 }, app.debugDescription)
-        XCTAssertEqual(app.buttons.matching(identifier: "agent-recheck").count, 2)
-        XCTAssertEqual(app.buttons.matching(identifier: "agent-test").count, 2)
+        XCTAssertEqual(app.buttons.matching(identifier: "agent-recheck").count, 0, "rows start collapsed")
+
+        toggleRow("agent-row-claude")
+
+        XCTAssertTrue(app.buttons["agent-recheck"].firstMatch.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertEqual(app.buttons.matching(identifier: "agent-test").count, 1)
     }
 
     func testRecheckNoticesThatAnAgentSignedOut() throws {
-        try launch(aiEnabled: false)
+        try launch(aiEnabled: true)
         openAgentsPane()
         XCTAssertTrue(waitUntil(timeout: 30) { self.texts("Ready").count == 2 }, app.debugDescription)
+        // Claude Code's row, the only agent this signs out.
+        toggleRow("agent-row-claude")
+        let recheck = app.buttons["agent-recheck"].firstMatch
+        XCTAssertTrue(recheck.waitForExistence(timeout: 10), app.debugDescription)
 
         try agent.signOut()
-        // The first row is Claude Code, the only one this signs out.
-        app.buttons.matching(identifier: "agent-recheck").element(boundBy: 0).click()
+        recheck.click()
         XCTAssertTrue(waitUntil(timeout: 30) { self.texts("Signed out").count == 1 }, app.debugDescription)
 
         try agent.signIn()
-        app.buttons.matching(identifier: "agent-recheck").element(boundBy: 0).click()
+        recheck.click()
         XCTAssertTrue(waitUntil(timeout: 30) { self.texts("Ready").count == 2 }, app.debugDescription)
     }
 
     func testTestAgentShowsWhatEachAgentWrote() throws {
-        try launch(aiEnabled: false)
+        try launch(aiEnabled: true)
         openAgentsPane()
         let result = "Worked. It wrote: \(AgentStandIn.summary)"
 
-        // Claude Code's row, then Codex's. Each shows its own result.
-        for row in 0..<2 {
-            let test = app.buttons.matching(identifier: "agent-test").element(boundBy: row)
+        // One row open at a time, so its buttons and result stay inside the window.
+        for identifier in ["agent-row-claude", "agent-row-codex"] {
+            toggleRow(identifier)
+            let test = app.buttons["agent-test"].firstMatch
             XCTAssertTrue(wait(for: test, toSatisfy: "isEnabled == true", timeout: 30))
+            XCTAssertEqual(texts(result).count, 0, "another agent's result is not shown here")
             test.click()
-            XCTAssertTrue(waitUntil(timeout: 30) { self.texts(result).count == row + 1 }, app.debugDescription)
+            XCTAssertTrue(waitUntil(timeout: 30) { self.texts(result).count == 1 }, app.debugDescription)
+            toggleRow(identifier)
+            XCTAssertTrue(test.waitForNonExistence(timeout: 10), app.debugDescription)
         }
     }
 
@@ -86,7 +106,15 @@ final class AgentSettingsUITests: XCTestCase {
         app.staticTexts.matching(NSPredicate(format: "value == %@ OR label == %@", value, value))
     }
 
-    /// An agent's heading in the pane. Settings is not the first window, so the whole app is searched.
+    /// Opens or closes an agent's row by clicking its name.
+    private func toggleRow(_ identifier: String) {
+        let name = row(identifier)
+        XCTAssertTrue(name.waitForExistence(timeout: 10), app.debugDescription)
+        name.click()
+    }
+
+    /// An element of the pane, such as an agent's name. Settings is not the first window, so
+    /// the whole app is searched.
     private func row(_ identifier: String) -> XCUIElement {
         app.descendants(matching: .any).matching(identifier: identifier).firstMatch
     }
