@@ -2,6 +2,8 @@
 
 Status: in progress. P0 (the spike, section 15a), P1, P2, and P3 are done. Nothing in the app calls the review code yet.
 
+**Revised 2026-11-30:** section 12a moves the review UI to a GitHub-style flow and adds re-reviews. Where it differs from any other section, section 12a wins.
+
 This is the build spec for phase 2 of [`agent-review-design.md`](agent-review-design.md), and it follows [`agent-phase1-spec.md`](agent-phase1-spec.md), whose foundation it reuses. Read the design for the reasons behind the product. This document says what to build, in what order, and how to know it works. **Where it differs from the design, this spec wins.** Where it differs from phase 1, it says so and changes phase 1's code in a named milestone.
 
 ## 1. Scope
@@ -520,6 +522,79 @@ Fields: branch (fixed), base picker (D16, D17) with merge-base and commit count,
 ### The seam kept for GitHub
 
 `ReviewEnding` is a Swift protocol with `title`, `isAvailable(review)`, and `perform(review, comments)`. Copy as Markdown and Copy as prompt implement it. Phase 6 adds a host ending. No GitHub type exists in phase 2.
+
+## 12a. Revision: a GitHub-style review, with re-reviews
+
+Decided 2026-11-30 from a clickable mockup. The principle: **follow GitHub's pull request review flow, and its names, wherever a local, single-person review allows.** This section wins over sections 1 to 17 where they differ.
+
+### Layout
+
+- **File list on the left**, in focus-map order, with each file's comment count, open count, and *Viewed* state.
+- **Diff in the rest of the pane**, all files stacked, each in a collapsible section. There is **no right column** and no drawer.
+- **Review summaries** above the first file, as GitHub posts one after each review: one sentence, and counts of comments *fixed*, *still open*, and *new*. Only the latest is expanded. A first review shows only *new*. The card has no input, intent, or suggested verdict. The counts are worked out by GitCraft when the run is stored and do not change afterwards.
+- **Inline comment cards** under their lines. This moves inline cards from phase 5 into phase 2 and replaces the gutter markers and side column.
+- A card has two actions, as on GitHub: **Comment**, which replies in its thread and asks the reviewer, and **Resolve conversation**, which collapses the card. **Unresolve conversation** reopens it.
+- There is no accept, dismiss, or dismissal reason. A comment is *open* or *resolved*. This replaces section 12 *Triage* and the comment statuses of section 4.
+- There is no overall way to ask the reviewer. The only conversations are comment threads.
+- A **+** on a line adds the user's comment. To ask about a line, the user comments and replies in that thread.
+- Low-severity findings start collapsed and do not count toward progress until resolved.
+- Keys: J and K move between comments, R resolves or unresolves.
+
+### Finishing a review
+
+- Every unresolved comment, the agent's or the user's, is **pending** and goes into the copy. Resolved comments are left out.
+- **Finish review** takes an optional summary and one decision: *Comment*, *Approve*, or *Request changes*. It offers Copy as Markdown and Copy as prompt. Nothing is posted anywhere.
+- The decision is saved with the review. It replaces the user-set `ready` phase: *Approve* gives `ready`, *Request changes* gives `changes_requested`.
+- **Viewed** collapses a file and counts toward a progress bar. It clears when that file's diff changes.
+- The agent's suggested verdict is stored but not shown, and never sets the decision.
+
+### Re-reviews
+
+- **There is one view.** A re-review adds its comments to the same diff, next to the earlier ones, as on GitHub. The view is never split by round and has no round switcher.
+- **Re-request review** starts another review run. Follow-up turns are not re-reviews.
+- History is the list of review summaries. Each run's snapshot stays stored.
+- A re-review still reads the whole diff from the merge base. Reviewing only the new commits stays in phase 5.
+- The review prompt carries the open comments, as data, with their ids. For each, the agent reports:
+
+| Report | What changes in the view |
+|---|---|
+| Still present, with its new path and lines | The same card moves to the new place |
+| Fixed | The card is resolved and collapsed, marked *Resolved by reviewer*, with the reason in its thread. **Unresolve conversation** reopens it |
+| Unknown, unplaced, or not reported | The card is marked *Outdated*, in its file with the original code |
+
+- A *Fixed* report is the only way the agent resolves a comment, as GitHub's Copilot review does. It applies to the agent's own comments and the user's. Every other report leaves the comment open.
+- A comment records who resolved it. A comment the user reopened is not resolved automatically again in the same run, and the next review is told that the user reopened it.
+- Comments from the latest run are marked *New*.
+- A new finding that repeats an open comment is dropped and counted.
+- If a comment's file is no longer in the diff, it is listed in an *Outdated* group under the review summaries. No comment is ever dropped.
+- Resolved comments are sent with their threads under "do not raise these again unless new evidence", which replaces the dismissal reasons.
+- **Changes since last review** filters the diff to what changed between the last reviewed head and the current head. It needs both commits. After a rebase, or if the old head is gone, it is disabled with a reason.
+- Exports include every unresolved comment at its current place, whichever run made them. Comments that are *Outdated* are listed and say so. This replaces the head-only default of section 15.
+
+### Data model changes (P4)
+
+- Per run: the one-sentence summary (the prompt asks for one sentence) and the three counts.
+- A finished-review record: the latest run id, the user's decision and summary, and when it was finished.
+- Per comment: status `open` or `resolved` (replacing `suggested`, `accepted`, and `dismissed`), who resolved it, and for each later run its placement (path and lines at that head) and the agent's report. The original anchor is kept.
+- Per file: *Viewed*, keyed by path and a hash of that file's diff.
+- `ReviewSummary`: counts of open and resolved comments. The store needs a search over comment and conversation text.
+
+### Milestone changes
+
+| Milestone | Change |
+|---|---|
+| Before P4 | Extend the model, store, prompt, result schema, parser, and exports built in P1 and P2. Re-check the schema against both agents |
+| P4 | The interface also covers re-reviews, decisions, *Viewed*, counts, and search |
+| P5 | The start sheet shows base, agent, depth, and Context. Model, effort, and focus move under *Options* |
+| P8 | The diff table gains rows of varying height for cards. Start with a spike: measuring card height, resizing, horizontal scrolling, and the other callers of the table |
+| P9 | Conversation is per comment only. Re-request review and the review summaries are added |
+
+### Settled defaults
+
+- *Approve* is allowed while comments are unresolved.
+- A re-review sends open comments in full. Resolved ones are shortened to title, place, who resolved it, and the user's last reply.
+- In narrow windows the file list collapses behind a button.
+- A proposal from the agent to revise or withdraw its own comment appears in that comment's thread, for the user to accept or reject. It still never changes the user's comments, apart from resolving one reported *Fixed*.
 
 ## 13. Privacy and settings
 
