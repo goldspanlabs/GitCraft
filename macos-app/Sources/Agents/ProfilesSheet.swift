@@ -27,13 +27,13 @@ struct ProfilesSheet: View {
             Divider()
             HStack {
                 Spacer()
+                // Escape, not Return: Return saves the secret or name being typed.
                 Button("Done") { dismiss() }
-                    .keyboardShortcut(.defaultAction)
+                    .keyboardShortcut(.cancelAction)
             }
             .padding(12)
         }
         .frame(width: SettingsLayout.width - 40)
-        .onExitCommand { dismiss() }
     }
 }
 

@@ -20,6 +20,8 @@ struct SettingsView: View {
                 .tabItem { Label("Git", systemImage: "arrow.triangle.branch") }
             AgentsSettingsView()
                 .tabItem { Label("Agents", systemImage: "sparkles") }
+                // A container of its own, so the identifier does not replace the controls' ones.
+                .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("agents-settings")
         }
         .preferredColorScheme((AppearancePreference(rawValue: appearanceRaw) ?? .system).colorScheme)

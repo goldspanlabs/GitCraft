@@ -26,6 +26,7 @@ struct AgentRow: View {
             }
             if let detail = probe?.authDetail ?? probe?.problem {
                 Text(detail).font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             modelRow
             Picker("Effort", selection: effortBinding) {
@@ -48,7 +49,9 @@ struct AgentRow: View {
                     .accessibilityIdentifier("agent-test")
             }
             if isTesting { ProgressView("Testing…").controlSize(.small) }
-            if let testResult { Text(testResult).font(.caption) }
+            if let testResult {
+                Text(testResult).font(.caption).frame(maxWidth: .infinity, alignment: .leading)
+            }
         } label: {
             // The identifier is on the label, since on the group it would replace the controls' own.
             HStack {
