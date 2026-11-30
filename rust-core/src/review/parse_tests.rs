@@ -1,0 +1,462 @@
+use serde_json::json;
+
+use super::*;
+
+fn files() -> ReviewedFiles {
+    ReviewedFiles::new([
+        "src/a.rs".to_owned(),
+        "src/b.rs".to_owned(),
+        "big.bin".to_owned(),
+    ])
+    .with_line_counts([("src/a.rs".to_owned(), 50), ("src/b.rs".to_owned(), 10)])
+}
+
+fn finding(path: &str, start: u64, end: u64, severity: &str, title: &str) -> serde_json::Value {
+    json!({
+        "path": path, "line_start": start, "line_end": end, "severity": severity,
+        "category": "correctness", "title": title, "rationale": "Because.",
+        "suggested_patch": null, "confidence": 0.7
+    })
+}
+
+fn answer(findings: Vec<serde_json::Value>) -> String {
+    json!({"summary": "Looks mostly fine.", "intent": {"text": "Add login", "source": "inferred"},
+           "suggested_verdict": "comment", "findings": findings})
+    .to_string()
+}
+
+fn review(findings: Vec<serde_json::Value>) -> ParsedReview {
+    parse_review_result(&answer(findings), &files(), false)
+}
+
+fn comment(id: &str, origin: CommentOrigin) -> Comment {
+    ParsedFinding {
+        path: "src/a.rs".into(),
+        line_start: 1,
+        line_end: 1,
+        severity: Severity::Low,
+        category: "c".into(),
+        title: "t".into(),
+        rationale: String::new(),
+        suggested_patch: None,
+        confidence: None,
+    }
+    .into_comment("run", "0123456789abcdef0123456789abcdef01234567")
+    .tap(|c| {
+        c.id = id.into();
+        c.origin = origin;
+        if origin == CommentOrigin::Human {
+            c.run_id = None;
+        }
+    })
+}
+
+trait Tap: Sized {
+    fn tap(mut self, f: impl FnOnce(&mut Self)) -> Self {
+        f(&mut self);
+        self
+    }
+}
+impl Tap for Comment {}
+
+// ----- reading the JSON -----
+
+#[test]
+fn a_good_answer_is_read_in_full() {
+    let parsed = review(vec![finding("src/a.rs", 3, 5, "high", "Missing check")]);
+    assert_eq!(parsed.findings.len(), 1);
+    let f = &parsed.findings[0];
+    assert_eq!(
+        (f.path.as_str(), f.line_start, f.line_end),
+        ("src/a.rs", 3, 5)
+    );
+    assert_eq!(f.severity, Severity::High);
+    assert_eq!(f.confidence, Some(0.7));
+    assert_eq!(parsed.summary, "Looks mostly fine.");
+    assert_eq!(parsed.suggested_verdict.as_deref(), Some("comment"));
+    assert_eq!(parsed.dropped_items, 0);
+    assert_eq!(parsed.unparsed_text, None);
+}
+
+#[test]
+fn an_answer_in_a_code_fence_or_with_words_around_it_is_still_read() {
+    let body = answer(vec![finding("src/a.rs", 1, 1, "low", "x")]);
+    for text in [
+        format!("```json\n{body}\n```"),
+        format!("```\n{body}\n```"),
+        format!("Here is my review:\n{body}\nHope that helps!"),
+        format!("   {body}   "),
+    ] {
+        let parsed = parse_review_result(&text, &files(), false);
+        assert_eq!(parsed.findings.len(), 1, "{text}");
+    }
+}
+
+#[test]
+fn an_answer_that_is_not_json_is_kept_as_raw_text_and_is_not_an_error() {
+    for text in [
+        "",
+        "I could not review this.",
+        "{not json",
+        "[1,2,3]",
+        "null",
+    ] {
+        let parsed = parse_review_result(text, &files(), false);
+        assert!(parsed.findings.is_empty(), "{text}");
+        assert_eq!(
+            parsed.unparsed_text.as_deref(),
+            Some(text.trim_end()),
+            "{text:?}"
+        );
+        assert!(parsed.summary.contains("could not be read"));
+    }
+}
+
+#[test]
+fn raw_text_has_terminal_escapes_removed_and_is_capped() {
+    let parsed = parse_review_result("\u{1b}[31mred\u{1b}[0m\u{7}", &files(), false);
+    assert_eq!(parsed.unparsed_text.as_deref(), Some("[31mred[0m"));
+    let long = "x".repeat(MAX_RAW_CHARS + 500);
+    let parsed = parse_review_result(&long, &files(), false);
+    assert_eq!(parsed.unparsed_text.unwrap().chars().count(), MAX_RAW_CHARS);
+}
+
+#[test]
+fn an_answer_with_no_findings_key_has_none_and_nothing_dropped() {
+    let parsed = parse_review_result(r#"{"summary":"All good."}"#, &files(), false);
+    assert!(parsed.findings.is_empty());
+    assert_eq!(parsed.dropped_items, 0);
+    assert_eq!(parsed.summary, "All good.");
+}
+
+// ----- dropping bad items -----
+
+#[test]
+fn every_kind_of_bad_finding_is_dropped_and_counted_and_good_ones_survive() {
+    let mut bad_severity = finding("src/a.rs", 1, 1, "catastrophic", "x");
+    bad_severity["severity"] = json!("catastrophic");
+    let mut no_title = finding("src/a.rs", 1, 1, "low", "");
+    no_title["title"] = json!("   ");
+    let mut string_line = finding("src/a.rs", 1, 1, "low", "x");
+    string_line["line_start"] = json!("one");
+    let mut bad_patch = finding("src/a.rs", 1, 1, "low", "x");
+    bad_patch["suggested_patch"] = json!(42);
+    let mut bad_confidence = finding("src/a.rs", 1, 1, "low", "x");
+    bad_confidence["confidence"] = json!("high");
+    let parsed = review(vec![
+        finding("../etc/passwd", 1, 1, "low", "escape"),
+        finding("/etc/passwd", 1, 1, "low", "absolute"),
+        finding("src/unknown.rs", 1, 1, "low", "not in the diff"),
+        finding("src/a.rs", 0, 5, "low", "zero start"),
+        finding("src/a.rs", 9, 3, "low", "backwards"),
+        finding("src/b.rs", 1, 11, "low", "past the end of a 10 line file"),
+        bad_severity,
+        no_title,
+        string_line,
+        bad_patch,
+        bad_confidence,
+        json!("not an object"),
+        json!(null),
+        finding("src/a.rs", 4, 4, "medium", "the only good one"),
+    ]);
+    assert_eq!(parsed.findings.len(), 1);
+    assert_eq!(parsed.findings[0].title, "the only good one");
+    assert_eq!(parsed.dropped_items, 13);
+}
+
+#[test]
+fn a_file_of_unknown_length_does_not_check_the_line() {
+    let parsed = review(vec![finding(
+        "big.bin", 900_000, 900_001, "low", "far down",
+    )]);
+    assert_eq!(parsed.findings.len(), 1);
+}
+
+#[test]
+fn a_comment_on_a_whole_file_needs_both_lines_zero() {
+    let parsed = review(vec![
+        finding("src/a.rs", 0, 0, "info", "whole file"),
+        finding("src/a.rs", 0, 3, "info", "half zero"),
+    ]);
+    assert_eq!(parsed.findings.len(), 1);
+    assert_eq!(parsed.findings[0].title, "whole file");
+}
+
+#[test]
+fn over_long_text_is_dropped_not_cut() {
+    let long_title = "t".repeat(MAX_TITLE_CHARS + 1);
+    let mut long_rationale = finding("src/a.rs", 1, 1, "low", "ok");
+    long_rationale["rationale"] = json!("r".repeat(MAX_RATIONALE_CHARS + 1));
+    let mut long_patch = finding("src/a.rs", 2, 2, "low", "ok2");
+    long_patch["suggested_patch"] = json!("p".repeat(MAX_PATCH_CHARS + 1));
+    let mut at_limit = finding("src/a.rs", 3, 3, "low", &"t".repeat(MAX_TITLE_CHARS));
+    at_limit["rationale"] = json!("r".repeat(MAX_RATIONALE_CHARS));
+    let parsed = review(vec![
+        finding("src/a.rs", 1, 1, "low", &long_title),
+        long_rationale,
+        long_patch,
+        at_limit,
+    ]);
+    assert_eq!(parsed.findings.len(), 1);
+    assert_eq!(parsed.dropped_items, 3);
+}
+
+#[test]
+fn control_characters_are_removed_from_every_text_but_line_breaks_and_tabs_stay() {
+    let mut item = finding("src/a.rs", 1, 1, "low", "Title\u{1b}[31m with escape");
+    item["rationale"] = json!("Line one\nLine\ttwo\u{7}\u{0}");
+    item["suggested_patch"] = json!("+fixed\u{1b}[0m\n");
+    let parsed = review(vec![item]);
+    let f = &parsed.findings[0];
+    assert_eq!(f.title, "Title[31m with escape");
+    assert_eq!(f.rationale, "Line one\nLine\ttwo");
+    assert_eq!(f.suggested_patch.as_deref(), Some("+fixed[0m\n"));
+}
+
+#[test]
+fn confidence_is_clamped_and_severity_is_case_insensitive() {
+    let mut item = finding("src/a.rs", 1, 1, "HIGH", "x");
+    item["confidence"] = json!(7);
+    let parsed = review(vec![item]);
+    assert_eq!(parsed.findings[0].severity, Severity::High);
+    assert_eq!(parsed.findings[0].confidence, Some(1.0));
+}
+
+#[test]
+fn line_numbers_written_as_whole_floats_are_accepted() {
+    let mut item = finding("src/a.rs", 1, 1, "low", "x");
+    item["line_start"] = json!(2.0);
+    item["line_end"] = json!(3.0);
+    let parsed = review(vec![item]);
+    assert_eq!(
+        (parsed.findings[0].line_start, parsed.findings[0].line_end),
+        (2, 3)
+    );
+    let mut half = finding("src/a.rs", 1, 1, "low", "y");
+    half["line_start"] = json!(2.5);
+    assert!(review(vec![half]).findings.is_empty());
+}
+
+// ----- duplicates and the cap -----
+
+#[test]
+fn duplicates_keep_the_higher_severity() {
+    let parsed = review(vec![
+        finding("src/a.rs", 3, 6, "low", "Null  check missing"),
+        finding("src/a.rs", 5, 9, "high", "null check MISSING"),
+        finding("src/a.rs", 30, 31, "low", "Null check missing"), // not overlapping: kept
+        finding("src/b.rs", 3, 6, "low", "Null check missing"),   // another file: kept
+    ]);
+    assert_eq!(parsed.findings.len(), 3);
+    assert_eq!(parsed.dropped_items, 1);
+    let first = parsed.findings.iter().find(|f| f.line_start == 5).unwrap();
+    assert_eq!(first.severity, Severity::High);
+    assert!(parsed
+        .findings
+        .iter()
+        .all(|f| !(f.line_start == 3 && f.path == "src/a.rs")));
+}
+
+#[test]
+fn only_the_best_thirty_are_kept_and_the_rest_are_counted_apart() {
+    let mut items = Vec::new();
+    for n in 1..=45u64 {
+        let severity = if n <= 5 { "high" } else { "low" };
+        // Different titles and lines so none are duplicates.
+        items.push(finding("src/a.rs", n, n, severity, &format!("Problem {n}")));
+    }
+    let parsed = review(items);
+    assert_eq!(parsed.findings.len(), MAX_FINDINGS);
+    assert_eq!(parsed.dropped_for_cap, 15);
+    assert_eq!(parsed.dropped_items, 0);
+    assert!(parsed.findings[..5]
+        .iter()
+        .all(|f| f.severity == Severity::High));
+}
+
+#[test]
+fn an_absurd_number_of_items_is_not_all_examined() {
+    let items: Vec<_> = (0..(MAX_ITEMS_CONSIDERED + 10)).map(|_| json!(1)).collect();
+    let parsed = review(items);
+    assert_eq!(parsed.dropped_items as usize, MAX_ITEMS_CONSIDERED + 10);
+}
+
+// ----- intent and verdict -----
+
+#[test]
+fn the_intent_is_the_users_only_when_the_user_gave_context() {
+    let text = json!({"intent": {"text": "Make login faster", "source": "user"}}).to_string();
+    let with = parse_review_result(&text, &files(), true);
+    assert_eq!(with.intent.unwrap().source, IntentSource::User);
+    let without = parse_review_result(&text, &files(), false);
+    assert_eq!(without.intent.unwrap().source, IntentSource::Inferred);
+    let inferred = json!({"intent": {"text": "x", "source": "inferred"}}).to_string();
+    assert_eq!(
+        parse_review_result(&inferred, &files(), true)
+            .intent
+            .unwrap()
+            .source,
+        IntentSource::Inferred
+    );
+}
+
+#[test]
+fn an_unreadable_intent_or_verdict_is_left_out() {
+    let text = json!({"intent": {"text": "  "}, "suggested_verdict": "merge it now"}).to_string();
+    let parsed = parse_review_result(&text, &files(), true);
+    assert_eq!(parsed.intent, None);
+    assert_eq!(parsed.suggested_verdict, None);
+    let text = json!({"intent": {"text": "x".repeat(MAX_SUMMARY_CHARS + 1)}}).to_string();
+    assert_eq!(parse_review_result(&text, &files(), true).intent, None);
+    let text = json!({"suggested_verdict": " Request_Changes "}).to_string();
+    assert_eq!(
+        parse_review_result(&text, &files(), true)
+            .suggested_verdict
+            .as_deref(),
+        Some("request_changes")
+    );
+}
+
+#[test]
+fn a_finding_becomes_a_suggested_agent_comment_for_the_store() {
+    let parsed = review(vec![finding("src/a.rs", 3, 5, "high", "Missing check")]);
+    let oid = "0123456789abcdef0123456789abcdef01234567";
+    let comment = parsed.findings[0].clone().into_comment("run1", oid);
+    assert_eq!(comment.origin, CommentOrigin::Agent);
+    assert_eq!(comment.status, CommentStatus::Suggested);
+    assert_eq!(comment.run_id.as_deref(), Some("run1"));
+    assert_eq!(comment.commit_oid, oid);
+    assert!(comment.edited_body.is_none() && comment.dismissal_reason.is_none());
+}
+
+// ----- follow-up turns -----
+
+fn follow_up(proposals: Vec<serde_json::Value>) -> ParsedFollowUp {
+    let text = json!({"answer": "Fixed my note.", "proposals": proposals}).to_string();
+    let comments = [
+        comment("c1", CommentOrigin::Agent),
+        comment("mine", CommentOrigin::Human),
+    ];
+    parse_follow_up_result(&text, &files(), &comments)
+}
+
+#[test]
+fn a_follow_up_with_valid_proposals_of_each_kind() {
+    let parsed = follow_up(vec![
+        json!({"kind": "revise", "target_comment_id": "c1", "new_title": "Better title", "new_severity": "high"}),
+        json!({"kind": "withdraw", "target_comment_id": "c1"}),
+        json!({"kind": "add", "new_comment": finding("src/a.rs", 2, 2, "low", "A new point")}),
+    ]);
+    assert_eq!(parsed.answer, "Fixed my note.");
+    assert_eq!(parsed.proposals.len(), 3);
+    assert_eq!(parsed.dropped_items, 0);
+    assert_eq!(parsed.proposals[0].new_severity, Some(Severity::High));
+    assert_eq!(parsed.proposals[1].kind, ProposalKind::Withdraw);
+    assert_eq!(
+        parsed.proposals[2].new_comment.as_ref().unwrap().title,
+        "A new point"
+    );
+}
+
+#[test]
+fn a_proposal_about_a_comment_the_user_wrote_or_one_that_does_not_exist_is_dropped() {
+    let parsed = follow_up(vec![
+        json!({"kind": "revise", "target_comment_id": "mine", "new_title": "x"}),
+        json!({"kind": "withdraw", "target_comment_id": "mine"}),
+        json!({"kind": "revise", "target_comment_id": "ghost", "new_title": "x"}),
+        json!({"kind": "revise", "target_comment_id": "c1"}),
+        json!({"kind": "revise", "target_comment_id": "c1", "new_title": ""}),
+        json!({"kind": "revise", "target_comment_id": "c1", "new_severity": "dire"}),
+        json!({"kind": "delete_everything", "target_comment_id": "c1"}),
+        json!({"kind": "add"}),
+        json!({"kind": "add", "new_comment": finding("nope.rs", 1, 1, "low", "x")}),
+        json!("junk"),
+    ]);
+    assert!(parsed.proposals.is_empty());
+    assert_eq!(parsed.dropped_items, 10);
+}
+
+#[test]
+fn a_follow_up_answered_in_plain_words_is_still_an_answer() {
+    let parsed = parse_follow_up_result("It is intentional, so no change.\u{1b}[0m", &files(), &[]);
+    assert_eq!(parsed.answer, "It is intentional, so no change.[0m");
+    assert!(parsed.proposals.is_empty());
+}
+
+#[test]
+fn a_proposal_becomes_a_pending_store_proposal_and_an_added_comment_belongs_to_the_run() {
+    let parsed = follow_up(vec![
+        json!({"kind": "add", "new_comment": finding("src/a.rs", 2, 2, "low", "A new point")}),
+    ]);
+    let oid = "0123456789abcdef0123456789abcdef01234567";
+    let proposal = parsed.proposals[0].clone().into_proposal("run9", oid);
+    assert_eq!(proposal.state, ProposalState::Pending);
+    assert_eq!(proposal.run_id, "run9");
+    let added = proposal.new_comment.unwrap();
+    assert_eq!(added.run_id.as_deref(), Some("run9"));
+    assert_eq!(added.origin, CommentOrigin::Agent);
+    assert_eq!(added.status, CommentStatus::Suggested);
+}
+
+#[test]
+fn follow_up_proposals_are_capped_like_findings() {
+    let many: Vec<_> = (0..(MAX_PROPOSALS + 12))
+        .map(|n| {
+            json!({"kind": "add", "new_comment": finding("src/a.rs", 1 + n as u64 % 40, 1 + n as u64 % 40, "low", &format!("Point {n}"))})
+        })
+        .collect();
+    let parsed = follow_up(many);
+    assert_eq!(parsed.proposals.len(), MAX_PROPOSALS);
+    assert_eq!(parsed.dropped_items, 12);
+}
+
+#[test]
+fn a_finding_must_carry_a_string_rationale() {
+    let mut missing = finding("src/a.rs", 1, 1, "low", "no rationale");
+    missing.as_object_mut().unwrap().remove("rationale");
+    let mut number = finding("src/a.rs", 2, 2, "low", "numeric rationale");
+    number["rationale"] = json!(42);
+    let mut null = finding("src/a.rs", 3, 3, "low", "null rationale");
+    null["rationale"] = json!(null);
+    let mut empty = finding("src/a.rs", 4, 4, "low", "empty rationale is fine");
+    empty["rationale"] = json!("");
+    let parsed = review(vec![missing, number, null, empty]);
+    assert_eq!(parsed.findings.len(), 1);
+    assert_eq!(parsed.findings[0].title, "empty rationale is fine");
+    assert_eq!(parsed.dropped_items, 3);
+
+    // An added comment in a follow-up is held to the same rule.
+    let mut bad = finding("src/a.rs", 1, 1, "low", "x");
+    bad["rationale"] = json!(7);
+    let parsed = follow_up(vec![json!({"kind": "add", "new_comment": bad})]);
+    assert!(parsed.proposals.is_empty());
+    assert_eq!(parsed.dropped_items, 1);
+}
+
+#[test]
+fn a_better_finding_replaces_every_repeat_it_overlaps_not_only_the_first() {
+    // Low 1-3 and low 5-7 do not overlap each other, but high 2-6 overlaps both. Same file and
+    // title, so the high one is the only one left.
+    let parsed = review(vec![
+        finding("src/a.rs", 1, 3, "low", "Missing check"),
+        finding("src/a.rs", 5, 7, "low", "Missing check"),
+        finding("src/a.rs", 2, 6, "high", "missing  CHECK"),
+    ]);
+    assert_eq!(parsed.findings.len(), 1);
+    assert_eq!(parsed.findings[0].severity, Severity::High);
+    assert_eq!(
+        (parsed.findings[0].line_start, parsed.findings[0].line_end),
+        (2, 6)
+    );
+    assert_eq!(parsed.dropped_items, 2);
+}
+
+#[test]
+fn repeats_of_equal_rank_keep_the_one_given_first() {
+    let parsed = review(vec![
+        finding("src/a.rs", 1, 4, "medium", "Same point"),
+        finding("src/a.rs", 3, 6, "medium", "Same point"),
+    ]);
+    assert_eq!(parsed.findings.len(), 1);
+    assert_eq!(parsed.findings[0].line_start, 1);
+}

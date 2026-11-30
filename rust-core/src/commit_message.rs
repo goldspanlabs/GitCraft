@@ -42,17 +42,17 @@ const SECRET_DIRS: [&str; 6] = [".ssh", ".aws", ".gnupg", ".env", "secrets", "cr
 /// A file like `.env.example` is meant to be committed, and holds no secrets.
 const TEMPLATE_SUFFIXES: [&str; 4] = [".example", ".sample", ".template", ".dist"];
 
-struct StagedFile {
-    path: String,
-    added: u32,
-    deleted: u32,
-    binary: bool,
+pub(crate) struct StagedFile {
+    pub(crate) path: String,
+    pub(crate) added: u32,
+    pub(crate) deleted: u32,
+    pub(crate) binary: bool,
 }
 
 /// Whether `path` looks like it holds a secret. Every folder in the path counts, not only the
 /// file's own name, so `credentials/service.json` and `.ssh/config.sample` are left out. Only
 /// the file's own name can be a template such as `.env.example`.
-fn secret_reason(path: &str) -> bool {
+pub(crate) fn secret_reason(path: &str) -> bool {
     let mut components: Vec<String> = path.split('/').map(str::to_ascii_lowercase).collect();
     let name = components.pop().unwrap_or_default();
     if components
@@ -78,7 +78,7 @@ fn secret_reason(path: &str) -> bool {
 }
 
 /// Why a staged file is left out, before the generated-file attribute is looked at.
-fn exclusion_reason(file: &StagedFile) -> Option<&'static str> {
+pub(crate) fn exclusion_reason(file: &StagedFile) -> Option<&'static str> {
     if secret_reason(&file.path) {
         return Some("looks like a secret");
     }
@@ -103,7 +103,7 @@ fn exclusion_reason(file: &StagedFile) -> Option<&'static str> {
 
 /// The staged files with their line counts. A name that is not valid text is returned apart,
 /// because it cannot be given back to git as an argument.
-fn parse_numstat(bytes: &[u8]) -> (Vec<StagedFile>, Vec<(String, u32, u32)>) {
+pub(crate) fn parse_numstat(bytes: &[u8]) -> (Vec<StagedFile>, Vec<(String, u32, u32)>) {
     let mut files = Vec::new();
     let mut unreadable = Vec::new();
     for record in bytes.split(|&b| b == 0).filter(|r| !r.is_empty()) {
@@ -141,25 +141,30 @@ fn parse_numstat(bytes: &[u8]) -> (Vec<StagedFile>, Vec<(String, u32, u32)>) {
 }
 
 /// Paths that a `.gitattributes` file marks as generated.
-fn generated_by_attribute(repo: &std::path::Path, paths: &[&str]) -> Vec<String> {
+pub(crate) fn generated_by_attribute(
+    repo: &std::path::Path,
+    source: &DiffSource<'_>,
+    paths: &[&str],
+) -> Vec<String> {
     if paths.is_empty() {
         return Vec::new();
     }
     let input: Vec<u8> = paths.iter().flat_map(|p| p.bytes().chain([0])).collect();
-    let Ok(output) = git_cli::run_with_env(
-        repo,
-        // `--cached` reads the attributes as staged, so an edit to `.gitattributes` that is not
-        // staged cannot change what is left out.
-        &[
-            "check-attr",
-            "--cached",
-            "-z",
-            "--stdin",
-            "linguist-generated",
-        ],
-        &[],
-        Some(input),
-    ) else {
+    // Staged changes read the attributes as staged, so an edit to `.gitattributes` that is not
+    // staged cannot change what is left out. A range reads them from the commit being
+    // reviewed, never from the checkout. `--source` needs git 2.40; on an older git the
+    // command fails and nothing is marked as generated, so only the path rules apply.
+    let source_arg;
+    let mut args = vec!["check-attr"];
+    match source {
+        DiffSource::Staged => args.push("--cached"),
+        DiffSource::Range { to, .. } => {
+            source_arg = format!("--source={to}");
+            args.push(&source_arg);
+        }
+    }
+    args.extend(["-z", "--stdin", "linguist-generated"]);
+    let Ok(output) = git_cli::run_with_env(repo, &args, &[], Some(input)) else {
         return Vec::new();
     };
     let fields: Vec<&str> = output.split('\0').collect();
@@ -171,7 +176,7 @@ fn generated_by_attribute(repo: &std::path::Path, paths: &[&str]) -> Vec<String>
 }
 
 /// The sections of a patch, one per file, each starting at a `diff --git` line.
-fn split_sections(patch: &str) -> Vec<String> {
+pub(crate) fn split_sections(patch: &str) -> Vec<String> {
     let mut sections: Vec<String> = Vec::new();
     for line in patch.split_inclusive('\n') {
         if line.starts_with("diff --git ") || sections.is_empty() {
@@ -186,11 +191,20 @@ fn split_sections(patch: &str) -> Vec<String> {
 }
 
 /// The first `max_chars` characters of `text`.
-fn first_chars(text: &str, max_chars: usize) -> &str {
+pub(crate) fn first_chars(text: &str, max_chars: usize) -> &str {
     match text.char_indices().nth(max_chars) {
         Some((end, _)) => &text[..end],
         None => text,
     }
+}
+
+/// Which changes a patch is read from.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DiffSource<'a> {
+    /// What is staged now.
+    Staged,
+    /// The changes from `from` to `to`, both full commit ids.
+    Range { from: &'a str, to: &'a str },
 }
 
 /// What reading one file's patch gave.
@@ -239,7 +253,7 @@ fn git_quoted(name: &str) -> String {
 /// `config` was a file and is now a folder holding `.env`, a diff of `config` also holds the
 /// patch of `config/.env`, and that section is not taken. A file that became a symbolic link
 /// (or the reverse) has two sections, a deletion and a creation, and both are taken.
-fn section_for(text: &str, path: &str) -> Option<String> {
+pub(crate) fn section_for(text: &str, path: &str) -> Option<String> {
     let header = format!(
         "diff --git {} {}\n",
         git_quoted(&format!("a/{path}")),
@@ -254,7 +268,7 @@ fn section_for(text: &str, path: &str) -> Option<String> {
 
 /// Reads a guidance file as text. A symbolic link is not followed, since it could point at a
 /// file with secrets, and only a regular file is read, and only its start.
-fn read_guidance(path: &std::path::Path) -> Option<String> {
+pub(crate) fn read_guidance(path: &std::path::Path) -> Option<String> {
     use std::{io::Read, os::unix::fs::OpenOptionsExt};
     let file = fs::OpenOptions::new()
         .read(true)
@@ -276,12 +290,13 @@ impl RepoSession {
     /// any one read is kept in memory.
     fn read_patches(
         &self,
+        source: &DiffSource<'_>,
         batch: &[&StagedFile],
         budget: usize,
     ) -> Result<Vec<PatchRead>, GitCraftError> {
         let batch_cap = budget.saturating_mul(4).clamp(256 * 1024, 8 * 1024 * 1024);
         let (text, truncated) =
-            self.capped_diff(batch.iter().map(|f| f.path.as_str()), batch_cap)?;
+            self.capped_diff(source, batch.iter().map(|f| f.path.as_str()), batch_cap)?;
         if !truncated {
             return Ok(batch
                 .iter()
@@ -294,7 +309,8 @@ impl RepoSession {
         batch
             .iter()
             .map(|file| {
-                let (text, truncated) = self.capped_diff([file.path.as_str()], budget + 1)?;
+                let (text, truncated) =
+                    self.capped_diff(source, [file.path.as_str()], budget + 1)?;
                 Ok(if truncated {
                     PatchRead::TooBig
                 } else {
@@ -307,14 +323,18 @@ impl RepoSession {
     /// The staged diff of `paths`, matched literally, with at most `cap` bytes kept.
     fn capped_diff<'a>(
         &self,
+        source: &DiffSource<'a>,
         paths: impl IntoIterator<Item = &'a str>,
         cap: usize,
     ) -> Result<(String, bool), GitCraftError> {
         // Paths are matched exactly: a file named `*.rs` or `:(top)x` must not select
         // other files, including ones that were left out.
-        let mut args: Vec<&str> = vec![
-            "diff",
-            "--cached",
+        let mut args: Vec<&str> = vec!["diff"];
+        match source {
+            DiffSource::Staged => args.push("--cached"),
+            DiffSource::Range { from, to } => args.extend([*from, *to]),
+        }
+        args.extend([
             "--no-color",
             "--no-ext-diff",
             // A configured text converter could put other content in a file's patch.
@@ -326,7 +346,7 @@ impl RepoSession {
             "--dst-prefix=b/",
             "-U3",
             "--",
-        ];
+        ]);
         args.extend(paths);
         let (bytes, truncated) = git_cli::run_capped(
             &self.path,
@@ -399,7 +419,7 @@ impl RepoSession {
             }
         }
         let names: Vec<&str> = candidates.iter().map(|f| f.path.as_str()).collect();
-        let generated = generated_by_attribute(&self.path, &names);
+        let generated = generated_by_attribute(&self.path, &DiffSource::Staged, &names);
         candidates.retain(|file| {
             if generated.contains(&file.path) {
                 excluded.push(format!("{} (marked as generated)", file.path));
@@ -412,59 +432,13 @@ impl RepoSession {
         // Smallest first, by lines changed, then by name. Files are taken whole or not at all
         // until the budget is used up.
         let budget = options.max_patch_bytes as usize;
-        let mut ordered: Vec<&StagedFile> = candidates.clone();
-        ordered.sort_by(|a, b| {
-            (a.added + a.deleted, a.path.as_bytes()).cmp(&(b.added + b.deleted, b.path.as_bytes()))
-        });
-        let mut patch = String::new();
-        let mut truncated = false;
-        let mut too_big = |path: &str, excluded: &mut Vec<String>| {
-            truncated = true;
-            excluded.push(format!("{path} (over the size limit)"));
-        };
-        let mut batch: Vec<&StagedFile> = Vec::new();
-        let mut batch_bytes = 0;
-        let mut batches: Vec<Vec<&StagedFile>> = Vec::new();
-        for file in ordered {
-            // A changed line takes at least two bytes of patch, so this file cannot fit and
-            // need not be read at all.
-            if (file.added as usize + file.deleted as usize).saturating_mul(2) > budget {
-                too_big(&file.path, &mut excluded);
-                continue;
-            }
-            if !batch.is_empty()
-                && (batch.len() >= BATCH_MAX_PATHS
-                    || batch_bytes + file.path.len() > BATCH_MAX_ARG_BYTES)
-            {
-                batches.push(std::mem::take(&mut batch));
-                batch_bytes = 0;
-            }
-            batch_bytes += file.path.len() + 1;
-            batch.push(file);
-        }
-        if !batch.is_empty() {
-            batches.push(batch);
-        }
-        for batch in batches {
-            if patch.len() >= budget {
-                // Nothing more can fit, so the rest is not read.
-                for file in &batch {
-                    too_big(&file.path, &mut excluded);
-                }
-                continue;
-            }
-            for (file, read) in batch.iter().zip(self.read_patches(&batch, budget)?) {
-                match read {
-                    PatchRead::Section(section) if patch.len() + section.len() <= budget => {
-                        patch.push_str(&section);
-                    }
-                    PatchRead::Section(_) | PatchRead::TooBig => too_big(&file.path, &mut excluded),
-                    PatchRead::Unmatched => {
-                        excluded.push(format!("{} (could not be matched in the diff)", file.path));
-                    }
-                }
-            }
-        }
+        let (patch, truncated) = self.fill_patch_budget(
+            &DiffSource::Staged,
+            &candidates,
+            budget,
+            None,
+            &mut excluded,
+        )?;
 
         let branch =
             match git_cli::run_status(&self.path, &["symbolic-ref", "--short", "-q", "HEAD"]) {
@@ -500,6 +474,79 @@ impl RepoSession {
             recent_subjects,
             guidance,
         })
+    }
+}
+
+impl RepoSession {
+    /// Reads the patches of `candidates`, smallest first, each whole or not at all, until
+    /// `budget` bytes are used. A file whose patch is larger than `per_file_cap` is left out too.
+    /// Each file left out is added to `excluded` with the reason. Returns the patch text and
+    /// whether any file was left out for size.
+    pub(crate) fn fill_patch_budget(
+        &self,
+        source: &DiffSource<'_>,
+        candidates: &[&StagedFile],
+        budget: usize,
+        per_file_cap: Option<usize>,
+        excluded: &mut Vec<String>,
+    ) -> Result<(String, bool), GitCraftError> {
+        let mut ordered: Vec<&StagedFile> = candidates.to_vec();
+        ordered.sort_by(|a, b| {
+            (a.added + a.deleted, a.path.as_bytes()).cmp(&(b.added + b.deleted, b.path.as_bytes()))
+        });
+        let mut patch = String::new();
+        let mut truncated = false;
+        let mut too_big = |path: &str, excluded: &mut Vec<String>| {
+            truncated = true;
+            excluded.push(format!("{path} (over the size limit)"));
+        };
+        let mut batch: Vec<&StagedFile> = Vec::new();
+        let mut batch_bytes = 0;
+        let mut batches: Vec<Vec<&StagedFile>> = Vec::new();
+        for file in ordered {
+            // A changed line takes at least two bytes of patch, so this file cannot fit and
+            // need not be read at all.
+            if (file.added as usize + file.deleted as usize).saturating_mul(2) > budget {
+                too_big(&file.path, excluded);
+                continue;
+            }
+            if !batch.is_empty()
+                && (batch.len() >= BATCH_MAX_PATHS
+                    || batch_bytes + file.path.len() > BATCH_MAX_ARG_BYTES)
+            {
+                batches.push(std::mem::take(&mut batch));
+                batch_bytes = 0;
+            }
+            batch_bytes += file.path.len() + 1;
+            batch.push(file);
+        }
+        if !batch.is_empty() {
+            batches.push(batch);
+        }
+        for batch in batches {
+            if patch.len() >= budget {
+                // Nothing more can fit, so the rest is not read.
+                for file in &batch {
+                    too_big(&file.path, excluded);
+                }
+                continue;
+            }
+            for (file, read) in batch.iter().zip(self.read_patches(source, &batch, budget)?) {
+                match read {
+                    PatchRead::Section(section)
+                        if patch.len() + section.len() <= budget
+                            && per_file_cap.is_none_or(|cap| section.len() <= cap) =>
+                    {
+                        patch.push_str(&section);
+                    }
+                    PatchRead::Section(_) | PatchRead::TooBig => too_big(&file.path, excluded),
+                    PatchRead::Unmatched => {
+                        excluded.push(format!("{} (could not be matched in the diff)", file.path));
+                    }
+                }
+            }
+        }
+        Ok((patch, truncated))
     }
 }
 
