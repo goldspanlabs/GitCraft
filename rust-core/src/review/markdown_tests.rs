@@ -225,56 +225,100 @@ fn earlier(mut c: Comment) -> Comment {
 }
 
 #[test]
-fn the_default_export_includes_only_comments_made_against_the_head_it_names() {
+fn every_unresolved_comment_is_exported_and_outdated_ones_say_so() {
     let d = detail(vec![
         comment("now", "a.rs", 1, 1, CommentStatus::Open),
-        earlier(comment("old1", "a.rs", 2, 2, CommentStatus::Open)),
-        earlier(comment("old2", "gone.rs", 3, 3, CommentStatus::Open)),
-        earlier(comment("olddone", "a.rs", 4, 4, CommentStatus::Resolved)),
+        earlier(comment("old", "a.rs", 3, 3, CommentStatus::Open)),
+        comment("done", "a.rs", 5, 5, CommentStatus::Resolved),
     ]);
-    let md = review_as_markdown(&d, Selection::Open);
-    assert!(md.contains("Title now") && !md.contains("Title old"));
-    assert!(md.contains("1 comment\n"));
-    assert!(md.contains("_2 open comments made against earlier commits are not included._"));
-    let prompt = review_as_prompt(&d, Selection::Open);
-    assert!(prompt.contains("Title now") && !prompt.contains("Title old"));
-    assert!(prompt.contains("2 open comments made against earlier commits are not included."));
-
-    // One earlier comment says "is", and there is no note when nothing was left out.
-    let one = detail(vec![earlier(comment(
-        "old",
-        "a.rs",
-        1,
-        1,
-        CommentStatus::Open,
-    ))]);
-    assert!(review_as_markdown(&one, Selection::Open)
-        .contains("_1 open comment made against earlier commits is not included._"));
-    let none = detail(vec![comment("now", "a.rs", 1, 1, CommentStatus::Open)]);
-    assert!(!review_as_markdown(&none, Selection::Open).contains("earlier commits"));
+    let note = "outdated, made against commit `9999999`, so its lines may have moved";
+    for out in [
+        review_as_markdown(&d, Selection::Open),
+        review_as_prompt(&d, Selection::Open),
+    ] {
+        assert!(
+            out.contains("Title now") && out.contains("Title old"),
+            "{out}"
+        );
+        assert_eq!(out.matches(note).count(), 1, "{out}");
+        assert!(!out.contains("Title done") && !out.contains("PRIVATE CONVERSATION"));
+    }
+    assert!(review_as_markdown(&d, Selection::Open).contains("2 comments\n"));
 }
 
 #[test]
-fn an_earlier_comment_that_is_picked_says_which_commit_it_was_made_against() {
-    let d = detail(vec![
-        comment("now", "a.rs", 1, 1, CommentStatus::Open),
-        earlier(comment("old", "a.rs", 2, 2, CommentStatus::Open)),
-    ]);
-    let ids = ["now".to_owned(), "old".to_owned()];
-    let md = review_as_markdown(&d, Selection::Ids(&ids));
-    assert!(md.contains("Title old"));
-    assert_eq!(
-        md.matches("made against an earlier commit, `9999999`, so its lines may have moved")
-            .count(),
-        1
+fn a_comment_that_moved_is_exported_at_its_new_place() {
+    let mut moved = earlier(comment("m", "a.rs", 3, 3, CommentStatus::Open));
+    moved.checks.push(CommentCheck {
+        run_id: "run".into(),
+        head_oid: HEAD.into(),
+        report: Report::StillPresent,
+        anchor: Some(Anchor {
+            path: "b.rs".into(),
+            line_start: 40,
+            line_end: 41,
+        }),
+        reason: String::new(),
+    });
+    let d = detail(vec![moved]);
+    let md = review_as_markdown(&d, Selection::Open);
+    assert!(
+        md.contains("## `b.rs`") && md.contains("`b.rs:40-41`"),
+        "{md}"
     );
-    let all = review_as_prompt(&d, Selection::All);
-    assert_eq!(
-        all.matches("(This comment was made against an earlier commit, `9999999`")
-            .count(),
-        1
+    assert!(!md.contains("outdated"));
+    assert!(review_as_prompt(&d, Selection::Open).contains("1. `b.rs:40-41` (High)"));
+}
+
+fn reviewed(id: &str) -> ReviewRun {
+    ReviewRun {
+        id: id.into(),
+        review_id: "r".into(),
+        kind: RunKind::Review,
+        supervisor_run_id: None,
+        head_oid: HEAD.into(),
+        base_oid: "b".repeat(40),
+        merge_base_oid: "c".repeat(40),
+        state: RunOutcome::Succeeded,
+        started_at_ms: None,
+        finished_at_ms: None,
+        model_used: None,
+        input_tokens: None,
+        output_tokens: None,
+        error: None,
+        dropped_items: 0,
+        summary: None,
+        suggested_verdict: None,
+        counts: None,
+    }
+}
+
+#[test]
+fn the_decision_and_summary_of_the_current_review_are_included() {
+    let mut d = detail(vec![]);
+    d.runs = vec![reviewed("run")];
+    d.review.finished = vec![FinishedReview {
+        run_id: "run".into(),
+        decision: Decision::RequestChanges,
+        summary: "Please fix ``` this".into(),
+        finished_at_ms: 0,
+    }];
+    let md = review_as_markdown(&d, Selection::Open);
+    assert!(
+        md.contains("Decision: Request changes") && md.contains("> Please fix ``` this"),
+        "{md}"
     );
-    assert!(!all.contains("not included"));
+    let prompt = review_as_prompt(&d, Selection::Open);
+    assert!(prompt.contains("> Please fix ``` this") && !prompt.contains("Decision:"));
+
+    // A newer review makes the decision stop counting.
+    d.runs.push(reviewed("newer"));
+    for out in [
+        review_as_markdown(&d, Selection::Open),
+        review_as_prompt(&d, Selection::Open),
+    ] {
+        assert!(!out.contains("Please fix") && !out.contains("Decision:"));
+    }
 }
 
 #[test]

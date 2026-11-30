@@ -4,7 +4,7 @@
 //! message, or the author's coding agent. Comment text is untrusted, so it is quoted, and a code fence is always longer
 //! than any run of backticks inside what it holds, so one comment cannot break the rest.
 
-use super::model::{Comment, CommentStatus, ReviewDetail};
+use super::model::{Anchor, Comment, CommentStatus, Decision, FinishedReview, ReviewDetail};
 
 /// Which comments to include.
 #[derive(Clone, Copy, Debug)]
@@ -17,62 +17,75 @@ pub enum Selection<'a> {
     All,
 }
 
-/// The comments to export, and how many accepted ones were left out for belonging to an
-/// earlier commit.
-struct Chosen<'a> {
-    comments: Vec<&'a Comment>,
-    earlier_left_out: usize,
+/// A comment and where the export says it is.
+struct Placed<'a> {
+    comment: &'a Comment,
+    at: Anchor,
+    /// It has no known place at the head the export names, so `at` is where it was made.
+    outdated: bool,
 }
 
-/// Both exports name the review's current head. By default only comments made against that
-/// head are included, since the path and lines of an older one may have moved or gone. A
-/// comment picked by id, or an export of everything, may include older ones, and each of those
-/// says which commit it was made against.
-fn selected<'a>(detail: &'a ReviewDetail, selection: Selection<'_>) -> Chosen<'a> {
+/// Both exports name the review's current head. A comment with no known place there keeps its
+/// original one and says which commit that was.
+fn selected<'a>(detail: &'a ReviewDetail, selection: Selection<'_>) -> Vec<Placed<'a>> {
     let head = detail.review.head_oid.as_str();
-    let mut earlier_left_out = 0;
-    let mut comments: Vec<&Comment> = detail
+    let mut placed: Vec<Placed<'a>> = detail
         .comments
         .iter()
         .filter(|c| match selection {
-            Selection::Open => {
-                let open = c.status == CommentStatus::Open;
-                if open && c.commit_oid != head {
-                    earlier_left_out += 1;
-                }
-                open && c.commit_oid == head
-            }
+            Selection::Open => c.status == CommentStatus::Open,
             Selection::Ids(ids) => ids.contains(&c.id),
             Selection::All => true,
         })
+        .map(|comment| {
+            let current = comment.anchor_at(head);
+            Placed {
+                comment,
+                outdated: current.is_none(),
+                at: current.unwrap_or_else(|| Anchor {
+                    path: comment.path.clone(),
+                    line_start: comment.line_start,
+                    line_end: comment.line_end,
+                }),
+            }
+        })
         .collect();
-    comments.sort_by(|a, b| {
-        (&a.path, a.line_start, a.line_end, &a.id).cmp(&(&b.path, b.line_start, b.line_end, &b.id))
+    placed.sort_by(|a, b| {
+        (&a.at.path, a.at.line_start, a.at.line_end, &a.comment.id).cmp(&(
+            &b.at.path,
+            b.at.line_start,
+            b.at.line_end,
+            &b.comment.id,
+        ))
     });
-    Chosen {
-        comments,
-        earlier_left_out,
+    placed
+}
+
+fn outdated_note(placed: &Placed<'_>) -> Option<String> {
+    placed.outdated.then(|| {
+        format!(
+            "outdated, made against commit {}, so its lines may have moved",
+            inline_code(short(&placed.comment.commit_oid))
+        )
+    })
+}
+
+/// How the user finished the review the export describes, if they have. An older decision,
+/// about an earlier review, is not repeated.
+fn finished(detail: &ReviewDetail) -> Option<&FinishedReview> {
+    if detail.runs.is_empty() {
+        detail.review.finished.last()
+    } else {
+        detail.review.current_decision(&detail.runs)
     }
 }
 
-/// A note for a comment made against a commit other than the head the export names.
-fn earlier_commit_note(comment: &Comment, head: &str) -> Option<String> {
-    (comment.commit_oid != head).then(|| {
-        format!(
-            "made against an earlier commit, {}, so its lines may have moved",
-            inline_code(short(&comment.commit_oid))
-        )
-    })
-}
-
-fn left_out_note(count: usize) -> Option<String> {
-    (count > 0).then(|| {
-        format!(
-            "{count} open comment{} made against earlier commits {} not included.",
-            if count == 1 { "" } else { "s" },
-            if count == 1 { "is" } else { "are" }
-        )
-    })
+fn decision_name(decision: Decision) -> &'static str {
+    match decision {
+        Decision::Comment => "Comment",
+        Decision::Approve => "Approve",
+        Decision::RequestChanges => "Request changes",
+    }
 }
 
 fn longest_backtick_run(text: &str) -> usize {
@@ -125,7 +138,7 @@ fn single_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn place(comment: &Comment) -> String {
+fn place(comment: &Anchor) -> String {
     match (comment.line_start, comment.line_end) {
         (0, _) => comment.path.clone(),
         (a, b) if a == b => format!("{}:{a}", comment.path),
@@ -164,10 +177,7 @@ fn base_name(base_ref: &str) -> &str {
 /// The comments as a Markdown review, grouped by file.
 pub fn review_as_markdown(detail: &ReviewDetail, selection: Selection<'_>) -> String {
     let review = &detail.review;
-    let Chosen {
-        comments,
-        earlier_left_out,
-    } = selected(detail, selection);
+    let comments = selected(detail, selection);
     let when = review.last_reviewed_at_ms.unwrap_or(review.updated_at_ms);
     let mut out = format!(
         "# Review of {} against {}\n\nCommit {} · {} · {} comment{}\n\n",
@@ -178,24 +188,32 @@ pub fn review_as_markdown(detail: &ReviewDetail, selection: Selection<'_>) -> St
         comments.len(),
         if comments.len() == 1 { "" } else { "s" },
     );
-    if let Some(note) = left_out_note(earlier_left_out) {
-        out.push_str(&format!("_{note}_\n\n"));
+    if let Some(finished) = finished(detail) {
+        out.push_str(&format!(
+            "Decision: {}\n\n",
+            decision_name(finished.decision)
+        ));
+        if !finished.summary.trim().is_empty() {
+            out.push_str(&quoted(&finished.summary));
+            out.push('\n');
+        }
     }
     if comments.is_empty() {
         out.push_str("_No comments selected._\n");
         return out;
     }
     let mut current_path: Option<&str> = None;
-    for comment in comments {
-        if current_path != Some(comment.path.as_str()) {
-            out.push_str(&format!("## {}\n\n", inline_code(&comment.path)));
-            current_path = Some(&comment.path);
+    for placed in &comments {
+        let comment = placed.comment;
+        if current_path != Some(placed.at.path.as_str()) {
+            out.push_str(&format!("## {}\n\n", inline_code(&placed.at.path)));
+            current_path = Some(&placed.at.path);
         }
         let category = single_line(&comment.category);
         out.push_str(&format!(
             "### {} · {} ({:?}{})\n\n",
             single_line(&comment.title),
-            inline_code(&place(comment)),
+            inline_code(&place(&placed.at)),
             comment.severity,
             if category.is_empty() {
                 String::new()
@@ -203,8 +221,8 @@ pub fn review_as_markdown(detail: &ReviewDetail, selection: Selection<'_>) -> St
                 format!(", {category}")
             },
         ));
-        if let Some(note) = earlier_commit_note(comment, &review.head_oid) {
-            out.push_str(&format!("_This comment was {note}._\n\n"));
+        if let Some(note) = outdated_note(placed) {
+            out.push_str(&format!("_This comment is {note}._\n\n"));
         }
         let body = comment.rationale.as_str();
         if !body.trim().is_empty() {
@@ -228,10 +246,7 @@ pub fn review_as_markdown(detail: &ReviewDetail, selection: Selection<'_>) -> St
 /// the reviewer pasted are not included.
 pub fn review_as_prompt(detail: &ReviewDetail, selection: Selection<'_>) -> String {
     let review = &detail.review;
-    let Chosen {
-        comments,
-        earlier_left_out,
-    } = selected(detail, selection);
+    let comments = selected(detail, selection);
     let mut out = format!(
         "Address the review comments below on branch {} (commit {}, compared with {}). \
          Make the smallest change that fixes each point, and change nothing else.\n\n",
@@ -239,26 +254,32 @@ pub fn review_as_prompt(detail: &ReviewDetail, selection: Selection<'_>) -> Stri
         inline_code(short(&review.head_oid)),
         inline_code(base_name(&review.base_ref)),
     );
-    if let Some(note) = left_out_note(earlier_left_out) {
-        out.push_str(&format!("{note}\n\n"));
+    if let Some(summary) = finished(detail)
+        .map(|f| f.summary.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        out.push_str("The reviewer's summary:\n\n");
+        out.push_str(&quoted(summary));
+        out.push('\n');
     }
     if comments.is_empty() {
         out.push_str("There are no comments to address.\n");
         return out;
     }
-    for (number, comment) in comments.iter().enumerate() {
+    for (number, placed) in comments.iter().enumerate() {
+        let comment = placed.comment;
         let item = number + 1;
         // Everything under a numbered item lines up with its text, however many digits the
         // number has. Less than that, and a Markdown renderer ends the item.
         let indent = " ".repeat(format!("{item}. ").len());
         out.push_str(&format!(
             "{item}. {} ({:?}): {}\n",
-            inline_code(&place(comment)),
+            inline_code(&place(&placed.at)),
             comment.severity,
             single_line(&comment.title),
         ));
-        if let Some(note) = earlier_commit_note(comment, &review.head_oid) {
-            out.push_str(&format!("{indent}(This comment was {note}.)\n"));
+        if let Some(note) = outdated_note(placed) {
+            out.push_str(&format!("{indent}(This comment is {note}.)\n"));
         }
         let body = comment.rationale.as_str();
         if !body.trim().is_empty() {
