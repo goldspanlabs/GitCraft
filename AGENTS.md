@@ -43,7 +43,7 @@ CI (`.github/workflows/ci.yml`) is built around saving macOS runner minutes. A p
 
 `.githooks/` contains:
 
-- `pre-commit` — runs `cargo fmt --check` when staged files include Rust.
+- `pre-commit` — refuses staged additions that look like a credential (a line that is a deliberate fake can carry the marker `gitcraft-allow-secret`), then runs `cargo fmt --check` when staged files include Rust.
 - `pre-push` — runs `cargo fmt --check` and `cargo clippy -D warnings`.
 
 These only run after you enable them with `git config core.hooksPath .githooks`. This isn't set up automatically, so check it before assuming the hooks are active. Don't bypass hooks with `--no-verify`.
