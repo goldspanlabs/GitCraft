@@ -295,6 +295,101 @@ fn writing_changing_or_deleting_files_is_tampering() {
 }
 
 #[test]
+fn only_a_finder_file_is_passed_over() {
+    let f = fixture();
+    let tree = f.create();
+    put(tree.path(), ".DS_Store", "finder");
+    assert_eq!(f.failures(&tree), []);
+
+    type Act = fn(&Path);
+    let hiding: [Act; 2] = [
+        |w| put(w, "sub/.DS_Store/new.txt", "x"),
+        |w| std::os::unix::fs::symlink("/etc", w.join(".DS_Store")).unwrap(),
+    ];
+    for act in hiding {
+        let f = fixture_with(&[("sub/kept.txt", "k")]);
+        let tree = f.create();
+        act(tree.path());
+        assert!(f.failures(&tree).contains(&TamperCheck::Files));
+    }
+}
+
+#[test]
+fn marking_an_index_entry_is_tampering() {
+    for flag in ["--assume-unchanged", "--skip-worktree"] {
+        let f = fixture();
+        let tree = f.create();
+        f.as_agent(&tree, &["update-index", flag, "b.txt"]);
+        assert!(
+            f.failures(&tree).contains(&TamperCheck::Index),
+            "{flag} was not noticed"
+        );
+    }
+}
+
+#[test]
+fn no_filter_program_runs_when_the_worktree_is_made() {
+    // The reviewed branch chooses which files a filter of the user's applies to.
+    let f = fixture_with(&[(
+        ".gitattributes",
+        "b.txt filter=mark\nc.txt filter=a.b=c\nd.txt filter=proc\ne.txt filter=late\n",
+    )]);
+    git(f.path(), &["switch", "-q", "topic"]);
+    for name in ["c.txt", "d.txt", "e.txt"] {
+        put(f.path(), name, "as committed\n");
+    }
+    git(f.path(), &["add", "-A"]);
+    git(f.path(), &["commit", "-qm", "filtered"]);
+    let head = git(f.path(), &["rev-parse", "HEAD"]);
+    git(f.path(), &["switch", "-q", "main"]);
+
+    let ran = tempfile::tempdir().unwrap();
+    let program = |name: &str| format!("touch '{}'; cat", ran.path().join(name).display());
+    for (key, value) in [
+        ("filter.mark.smudge", program("smudge")),
+        ("filter.mark.required", "true".to_owned()),
+        ("filter.a.b=c.smudge", program("odd-name")),
+        ("filter.proc.process", program("process")),
+        ("filter.proc.required", "true".to_owned()),
+    ] {
+        git(f.path(), &["config", key, &value]);
+    }
+    // Settings that apply only inside the new worktree.
+    put(
+        f.path(),
+        ".git/late-config",
+        &format!("[filter \"late\"]\n\tsmudge = \"{}\"\n", program("late")),
+    );
+    git(
+        f.path(),
+        &[
+            "config",
+            "includeIf.gitdir:**/worktrees/run-1.path",
+            "late-config",
+        ],
+    );
+
+    let tree = f.session.create_review_worktree(RUN, &head).unwrap();
+    let left: Vec<_> = fs::read_dir(ran.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "ran: {left:?}");
+    assert_eq!(
+        fs::read_to_string(tree.path().join("b.txt")).unwrap(),
+        "bravo\n"
+    );
+    for name in ["c.txt", "d.txt", "e.txt"] {
+        assert_eq!(
+            fs::read_to_string(tree.path().join(name)).unwrap(),
+            "as committed\n"
+        );
+    }
+    assert!(f.session.verify_review_worktree(&tree).is_clean());
+    assert!(left.is_empty());
+}
+
+#[test]
 fn staging_something_is_tampering() {
     let f = fixture();
     let tree = f.create();

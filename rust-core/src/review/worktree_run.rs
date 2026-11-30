@@ -161,6 +161,71 @@ fn quiet_git(dir: &Path, args: &[&str]) -> Result<String, GitCraftError> {
     git_cli::run(dir, &all)
 }
 
+/// Settings that switch off every filter program `worktree` is configured with, as variables,
+/// since a filter's name may hold characters that `-c` cannot carry. The reviewed branch says
+/// which files a filter applies to, and a filter runs outside the agent's sandbox.
+fn without_filters(worktree: &Path) -> Result<Vec<(String, OsString)>, GitCraftError> {
+    let listed = git_cli::run_status(
+        worktree,
+        &["config", "--name-only", "-z", "--get-regexp", "^filter\\."],
+    )?;
+    // Exit status 1 says that no setting matched.
+    if !listed.status.success() && listed.status.code() != Some(1) {
+        return Err(GitCraftError::message(
+            "The repository's Git settings could not be read.",
+        ));
+    }
+    let names: BTreeSet<&str> = listed
+        .stdout
+        .split('\0')
+        .filter_map(|key| key.strip_prefix("filter.")?.rsplit_once('.'))
+        .map(|(name, _)| name)
+        .collect();
+    let mut settings = Vec::new();
+    for name in names {
+        // An empty command is no command, and a filter that is not required may be absent.
+        for (key, value) in [("smudge", ""), ("process", ""), ("required", "false")] {
+            settings.push((format!("filter.{name}.{key}"), value));
+        }
+    }
+    let mut variables = vec![(
+        "GIT_CONFIG_COUNT".to_owned(),
+        OsString::from(settings.len().to_string()),
+    )];
+    for (at, (key, value)) in settings.into_iter().enumerate() {
+        variables.push((format!("GIT_CONFIG_KEY_{at}"), key.into()));
+        variables.push((format!("GIT_CONFIG_VALUE_{at}"), value.into()));
+    }
+    Ok(variables)
+}
+
+/// Writes the files of a worktree that was added without them, running no hook, file system
+/// monitor, or filter. Files kept by Git LFS are left as their pointers.
+fn check_out(worktree: &Path) -> Result<(), GitCraftError> {
+    // Read inside the worktree, where settings that apply only to it are in force.
+    let variables = without_filters(worktree)?;
+    let variables: Vec<(&str, OsString)> = variables
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.clone()))
+        .collect();
+    git_cli::mutate_with(
+        worktree,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "reset",
+            "--hard",
+            "--quiet",
+            "--no-recurse-submodules",
+        ],
+        &variables,
+        Vec::new(),
+    )
+    .map(|_| ())
+}
+
 fn is_stripped(name: &str) -> bool {
     let name = name.to_lowercase();
     AGENT_CONFIG.contains(&name.as_str())
@@ -199,12 +264,13 @@ fn strip(root: &Path, folder: &Path, removed: &mut Vec<String>) -> io::Result<()
 fn walk(root: &Path, folder: &Path, files: &mut BTreeMap<PathBuf, FileState>) -> io::Result<()> {
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
-        if entry.file_name() == ".DS_Store" {
-            continue;
-        }
         let path = entry.path();
         // The metadata of a link itself, not of what it points to.
         let meta = fs::symlink_metadata(&path)?;
+        // Only the file Finder writes. A folder or a link by that name could hold anything.
+        if entry.file_name() == ".DS_Store" && meta.is_file() {
+            continue;
+        }
         let state = FileState {
             mode: meta.mode(),
             inode: meta.ino(),
@@ -289,7 +355,8 @@ fn head_of(worktree: &Path) -> Result<String, GitCraftError> {
 }
 
 fn index_of(worktree: &Path) -> Result<String, GitCraftError> {
-    quiet_git(worktree, &["ls-files", "--stage", "-z"])
+    // `-v` marks entries Git was told to assume unchanged or to skip.
+    quiet_git(worktree, &["ls-files", "--stage", "-v", "-z"])
 }
 
 impl RepoSession {
@@ -345,6 +412,8 @@ impl RepoSession {
                     "worktree",
                     "add",
                     "--detach",
+                    // The files are written by `check_out`, with filters off.
+                    "--no-checkout",
                     "--lock",
                     "--reason",
                     LOCK_REASON,
@@ -354,7 +423,7 @@ impl RepoSession {
                 ],
             )
         })?;
-        match self.prepare_review_worktree(&path) {
+        match check_out(&path).and_then(|()| self.prepare_review_worktree(&path)) {
             Ok((removed, baseline)) => Ok(ReviewWorktree {
                 run_id: run_id.to_owned(),
                 path,
