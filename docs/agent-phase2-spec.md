@@ -670,6 +670,7 @@ P1 and P2 do not need a Mac. P0 and P5 to P10 verification does. The order can c
 - **The worktree is added with Git directly**, not `add_worktree`, so that hooks and the file system monitor can be switched off. It is locked as part of the same command.
 - **Agent configuration and `.env` files are removed at any depth and in any case**, as is any `.git` other than the worktree's own.
 - **Review worktrees live in the shared Git directory**, so every checkout of the repository sees them.
+- **A review does not list the user's MCP servers.** The commit message run switches each of them off by name before it starts (phase 1 spec, section 12). A review ignores the user's configuration, so naming a server there stops Codex with `invalid transport`.
 - `CommandSpec.env` carries `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` and the run's Git name. Refs are logged through `GIT_CONFIG_PARAMETERS`, since Codex leaves out variables with `KEY` in their names.
 
 **Left for later.** Marking the worktree *Review run* in the sidebar (P6). Calling `verify_review_worktree` after each run, storing nothing from a tampered one, keeping the worktree while a conversation is open, and offering to remove leftovers (P7 and P9). `supports` is checked by the request builders only, so the interface of P4 must build review requests through them. A caller could give a review request any existing folder, so P4 should pass only a review worktree's path.
@@ -743,7 +744,7 @@ One run each, so these are a first measure, not an average. The findings were no
 - `supervisor.rs` cuts a result at 256 KiB (`MAX_RESULT_BYTES`). Thirty findings at their maximum lengths can come close to or pass that, so review runs need a higher limit.
 - A line over 64 KiB is not passed to `parse_line` (one tool result here was 81 KB). Activity can miss that line; `finish` still gets all the output, up to the 8 MiB cap. A thorough review of a large branch may need a higher cap.
 - Review timeouts should be minutes, not the 90 seconds of a commit message.
-- **Phase 1:** the Codex commit message command offered `collaboration.spawn_agent`. Fixed and checked afterwards (phase 1 spec, section 12): `agents.enabled=false` is the setting that removes it. The same check found that a direct call to a user's MCP tool still runs there. Reviews pass `--ignore-user-config`.
+- **Phase 1:** the Codex commit message command offered `collaboration.spawn_agent`. Fixed and checked afterwards (phase 1 spec, section 12): `agents.enabled=false` is the setting that removes it. The same check found that a direct call to a user's MCP tool ran there, also fixed by switching the user's servers off by name. Reviews pass `--ignore-user-config`.
 
 ### Not checked
 

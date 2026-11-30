@@ -2,7 +2,7 @@
 //! it prints, and ending it, and everything it started, on a timeout or a cancel.
 
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io::{self, Write},
     os::{fd::AsRawFd, unix::process::CommandExt},
     panic::{catch_unwind, AssertUnwindSafe},
@@ -21,14 +21,18 @@ use super::{
     build_child_env,
     discovery::path_with_program_dir,
     quick::{
-        drop_leading_partial_line, drop_unfinished_line, kill_group, read_pipe, signal_group,
-        spawn_retrying, PipeEnd,
+        drop_leading_partial_line, drop_unfinished_line, kill_group, read_pipe, run_quick_unless,
+        signal_group, spawn_retrying, PipeEnd,
     },
     RunEventKind, RunRequest,
 };
 
 /// The most standard output a review may print. Its output repeats every file the agent reads.
 const REVIEW_STDOUT_CAP: usize = 32 * 1024 * 1024;
+
+/// The most each command asked before a run may take (see `Adapter::prepare`). Listing MCP
+/// servers can wait several seconds on a web server that does not answer.
+const PREPARE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The longest line passed to an adapter. A longer one is cut, since no adapter needs more.
 const MAX_LINE_BYTES: usize = 64 * 1024;
@@ -390,7 +394,7 @@ pub(crate) fn run_agent(
         Ok(work) => work,
         Err(err) => return Ended::failed(format!("Could not make a working folder: {err}")),
     };
-    let spec = match adapter.build_command(request, work.path()) {
+    let mut spec = match adapter.build_command(request, work.path()) {
         Ok(spec) => spec,
         Err(message) => return Ended::failed(message),
     };
@@ -417,12 +421,24 @@ pub(crate) fn run_agent(
         Err(err) => return Ended::failed(err.to_string()),
     };
 
+    let limit = PREPARE_TIMEOUT.min(Duration::from_secs(u64::from(request.timeout_secs)));
+    let program = spec.program.clone();
+    let prepared = adapter.prepare(&mut spec, &|args| {
+        let args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
+        let answer =
+            run_quick_unless(&program, &args, &child_env, work.path(), limit, cancel).ok()?;
+        (answer.status.success() && !answer.truncated).then_some(answer.stdout)
+    });
+
     // A cancel that arrived while the command was being prepared must not start the agent.
     if cancel.load(Ordering::Acquire) {
         return Ended {
             outcome: Outcome::Cancelled,
             stderr_tail: String::new(),
         };
+    }
+    if let Err(message) = prepared {
+        return Ended::failed(message);
     }
     let mut command = Command::new(&spec.program);
     command
