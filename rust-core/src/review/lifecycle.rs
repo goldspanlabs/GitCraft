@@ -10,17 +10,17 @@ use std::{
 use super::{
     context::{ContextRequest, PlanProblem, RefChoice, RefKind, ReviewPlan},
     owner,
-    parse::ReviewedFiles,
+    parse::{parse_review_result, ReviewedFiles},
     prompt::build_review_prompt,
     store::now_ms,
-    worktree_run::ReviewWorktree,
-    BranchKind, NewReview, Review, ReviewDetail, ReviewRun, ReviewSettings, ReviewStore, RunKind,
-    RunOutcome,
+    worktree_run::{ReviewWorktree, TamperFailure},
+    BranchKind, Comment, NewReview, Review, ReviewDetail, ReviewRun, ReviewSettings, ReviewStore,
+    RunKind, RunOutcome,
 };
 use crate::{
     agents::{
         tasks::review::{build_review_request, ReviewRunOptions},
-        RunRequest,
+        RunRequest, RunSnapshot, RunState,
     },
     GitCraftError, RepoSession,
 };
@@ -31,6 +31,33 @@ use crate::{
 pub struct PreparedReviewRun {
     pub run_id: String,
     pub request: RunRequest,
+}
+
+/// How a finished run ended.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ReviewRunResult {
+    /// Its findings and reports are saved.
+    Saved { run: ReviewRun },
+    /// It failed, was cancelled, or timed out, or its answer could not be read. The record
+    /// says which.
+    Failed { run: ReviewRun },
+    /// It changed the worktree or the repository, so nothing from it was kept. The checks
+    /// that failed are listed when the run is first finished.
+    Tampered {
+        run: ReviewRun,
+        failures: Vec<TamperFailure>,
+    },
+}
+
+fn result_of(run: ReviewRun) -> ReviewRunResult {
+    match run.state {
+        RunOutcome::Succeeded => ReviewRunResult::Saved { run },
+        RunOutcome::Tampered => ReviewRunResult::Tampered {
+            run,
+            failures: Vec::new(),
+        },
+        _ => ReviewRunResult::Failed { run },
+    }
 }
 
 /// What is held between preparing a run and finishing it.
@@ -258,6 +285,152 @@ impl RepoSession {
                 Err(err)
             }
         }
+    }
+
+    /// Takes the supervisor's last snapshot of a prepared run: checks that the run changed
+    /// nothing, saves what it found, and removes its worktree. Calling it again returns the
+    /// same result. If saving fails, the run is kept so the call can be repeated.
+    pub fn finish_review_run(
+        &self,
+        review_id: &str,
+        run_id: &str,
+        snapshot: RunSnapshot,
+    ) -> Result<ReviewRunResult, GitCraftError> {
+        if !snapshot.state.is_finished() {
+            return Err(GitCraftError::message("The run has not ended yet."));
+        }
+        let key = (self.common_dir(), run_id.to_owned());
+        // Taken out while it is worked on, so that two calls cannot save it at once.
+        let pending = {
+            let mut table = pending_runs();
+            match table.get(&key) {
+                Some(p) if p.review_id == review_id => table.remove(&key),
+                _ => None,
+            }
+        };
+        let store = self.review_store();
+        let detail = match store.read_review(review_id) {
+            Ok(detail) => detail,
+            Err(err) => {
+                let deleted = store
+                    .list_reviews()
+                    .is_ok_and(|all| all.iter().all(|r| r.id != review_id));
+                if let Some(pending) = pending {
+                    if deleted {
+                        let _ = self.remove_review_worktree(pending.tree);
+                    } else {
+                        pending_runs().insert(key, pending);
+                    }
+                }
+                return Err(err);
+            }
+        };
+        let run = detail
+            .runs
+            .iter()
+            .find(|r| r.id == run_id)
+            .cloned()
+            .ok_or_else(|| GitCraftError::message("That run is not part of this review."))?;
+        let Some(pending) = pending else {
+            return if run.state.is_active() {
+                Err(GitCraftError::message(
+                    "This run was not prepared here, or is being finished.",
+                ))
+            } else {
+                Ok(result_of(run))
+            };
+        };
+        if !run.state.is_active() {
+            let _ = self.remove_review_worktree(pending.tree);
+            return Ok(result_of(run));
+        }
+        match self.save_run(&store, &detail, run, &pending, snapshot) {
+            Ok(result) => {
+                // The result is saved. A worktree that cannot be removed now is listed as
+                // left over.
+                let _ = self.remove_review_worktree(pending.tree);
+                Ok(result)
+            }
+            Err(err) => {
+                pending_runs().insert(key, pending);
+                Err(err)
+            }
+        }
+    }
+
+    fn save_run(
+        &self,
+        store: &ReviewStore,
+        detail: &ReviewDetail,
+        run: ReviewRun,
+        pending: &Pending,
+        snapshot: RunSnapshot,
+    ) -> Result<ReviewRunResult, GitCraftError> {
+        let review_id = pending.review_id.as_str();
+        // The worktree is checked first, however the run ended.
+        let verdict = self.verify_review_worktree(&pending.tree);
+        let run = ReviewRun {
+            supervisor_run_id: Some(snapshot.run_id),
+            model_used: snapshot.model_used,
+            input_tokens: snapshot.input_tokens,
+            output_tokens: snapshot.output_tokens,
+            finished_at_ms: Some(now_ms()),
+            ..run
+        };
+        let end = |state: RunOutcome, error: Option<String>, raw_output: Option<String>| {
+            let ended = ReviewRun {
+                state,
+                error,
+                raw_output,
+                ..run.clone()
+            };
+            store.update_run(review_id, ended.clone())?;
+            Ok::<_, GitCraftError>(ended)
+        };
+        if !verdict.is_clean() {
+            let details: Vec<&str> = verdict.failures.iter().map(|f| f.detail.as_str()).collect();
+            let ended = end(RunOutcome::Tampered, Some(details.join(" ")), None)?;
+            return Ok(ReviewRunResult::Tampered {
+                run: ended,
+                failures: verdict.failures,
+            });
+        }
+        let failed = |state, error| {
+            Ok(ReviewRunResult::Failed {
+                run: end(state, error, None)?,
+            })
+        };
+        match snapshot.state {
+            RunState::Cancelled => return failed(RunOutcome::Cancelled, snapshot.error),
+            RunState::TimedOut => return failed(RunOutcome::TimedOut, snapshot.error),
+            RunState::Failed => return failed(RunOutcome::Failed, snapshot.error),
+            RunState::Succeeded | RunState::Queued | RunState::Running => {}
+        }
+        let unreadable = |text: Option<String>| {
+            let error = "The agent's answer could not be read.".to_owned();
+            Ok(ReviewRunResult::Failed {
+                run: end(RunOutcome::Failed, Some(error), text)?,
+            })
+        };
+        let Some(text) = snapshot.result_text else {
+            return unreadable(None);
+        };
+        // The comments as they were asked about, whatever has happened to them since.
+        let asked: Vec<Comment> = pending
+            .sent
+            .iter()
+            .filter_map(|id| detail.comments.iter().find(|c| &c.id == id).cloned())
+            .collect();
+        let parsed = parse_review_result(&text, &pending.files, pending.context_given, &asked);
+        if parsed.unparsed_text.is_some() {
+            return unreadable(parsed.unparsed_text);
+        }
+        let succeeded = ReviewRun {
+            state: RunOutcome::Succeeded,
+            ..run.clone()
+        };
+        let saved = store.apply_review_result(review_id, succeeded, parsed, &pending.sent)?;
+        Ok(ReviewRunResult::Saved { run: saved })
     }
 
     /// Gives up on a run that will not be finished: its worktree is removed and it is

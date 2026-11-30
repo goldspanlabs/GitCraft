@@ -7,8 +7,11 @@ use std::{
 
 use super::*;
 use crate::{
-    agents::{AgentAdapter, EnvVar},
-    review::{context::RefKind, FocusToggles, ReviewAgent, ReviewDepth, RunKind, RunOutcome},
+    agents::{AgentAdapter, AgentTaskKind, EnvVar, RunSnapshot, RunState},
+    review::{
+        context::RefKind, worktree_run::TamperCheck, CommentStatus, FocusToggles, ReviewAgent,
+        ReviewCounts, ReviewDepth, RunKind, RunOutcome,
+    },
 };
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -303,5 +306,204 @@ fn a_worktree_of_a_live_owner_is_not_left_over() {
     assert_eq!(
         session.open_review(&review.id).unwrap().runs[0].state,
         RunOutcome::Failed
+    );
+}
+
+// ----- finishing a run -----
+
+const ANSWER: &str = r#"{"summary":"One point.","intent":{"text":"t","source":"inferred"},"suggested_verdict":"comment","findings":[{"path":"b.txt","line_start":1,"line_end":1,"severity":"low","category":"style","title":"Check this","rationale":"Because.","suggested_patch":null,"confidence":0.5}],"prior":[]}"#;
+
+fn done(state: RunState, text: &str) -> RunSnapshot {
+    RunSnapshot {
+        run_id: "supervisor-1".into(),
+        adapter: AgentAdapter::ClaudeCode,
+        task: AgentTaskKind::Review,
+        state,
+        queue_position: None,
+        started_at_ms: Some(1),
+        finished_at_ms: Some(2),
+        model_used: Some("claude-test".into()),
+        input_tokens: Some(10),
+        output_tokens: Some(20),
+        result_text: (state == RunState::Succeeded).then(|| text.to_owned()),
+        error: (state != RunState::Succeeded).then(|| "It stopped.".to_owned()),
+        stderr_tail: None,
+    }
+}
+
+fn prepared() -> (tempfile::TempDir, RepoSession, Review, PreparedReviewRun) {
+    let (repo, session, review) = reviewed_fixture();
+    let run = session.prepare_review_run(&review.id, options()).unwrap();
+    (repo, session, review, run)
+}
+
+fn finish(
+    session: &RepoSession,
+    review: &Review,
+    run: &PreparedReviewRun,
+    snapshot: RunSnapshot,
+) -> ReviewRunResult {
+    session
+        .finish_review_run(&review.id, &run.run_id, snapshot)
+        .unwrap()
+}
+
+fn read(session: &RepoSession, review: &Review) -> ReviewDetail {
+    session.review_store().read_review(&review.id).unwrap()
+}
+
+#[test]
+fn a_good_answer_is_saved_and_the_worktree_removed() {
+    let (_repo, session, review, run) = prepared();
+    let result = finish(&session, &review, &run, done(RunState::Succeeded, ANSWER));
+    let ReviewRunResult::Saved { run: saved } = result.clone() else {
+        panic!("{result:?}")
+    };
+    assert_eq!(
+        saved.counts,
+        Some(ReviewCounts {
+            fixed: 0,
+            still_open: 0,
+            new: 1
+        })
+    );
+    assert_eq!(saved.input_tokens, Some(10));
+    assert_eq!(saved.model_used.as_deref(), Some("claude-test"));
+    assert_eq!(saved.supervisor_run_id.as_deref(), Some("supervisor-1"));
+    assert!(!work_dir(&run).exists());
+    assert!(session.leftover_review_worktrees(&[]).unwrap().is_empty());
+    // Again: the same result, and nothing added.
+    let again = finish(&session, &review, &run, done(RunState::Succeeded, ANSWER));
+    assert_eq!(again, result);
+    assert_eq!(read(&session, &review).comments.len(), 1);
+}
+
+#[test]
+fn a_second_review_reports_on_the_comments_it_was_sent() {
+    let (_repo, session, review, run) = prepared();
+    finish(&session, &review, &run, done(RunState::Succeeded, ANSWER));
+    let id = read(&session, &review).comments[0].id.clone();
+    let second = session.prepare_review_run(&review.id, options()).unwrap();
+    assert!(second.request.stdin_text.contains(&id));
+    let answer = format!(
+        r#"{{"summary":"Fixed.","intent":null,"suggested_verdict":null,"findings":[],"prior":[{{"id":"{id}","report":"fixed","path":null,"line_start":null,"line_end":null,"reason":"Done."}}]}}"#
+    );
+    finish(
+        &session,
+        &review,
+        &second,
+        done(RunState::Succeeded, &answer),
+    );
+    assert_eq!(
+        read(&session, &review).comments[0].status,
+        CommentStatus::Resolved
+    );
+}
+
+#[test]
+fn an_unreadable_answer_fails_the_run_and_keeps_open_comments_in_place() {
+    let (_repo, session, review, run) = prepared();
+    finish(&session, &review, &run, done(RunState::Succeeded, ANSWER));
+    let second = session.prepare_review_run(&review.id, options()).unwrap();
+    let result = finish(
+        &session,
+        &review,
+        &second,
+        done(RunState::Succeeded, "sorry, no"),
+    );
+    let ReviewRunResult::Failed { run: failed } = result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(failed.state, RunOutcome::Failed);
+    assert_eq!(failed.raw_output.as_deref(), Some("sorry, no"));
+    assert_eq!(
+        failed.error.as_deref(),
+        Some("The agent's answer could not be read.")
+    );
+    let comment = &read(&session, &review).comments[0];
+    assert!(comment.checks.is_empty());
+    assert_eq!(comment.status, CommentStatus::Open);
+    assert!(!work_dir(&second).exists());
+}
+
+#[test]
+fn a_changed_worktree_stores_nothing() {
+    let (_repo, session, review, run) = prepared();
+    fs::write(work_dir(&run).join("new.txt"), "x").unwrap();
+    let result = finish(&session, &review, &run, done(RunState::Succeeded, ANSWER));
+    let ReviewRunResult::Tampered {
+        run: tampered,
+        failures,
+    } = result
+    else {
+        panic!("{result:?}")
+    };
+    assert!(failures.iter().any(|f| f.check == TamperCheck::Files));
+    assert_eq!(tampered.state, RunOutcome::Tampered);
+    assert!(tampered.error.is_some());
+    assert!(read(&session, &review).comments.is_empty());
+    assert!(!work_dir(&run).exists());
+}
+
+#[test]
+fn an_active_snapshot_is_refused_and_the_run_kept() {
+    let (_repo, session, review, run) = prepared();
+    assert!(session
+        .finish_review_run(&review.id, &run.run_id, done(RunState::Running, ""))
+        .is_err());
+    assert!(work_dir(&run).exists());
+    let result = finish(&session, &review, &run, done(RunState::Succeeded, ANSWER));
+    assert!(matches!(result, ReviewRunResult::Saved { .. }));
+}
+
+#[test]
+fn a_run_that_did_not_succeed_is_recorded() {
+    for (state, outcome) in [
+        (RunState::Cancelled, RunOutcome::Cancelled),
+        (RunState::TimedOut, RunOutcome::TimedOut),
+        (RunState::Failed, RunOutcome::Failed),
+    ] {
+        let (_repo, session, review, run) = prepared();
+        let result = finish(&session, &review, &run, done(state, ""));
+        let ReviewRunResult::Failed { run: ended } = result else {
+            panic!("{result:?}")
+        };
+        assert_eq!(ended.state, outcome);
+        assert_eq!(ended.error.as_deref(), Some("It stopped."));
+        assert!(!work_dir(&run).exists());
+    }
+}
+
+#[test]
+fn finishing_a_run_of_a_deleted_review_removes_its_worktree() {
+    let (_repo, session, review, run) = prepared();
+    session.review_store().delete_review(&review.id).unwrap();
+    assert!(session
+        .finish_review_run(&review.id, &run.run_id, done(RunState::Succeeded, ANSWER))
+        .is_err());
+    assert!(!work_dir(&run).exists());
+}
+
+#[test]
+fn another_session_can_finish_the_run() {
+    let (repo, session, review, run) = prepared();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let linked = elsewhere.path().join("linked");
+    git(
+        repo.path(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            linked.to_str().unwrap(),
+        ],
+    );
+    drop(session);
+    let other = RepoSession::new(linked.to_string_lossy().into_owned()).unwrap();
+    let result = finish(&other, &review, &run, done(RunState::Succeeded, ANSWER));
+    assert!(
+        matches!(result, ReviewRunResult::Saved { .. }),
+        "{result:?}"
     );
 }
