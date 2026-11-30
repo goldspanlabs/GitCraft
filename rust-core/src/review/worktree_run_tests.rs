@@ -654,3 +654,69 @@ fn a_linked_checkout_puts_review_worktrees_in_the_shared_git_directory() {
         .starts_with(f.path().canonicalize().unwrap().join(".git/gitcraft")));
     assert!(session.verify_review_worktree(&tree).is_clean());
 }
+
+// Git's names are bytes. Two that are not valid text must not be read as the same name.
+
+fn raw(bytes: &[u8]) -> &std::ffi::OsStr {
+    std::os::unix::ffi::OsStrExt::from_bytes(bytes)
+}
+
+#[test]
+fn index_paths_that_are_not_text_are_told_apart() {
+    let f = fixture();
+    let tree = f.create();
+    let blob = git(tree.path(), &["rev-parse", "HEAD:b.txt"]);
+    // Staged in the index only, since the filesystem may refuse such a name.
+    let stage = |how: &str, path: &[u8]| {
+        let mut entry = format!("100644,{blob},").into_bytes();
+        entry.extend_from_slice(path);
+        let mut command = Command::new("git");
+        command.current_dir(tree.path()).args(["update-index", how]);
+        if how == "--add" {
+            command.arg("--cacheinfo").arg(raw(&entry));
+        } else {
+            command.arg(raw(path));
+        }
+        assert!(command.status().unwrap().success());
+    };
+    stage("--add", b"x\xff");
+    let first = index_of(tree.path()).unwrap();
+    stage("--force-remove", b"x\xff");
+    stage("--add", b"x\xfe");
+    assert_ne!(index_of(tree.path()).unwrap(), first);
+}
+
+#[test]
+fn ref_names_that_are_not_text_are_told_apart() {
+    let f = fixture();
+    // A packed ref needs no file of that name.
+    let pack = |name: &[u8]| {
+        let mut line = format!("{} ", f.head).into_bytes();
+        line.extend_from_slice(b"refs/heads/x");
+        line.extend_from_slice(name);
+        line.push(b'\n');
+        fs::write(f.path().join(".git/packed-refs"), line).unwrap();
+    };
+    pack(b"\xff");
+    let first = f.session.all_refs().unwrap();
+    pack(b"\xfe");
+    assert_ne!(f.session.all_refs().unwrap(), first);
+}
+
+#[test]
+fn a_filter_whose_name_is_not_text_does_not_run_either() {
+    let f = fixture();
+    git(f.path(), &["switch", "-q", "topic"]);
+    fs::write(f.path().join(".gitattributes"), b"b.txt filter=m\xff\n").unwrap();
+    git(f.path(), &["add", "-A"]);
+    git(f.path(), &["commit", "-qm", "filtered"]);
+    let head = git(f.path(), &["rev-parse", "HEAD"]);
+    git(f.path(), &["switch", "-q", "main"]);
+    let ran = f.path().join("filter-ran");
+    let mut config = fs::read(f.path().join(".git/config")).unwrap();
+    config.extend_from_slice(b"[filter \"m\xff\"]\n");
+    config.extend_from_slice(format!("\tsmudge = \"touch '{}'; cat\"\n", ran.display()).as_bytes());
+    fs::write(f.path().join(".git/config"), config).unwrap();
+    f.session.create_review_worktree(RUN, &head).unwrap();
+    assert!(!ran.exists());
+}

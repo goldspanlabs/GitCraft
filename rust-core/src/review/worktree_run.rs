@@ -9,7 +9,7 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, BufRead, BufReader},
-    os::unix::fs::MetadataExt,
+    os::unix::{ffi::OsStringExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -81,14 +81,15 @@ struct FileState {
     content: Option<(u64, i64, i64, i64, i64)>,
 }
 
-/// Ref name to the object and, for a symbolic ref, its target.
-type Refs = BTreeMap<String, String>;
+/// Ref name to the object and, for a symbolic ref, its target. Git's names are bytes, and two
+/// that are not valid text would read alike once decoded.
+type Refs = BTreeMap<Vec<u8>, Vec<u8>>;
 
 #[derive(Debug)]
 struct Baseline {
     git_file: Vec<u8>,
-    head: String,
-    index: String,
+    head: Vec<u8>,
+    index: Vec<u8>,
     files: BTreeMap<PathBuf, FileState>,
     refs: Refs,
 }
@@ -150,7 +151,7 @@ fn is_full_oid(oid: &str) -> bool {
 
 /// Runs Git so that nothing in a repository's settings starts a program: no hooks and no file
 /// system monitor.
-fn quiet_git(dir: &Path, args: &[&str]) -> Result<String, GitCraftError> {
+fn quiet_git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, GitCraftError> {
     let mut all = vec![
         "-c",
         "core.hooksPath=/dev/null",
@@ -158,34 +159,31 @@ fn quiet_git(dir: &Path, args: &[&str]) -> Result<String, GitCraftError> {
         "core.fsmonitor=false",
     ];
     all.extend_from_slice(args);
-    git_cli::run(dir, &all)
+    // Bytes, since what is compared must not lose any.
+    git_cli::run_bytes(dir, &all)
 }
 
 /// Settings that switch off every filter program `worktree` is configured with, as variables,
 /// since a filter's name may hold characters that `-c` cannot carry. The reviewed branch says
 /// which files a filter applies to, and a filter runs outside the agent's sandbox.
 fn without_filters(worktree: &Path) -> Result<Vec<(String, OsString)>, GitCraftError> {
-    let listed = git_cli::run_status(
-        worktree,
-        &["config", "--name-only", "-z", "--get-regexp", "^filter\\."],
-    )?;
-    // Exit status 1 says that no setting matched.
-    if !listed.status.success() && listed.status.code() != Some(1) {
-        return Err(GitCraftError::message(
-            "The repository's Git settings could not be read.",
-        ));
-    }
-    let names: BTreeSet<&str> = listed
-        .stdout
-        .split('\0')
-        .filter_map(|key| key.strip_prefix("filter.")?.rsplit_once('.'))
-        .map(|(name, _)| name)
+    let listed = quiet_git(worktree, &["config", "--list", "--name-only", "-z"])?;
+    let names: BTreeSet<&[u8]> = listed
+        .split(|&b| b == 0)
+        .filter_map(|key| {
+            let rest = key.strip_prefix(b"filter.")?;
+            Some(&rest[..rest.iter().rposition(|&b| b == b'.')?])
+        })
         .collect();
     let mut settings = Vec::new();
     for name in names {
         // An empty command is no command, and a filter that is not required may be absent.
         for (key, value) in [("smudge", ""), ("process", ""), ("required", "false")] {
-            settings.push((format!("filter.{name}.{key}"), value));
+            let mut full = b"filter.".to_vec();
+            full.extend_from_slice(name);
+            full.push(b'.');
+            full.extend_from_slice(key.as_bytes());
+            settings.push((OsString::from_vec(full), value));
         }
     }
     let mut variables = vec![(
@@ -193,7 +191,7 @@ fn without_filters(worktree: &Path) -> Result<Vec<(String, OsString)>, GitCraftE
         OsString::from(settings.len().to_string()),
     )];
     for (at, (key, value)) in settings.into_iter().enumerate() {
-        variables.push((format!("GIT_CONFIG_KEY_{at}"), key.into()));
+        variables.push((format!("GIT_CONFIG_KEY_{at}"), key));
         variables.push((format!("GIT_CONFIG_VALUE_{at}"), value.into()));
     }
     Ok(variables)
@@ -354,13 +352,16 @@ fn read_git_file(worktree: &Path) -> Option<Vec<u8>> {
     }
 }
 
-fn head_of(worktree: &Path) -> Result<String, GitCraftError> {
-    let commit = quiet_git(worktree, &["rev-parse", "HEAD"])?;
-    let name = quiet_git(worktree, &["rev-parse", "--symbolic-full-name", "HEAD"])?;
-    Ok(format!("{commit}{name}"))
+fn head_of(worktree: &Path) -> Result<Vec<u8>, GitCraftError> {
+    let mut head = quiet_git(worktree, &["rev-parse", "HEAD"])?;
+    head.extend(quiet_git(
+        worktree,
+        &["rev-parse", "--symbolic-full-name", "HEAD"],
+    )?);
+    Ok(head)
 }
 
-fn index_of(worktree: &Path) -> Result<String, GitCraftError> {
+fn index_of(worktree: &Path) -> Result<Vec<u8>, GitCraftError> {
     // `-v` marks entries Git was told to assume unchanged or to skip.
     quiet_git(worktree, &["ls-files", "--stage", "-v", "-z"])
 }
@@ -381,9 +382,11 @@ impl RepoSession {
             ],
         )?;
         Ok(listed
-            .lines()
-            .filter_map(|line| line.split_once(' '))
-            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .split(|&b| b == b'\n')
+            .filter_map(|line| {
+                let space = line.iter().position(|&b| b == b' ')?;
+                Some((line[..space].to_vec(), line[space + 1..].to_vec()))
+            })
             .collect())
     }
 
@@ -529,9 +532,9 @@ impl RepoSession {
             .keys()
             .chain(now.keys())
             .filter(|name| before.get(*name) != now.get(*name))
-            .cloned()
             .collect::<BTreeSet<_>>()
             .into_iter()
+            .map(|name| String::from_utf8_lossy(name).into_owned())
             .collect();
         match self.logs_naming_run(&tree.run_id) {
             Ok(by_run) if by_run.is_empty() => {}
