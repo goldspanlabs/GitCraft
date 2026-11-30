@@ -15,6 +15,6 @@ jobs:
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-llvm-cov
+          tool: cargo-llvm-cov@0.9.2
       - name: Rust coverage summary
         run: cargo llvm-cov --manifest-path rust-core/Cargo.toml --summary-only
