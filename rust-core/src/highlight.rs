@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock};
 
 use crate::StyleSpan;
 use syntect::{
@@ -12,7 +12,7 @@ static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
 static THEME: OnceLock<Theme> = OnceLock::new();
 
 fn syntax_set() -> &'static SyntaxSet {
-    SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_newlines)
+    SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_nonewlines)
 }
 
 fn theme() -> &'static Theme {
@@ -22,6 +22,20 @@ fn theme() -> &'static Theme {
             .remove("base16-ocean.dark")
             .expect("default syntect themes include base16-ocean.dark")
     })
+}
+
+/// Initializes the shared syntax set and theme once on a background thread so the first diff
+/// does not pay the one-time deserialization cost on the critical path.
+pub fn prewarm() {
+    static PREWARM: Once = Once::new();
+    PREWARM.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("gitcraft-highlight-prewarm".into())
+            .spawn(|| {
+                let _ = syntax_set();
+                let _ = theme();
+            });
+    });
 }
 
 fn default_foreground_rgb(theme: &Theme) -> u32 {
@@ -44,6 +58,15 @@ pub struct LineHighlighter {
     kind: HighlighterKind,
 }
 
+#[inline]
+fn utf16_len(s: &str) -> u32 {
+    if s.is_ascii() {
+        s.len() as u32
+    } else {
+        s.encode_utf16().count() as u32
+    }
+}
+
 impl LineHighlighter {
     pub fn new(extension: &str) -> Self {
         let ss = syntax_set();
@@ -60,15 +83,20 @@ impl LineHighlighter {
         Self { kind }
     }
 
+    #[cfg(test)]
     pub fn highlight_line(&mut self, line: &str) -> Vec<StyleSpan> {
+        self.highlight_line_at(line, 0)
+    }
+
+    pub fn highlight_line_at(&mut self, line: &str, base_utf16: u32) -> Vec<StyleSpan> {
         match &mut self.kind {
             HighlighterKind::PlainText { foreground } => {
-                let len_utf16 = line.encode_utf16().count() as u32;
+                let len_utf16 = utf16_len(line);
                 if len_utf16 == 0 {
                     return Vec::new();
                 }
                 vec![StyleSpan {
-                    start_utf16: 0,
+                    start_utf16: base_utf16,
                     len_utf16,
                     foreground: *foreground,
                 }]
@@ -78,10 +106,10 @@ impl LineHighlighter {
                     return Vec::new();
                 };
                 // Counted as the tokens go by: re-reading the line up to each token is quadratic.
-                let mut start_utf16 = 0u32;
+                let mut start_utf16 = base_utf16;
                 let mut spans: Vec<StyleSpan> = Vec::with_capacity(parts.len());
                 for (style, token) in parts {
-                    let len_utf16 = token.encode_utf16().count() as u32;
+                    let len_utf16 = utf16_len(token);
                     if len_utf16 == 0 {
                         continue;
                     }
@@ -112,15 +140,11 @@ impl LineHighlighter {
 
 pub fn highlight(text: &str, extension: &str) -> Vec<StyleSpan> {
     let mut hl = LineHighlighter::new(extension);
-    let mut offset = 0usize;
+    let mut line_start_utf16 = 0u32;
     let mut spans = Vec::new();
     for line in LinesWithEndings::from(text) {
-        let line_start_utf16 = text[..offset].encode_utf16().count() as u32;
-        for mut span in hl.highlight_line(line) {
-            span.start_utf16 += line_start_utf16;
-            spans.push(span);
-        }
-        offset += line.len();
+        spans.extend(hl.highlight_line_at(line, line_start_utf16));
+        line_start_utf16 += utf16_len(line);
     }
     spans
 }
@@ -152,5 +176,17 @@ mod tests {
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].start_utf16, 0);
         assert_eq!(spans[0].len_utf16, 21);
+    }
+
+    #[test]
+    fn multiline_highlight_tracks_utf16_offsets_across_lines() {
+        let text = "let a = \"é😀\";\nlet b = 42;\n";
+        let spans = highlight(text, "rs");
+        let mut expected = 0u32;
+        for span in &spans {
+            assert_eq!(span.start_utf16, expected);
+            expected += span.len_utf16;
+        }
+        assert_eq!(expected, text.encode_utf16().count() as u32);
     }
 }

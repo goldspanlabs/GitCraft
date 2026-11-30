@@ -604,9 +604,22 @@ pub fn parse(input: &str) -> io::Result<Vec<DiffRow>> {
 /// Diffs longer than this are cut off so a huge generated file can't stall the UI.
 const MAX_DIFF_ROWS: usize = 20_000;
 
+/// Diffs with at least this many rows across multiple files highlight files in parallel.
+const PARALLEL_HIGHLIGHT_MIN_ROWS: usize = 128;
+
+/// The code rows of one file. Its hunks share a highlighter, so a comment or string opened
+/// in one is still open in the next.
+struct HighlightRange<'a> {
+    start: usize,
+    end: usize,
+    ext: Option<&'a str>,
+}
+
 fn parse_with_ext(input: &str, default_ext: Option<&str>) -> io::Result<Vec<DiffRow>> {
     let mut rows = Vec::new();
-    let mut highlighter = default_ext.map(highlight::LineHighlighter::new);
+    let mut current_ext = default_ext;
+    let mut ranges: Vec<HighlightRange<'_>> = Vec::new();
+    let mut range_start: Option<usize> = None;
     let mut old_line: u32 = 0;
     let mut new_line: u32 = 0;
     // Lines of the current hunk still to come, from the counts in its `@@` header. While any
@@ -615,6 +628,19 @@ fn parse_with_ext(input: &str, default_ext: Option<&str>) -> io::Result<Vec<Diff
     let mut old_left: u32 = 0;
     let mut new_left: u32 = 0;
 
+    fn close_range<'a>(
+        ranges: &mut Vec<HighlightRange<'a>>,
+        range_start: &mut Option<usize>,
+        end: usize,
+        ext: Option<&'a str>,
+    ) {
+        if let Some(start) = range_start.take() {
+            if end > start {
+                ranges.push(HighlightRange { start, end, ext });
+            }
+        }
+    }
+
     for line in input.lines() {
         if line.starts_with("diff --git ") {
             old_left = 0;
@@ -622,6 +648,7 @@ fn parse_with_ext(input: &str, default_ext: Option<&str>) -> io::Result<Vec<Diff
         }
         let in_hunk = old_left > 0 || new_left > 0;
         if rows.len() >= MAX_DIFF_ROWS {
+            close_range(&mut ranges, &mut range_start, rows.len(), current_ext);
             rows.push(DiffRow::meta(
                 "hunk",
                 format!("Diff truncated: showing the first {MAX_DIFF_ROWS} lines"),
@@ -637,7 +664,8 @@ fn parse_with_ext(input: &str, default_ext: Option<&str>) -> io::Result<Vec<Diff
             })
             .filter(|_| !in_hunk);
         if let Some(file_path) = new_path {
-            highlighter = file_ext(file_path).map(highlight::LineHighlighter::new);
+            close_range(&mut ranges, &mut range_start, rows.len(), current_ext);
+            current_ext = file_ext(file_path);
             rows.push(DiffRow::meta("header", line));
             continue;
         }
@@ -650,6 +678,7 @@ fn parse_with_ext(input: &str, default_ext: Option<&str>) -> io::Result<Vec<Diff
                     || line.starts_with("new file mode")
                     || line.starts_with("deleted file mode")))
         {
+            close_range(&mut ranges, &mut range_start, rows.len(), current_ext);
             rows.push(DiffRow::meta("header", line));
             continue;
         }
@@ -665,42 +694,122 @@ fn parse_with_ext(input: &str, default_ext: Option<&str>) -> io::Result<Vec<Diff
             continue;
         }
 
-        let (kind, row_old, row_new, code_slice) = if let Some(rest) = line.strip_prefix('+') {
+        let (kind, row_old, row_new, has_code) = if line.starts_with('+') {
             let nl = new_line;
             new_line += 1;
             new_left = new_left.saturating_sub(1);
-            ("addition", None, Some(nl), Some(rest))
-        } else if let Some(rest) = line.strip_prefix('-') {
+            ("addition", None, Some(nl), true)
+        } else if line.starts_with('-') {
             let ol = old_line;
             old_line += 1;
             old_left = old_left.saturating_sub(1);
-            ("deletion", Some(ol), None, Some(rest))
-        } else if let Some(rest) = line.strip_prefix(' ') {
+            ("deletion", Some(ol), None, true)
+        } else if line.starts_with(' ') {
             let ol = old_line;
             let nl = new_line;
             old_line += 1;
             new_line += 1;
             old_left = old_left.saturating_sub(1);
             new_left = new_left.saturating_sub(1);
-            ("context", Some(ol), Some(nl), Some(rest))
+            ("context", Some(ol), Some(nl), true)
         } else {
-            ("context", None, None, None)
+            ("context", None, None, false)
         };
 
-        let spans = code_slice
-            .map(|code| highlight_code(code, highlighter.as_mut()))
-            .unwrap_or_default();
+        if has_code && current_ext.is_some() && range_start.is_none() {
+            range_start = Some(rows.len());
+        }
 
         rows.push(DiffRow {
             kind: kind.into(),
             text: line.to_owned(),
             old_line: row_old,
             new_line: row_new,
-            spans,
+            spans: Vec::new(),
         });
     }
+    close_range(&mut ranges, &mut range_start, rows.len(), current_ext);
 
+    highlight_ranges(&mut rows, &ranges);
     Ok(rows)
+}
+
+fn highlight_ranges(rows: &mut [DiffRow], ranges: &[HighlightRange<'_>]) {
+    if ranges.is_empty() {
+        return;
+    }
+    let total_rows: usize = ranges.iter().map(|r| r.end - r.start).sum();
+    let workers = if total_rows >= PARALLEL_HIGHLIGHT_MIN_ROWS && ranges.len() > 1 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(ranges.len())
+    } else {
+        1
+    };
+
+    if workers <= 1 {
+        highlight_range_slice(rows, 0, ranges);
+        return;
+    }
+
+    // Initialize shared syntect globals once on the calling thread before fanning out.
+    if let Some(ext) = ranges.iter().find_map(|r| r.ext) {
+        let _ = highlight::LineHighlighter::new(ext);
+    }
+
+    // Partition `ranges` into `workers` contiguous groups balanced by row count, and split
+    // `rows` into disjoint mutable slices so each worker highlights its slice lock-free.
+    let target_per_worker = total_rows.div_ceil(workers);
+    let mut groups: Vec<&[HighlightRange<'_>]> = Vec::with_capacity(workers);
+    let mut group_start = 0;
+    let mut acc = 0;
+    for (i, r) in ranges.iter().enumerate() {
+        acc += r.end - r.start;
+        let remaining_groups = workers - groups.len();
+        let remaining_ranges = ranges.len() - (i + 1);
+        if remaining_groups > 1 && (acc >= target_per_worker || remaining_ranges < remaining_groups)
+        {
+            groups.push(&ranges[group_start..=i]);
+            group_start = i + 1;
+            acc = 0;
+        }
+    }
+    if group_start < ranges.len() {
+        groups.push(&ranges[group_start..]);
+    }
+
+    std::thread::scope(|scope| {
+        let mut rest = rows;
+        let mut base = 0usize;
+        for group in groups {
+            let group_end = group.last().expect("non-empty group").end;
+            let (slice, next) = rest.split_at_mut(group_end - base);
+            let slice_base = base;
+            rest = next;
+            base = group_end;
+            scope.spawn(move || highlight_range_slice(slice, slice_base, group));
+        }
+    });
+}
+
+fn highlight_range_slice(rows: &mut [DiffRow], base: usize, ranges: &[HighlightRange<'_>]) {
+    for range in ranges {
+        let Some(ext) = range.ext else {
+            continue;
+        };
+        let mut hl = highlight::LineHighlighter::new(ext);
+        for row in &mut rows[range.start - base..range.end - base] {
+            if let Some(code) = row
+                .text
+                .strip_prefix('+')
+                .or_else(|| row.text.strip_prefix('-'))
+                .or_else(|| row.text.strip_prefix(' '))
+            {
+                row.spans = highlight_code(code, Some(&mut hl));
+            }
+        }
+    }
 }
 
 /// Longer lines are shown plain: they are minified or generated, and highlighting them stalls
@@ -714,17 +823,10 @@ fn highlight_code(
 ) -> Vec<crate::StyleSpan> {
     match highlighter {
         Some(hl) if !code.is_empty() && code.len() <= MAX_HIGHLIGHTED_LINE_BYTES => {
-            shift_spans(hl.highlight_line(code), 1)
+            hl.highlight_line_at(code, 1)
         }
         _ => Vec::new(),
     }
-}
-
-fn shift_spans(mut spans: Vec<crate::StyleSpan>, delta_utf16: u32) -> Vec<crate::StyleSpan> {
-    for span in &mut spans {
-        span.start_utf16 += delta_utf16;
-    }
-    spans
 }
 
 struct HunkHeader {
@@ -765,6 +867,56 @@ fn parse_hunk_start(line: &str) -> Option<HunkHeader> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spans_of(rows: &[DiffRow], text: &str) -> Vec<(u32, u32, u32)> {
+        rows.iter()
+            .find(|r| r.text == text)
+            .unwrap()
+            .spans
+            .iter()
+            .map(|s| (s.start_utf16, s.len_utf16, s.foreground))
+            .collect()
+    }
+
+    #[test]
+    fn a_comment_opened_in_one_hunk_stays_open_in_the_next_hunk_of_the_file() {
+        // Enough rows in two files to take the parallel path as well.
+        let filler = "+let y = 2;\n".repeat(PARALLEL_HIGHLIGHT_MIN_ROWS);
+        for second_file in [String::new(), filler] {
+            let mut patch = concat!(
+                "diff --git a/a.rs b/a.rs\n",
+                "--- a/a.rs\n",
+                "+++ b/a.rs\n",
+                "@@ -1 +1 @@\n",
+                "+/*\n",
+                "@@ -9 +9 @@\n",
+                "+let x = 1;\n",
+            )
+            .to_owned();
+            if !second_file.is_empty() {
+                let count = second_file.lines().count();
+                patch.push_str(&format!(
+                    "diff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n@@ -0,0 +1,{count} @@\n{second_file}"
+                ));
+            }
+            let rows = parse(&patch).unwrap();
+            let contiguous =
+                parse("diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ -0,0 +1,2 @@\n+/*\n+let x = 1;\n")
+                    .unwrap();
+            assert_eq!(
+                spans_of(&rows, "+let x = 1;"),
+                spans_of(&contiguous, "+let x = 1;")
+            );
+            if !second_file.is_empty() {
+                // The open comment must not leak into the next file.
+                let plain = parse("+++ b/b.rs\n@@ -0,0 +1 @@\n+let y = 2;\n").unwrap();
+                assert_eq!(
+                    spans_of(&rows, "+let y = 2;"),
+                    spans_of(&plain, "+let y = 2;")
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_quoted_file_header_is_a_header_and_not_an_added_line() {

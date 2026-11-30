@@ -167,23 +167,25 @@ impl LaneState {
     }
 
     pub(crate) fn assign_commit(&mut self, commit: RawCommit, refs: Vec<RefBadge>) -> CommitRow {
-        let mut edges: Vec<GraphEdge> = Vec::new();
+        let mut edges: Vec<GraphEdge> = Vec::with_capacity(self.slots.len() + commit.parents.len());
 
         // 1. Locate commit.oid in active slots; collapse converging duplicates.
-        let matching_slots: Vec<usize> = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, slot)| slot.is_some_and(|s| s.oid == commit.oid).then_some(idx))
-            .collect();
-
-        let (commit_lane, commit_color) = if let Some(&first_slot) = matching_slots.first() {
-            let color = self.slots[first_slot].expect("matched slot is Some").color;
-            for &dup in &matching_slots[1..] {
-                let dup_color = self.slots[dup].expect("matched dup slot is Some").color;
-                self.slots[dup] = None;
-                edges.push(edge(dup, first_slot, true, dup_color));
+        let mut first_match: Option<usize> = None;
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if let Some(s) = *slot {
+                if s.oid == commit.oid {
+                    if let Some(first_slot) = first_match {
+                        *slot = None;
+                        edges.push(edge(idx, first_slot, true, s.color));
+                    } else {
+                        first_match = Some(idx);
+                    }
+                }
             }
+        }
+
+        let (commit_lane, commit_color) = if let Some(first_slot) = first_match {
+            let color = self.slots[first_slot].expect("matched slot is Some").color;
             (first_slot, color)
         } else {
             // Branch tip: place in first free slot or append a new lane.

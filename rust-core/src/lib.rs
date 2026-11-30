@@ -77,6 +77,7 @@ fn mutation_lock_for(common_dir: PathBuf) -> Arc<Mutex<()>> {
 
 pub struct RepoSession {
     pub(crate) path: PathBuf,
+    pub(crate) git_dir: PathBuf,
     pub(crate) sync_repo: gix::ThreadSafeRepository,
     mutation_lock: Arc<Mutex<()>>,
     dirty: Arc<AtomicBool>,
@@ -137,8 +138,10 @@ impl RepoSession {
                 stopped: Arc::clone(&stopped),
             },
         );
+        highlight::prewarm();
         Ok(Self {
             path,
+            git_dir,
             sync_repo,
             mutation_lock: mutation_lock_for(common_dir),
             dirty,
