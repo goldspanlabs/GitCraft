@@ -777,7 +777,9 @@ The core changes section 12a needs: open and resolved comments with threads, rep
 
 **Left for P4.** Comparing a viewed mark's hash with `viewed::file_diff_hash` of the current diff, the *Changes since last review* diff, and calling `apply_review_result` with the ids that were in the prompt.
 
-**Not checked.** The new review and follow-up schemas have not been run against the real Claude Code or Codex.
+**Real agents.** On macOS, one Quick review each through Claude Code and Codex accepted the new review schema, reported the earlier comment as `fixed` with a reason, and left the worktree clean (`real_claude_reviews_a_branch`, `real_codex_reviews_a_branch_and_its_commands_carry_the_runs_name`).
+
+**Not checked.** The new follow-up schema has not been run against either agent. The gateway test was not run, since it needs `GITCRAFT_TEST_GATEWAY`.
 
 ## 15a. Spike results
 
