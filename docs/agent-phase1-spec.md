@@ -326,7 +326,7 @@ Command, in the empty working directory, with the schema and output file in that
 codex exec --sandbox read-only --json --output-schema schema.json -o result.json --ephemeral --skip-git-repo-check --ignore-rules -c <no-tools settings> [-m M] [-c model_reasoning_effort="E"] -
 ```
 
-The result is read from the `-o` file. The "no-tools settings" (`NO_TOOLS` in `adapters/codex.rs`) switch off the shell, code mode, apps, plugins, hooks, web search and the rest, and `--ignore-rules` stops the user's rules from letting commands out of the sandbox. Section 12 explains why. Verified against codex-cli 0.171.0.
+The result is read from the `-o` file. The "no-tools settings" (`NO_TOOLS` in `adapters/codex.rs`) switch off the shell, code mode, sub-agents, apps, plugins, hooks, skill listings, web search and the rest, and `--ignore-rules` stops the user's rules from letting commands out of the sandbox. Section 12 explains why. Verified against codex-cli 0.171.0.
 
 ### What `finish` returns
 
@@ -461,7 +461,24 @@ Every command was run with the environment the app builds (empty, plus the base 
 
 **Codex run.** `--skip-git-repo-check` exists and is needed (without it: "Not inside a trusted directory"). `-` reads the prompt from standard input. `-c model_reasoning_effort="low"` works. The schema is accepted with `additionalProperties: false`, and refused without it. `result.json` holds exactly the JSON answer, and is left empty when a run fails. The events are `thread.started`, `turn.started`, `item.completed` (an `agent_message`, or an `error` item that is only a warning), then `turn.completed` with `usage` (its `input_tokens` includes cached input) or `error` and `turn.failed` with `error.message`. API errors arrive as JSON text inside the message. A bad key is retried for about ten seconds first. **Fixed:** token counts are read, the nested message is unwrapped, and a 401 says how to sign in.
 
-**Codex could act, not just answer (fixed).** With the original flags, a run could use the shell (a test prompt read a file outside the working folder), ChatGPT app connectors, and image generation. A user's `~/.codex/rules` that allow commands such as `git push` apply to it. The staged diff is untrusted text, so this was open to prompt injection. The adapter now passes `--ignore-rules` and switches the features off. With `features.code_mode_host=false` a prompt that asked the model to read a file or call a test MCP server got nothing: current models reach every tool through code mode. **Limits:** MCP servers in `config.toml` are still started (their tools were not callable), and a custom provider model that calls tools directly, not through code mode, might still reach an MCP tool. `--ignore-user-config` would close that but also drops the user's model and provider settings. Re-check this when Codex is updated.
+**Codex could act, not just answer (fixed).** With the original flags, a run could use the shell (a test prompt read a file outside the working folder), ChatGPT app connectors, and image generation. A user's `~/.codex/rules` that allow commands such as `git push` apply to it. The staged diff is untrusted text, so this was open to prompt injection. The adapter now passes `--ignore-rules` and switches the features off. With `features.code_mode_host=false` a prompt that asked the model to read a file or call a test MCP server got nothing: current models reach every tool through code mode. **Limits:** MCP servers in `config.toml` are still started. Their tools cannot be reached through code mode, but a direct call to one runs (see "MCP tools can still be called" below). `--ignore-user-config` would close that but also drops the user's model and provider settings. Re-check this when Codex is updated.
+
+**Sub-agents and skills (fixed, checked 2026-11-30, codex-cli 0.171.0).** `features.multi_agent=false` did not take sub-agents away from `gpt-6-luna`, `gpt-6.2-sol` or `gpt-6.2-astra`: all three were still offered `collaboration.spawn_agent`, `send_message`, `followup_task`, `interrupt_agent`, `list_agents` and `wait_agent`. These models use the second version of the feature. `gpt-5.6-luna`, which uses the first, was offered none. In a real `--ephemeral` run a spawn **succeeded**, and the sub-agent had the same tools as its parent. The adapter now passes `agents.enabled=false`, which removes them, and `features.multi_agent_v2.enabled=false`, which on its own removed nothing. It also passes `skills.include_instructions=false`, without which the user's skills were listed in the request.
+
+The adapter's flags were run in a new empty folder, both with real models and against a stand-in Responses API on `localhost` that recorded each request and asked for chosen tool calls under the same model names. Reads used throwaway files outside the working folder.
+
+| Attempt to read the file | Before | After |
+|---|---|---|
+| `functions.exec` (real run and stand-in) | `code-mode host is disabled` | The same |
+| Spawning a sub-agent | Spawned (real run and stand-in) | Not offered. A call made anyway is `unsupported call` (stand-in) |
+| `exec` in the sub-agent | `code-mode host is disabled` | No sub-agent |
+| `exec_command`, `shell` or `view_image` called directly (stand-in) | `unsupported call` | The same |
+| `read_mcp_resource` on the file, through a user's MCP server (stand-in) | The server refused the method | The same |
+| A user's MCP code tool called directly, `mcp__node_repl` `js` (stand-in) | **The file was read**, by parent and sub-agent | **The file was read** |
+
+After the change, the tools offered are `functions.exec`, `wait`, `request_user_input` and, for some models, `request_user_input_async` and `send_message_to_user_async`. `exec` cannot be removed by these settings. Its description still names nested tools (`exec_command`, `apply_patch`, MCP resource listing), and models repeat those names when asked what they have, but every call to `exec` fails. The commit message output was correct with all four models, `--ephemeral` added no session file, and `--strict-config --ignore-user-config` accepted the three new settings.
+
+**MCP tools can still be called (open).** A server from the user's `config.toml` is started, and Codex runs a direct call to one of its tools although the request never declared it. Asked to make such a call, real `gpt-6-luna` and `gpt-6.2-sol` said they could not (one run each). A custom provider, or any endpoint that returns the call, gets it run. `--sandbox read-only` does not limit reads, and whether such a tool can write or reach the network was not tested.
 
 **Models and effort.** `--model haiku` resolved to `claude-haiku-5-5`; `sonnet` and `opus` are listed aliases. Codex model names depend on the account and carry versions, so GitCraft reads them from `model/list` and uses the newest luna, sol and astra. The listed Codex models accept `low` to `max`, so `xhigh` and `max` were added. Some also accept `ultra`, which is not offered.
 
@@ -489,7 +506,7 @@ The findings above are recorded, but the spike is not fully closed. Each gap is 
 | Wording of the real Keychain permission prompt | Mac, ad-hoc build, after an update (item 6) | Not checked |
 | Deleting a Keychain item with prompts allowed | Mac (item 6) | Not checked |
 | Claude Code version that added `--safe-mode` and `--strict-mcp-config` | Claude Code release notes or a run against older versions | Partly checked: both flags are in `claude --help` for 2.1.330 (the spike's version). The earliest version that has them is not checked, and older versions fail every run |
-| Codex MCP servers in `config.toml` still start, and a custom provider may reach their tools directly | Re-check when Codex updates, or `--ignore-user-config` | Accepted gap, documented under "Codex could act" |
+| Codex MCP servers in `config.toml` still start, and a direct call to their tools runs (a stand-in API read a file this way) | Disable each server for the run (not tried), or `--ignore-user-config` | Open. Accepted before it was reproduced, so worth deciding again. See "MCP tools can still be called" |
 | Claude on Bedrock, Vertex, and admin-managed settings | Those accounts | Not checked |
 | Real gateway through `ANTHROPIC_BASE_URL` (a LiteLLM-style gateway, set in the user's shell) | A gateway test account. The app does not inherit shell variables, so the profile or **Import from my shell** must carry the value | Deferred (stashed). Tested only against a stand-in gateway. The Codex `config.toml` provider path is not configured by the app either |
 

@@ -19,8 +19,12 @@ const RESULT_FILE: &str = "result.json";
 
 /// Settings that leave the model with nothing but the text it is given. An unknown setting is
 /// ignored with a warning, so a version without one of these still runs. `code_mode_host`
-/// matters most: current models reach every tool through it, including MCP tools.
-const NO_TOOLS: [&str; 20] = [
+/// matters most: current models reach every tool through it, including MCP tools. The tool
+/// `exec` is still listed, and every call to it fails.
+///
+/// Sub-agents need `agents.enabled=false`: on 0.171.0 neither multi-agent feature setting
+/// takes them away from a model that uses the second version of them.
+const NO_TOOLS: [&str; 23] = [
     "features.shell_tool=false",
     "features.unified_exec=false",
     "features.code_mode_host=false",
@@ -30,6 +34,8 @@ const NO_TOOLS: [&str; 20] = [
     "features.remote_plugin=false",
     "features.hooks=false",
     "features.multi_agent=false",
+    "features.multi_agent_v2.enabled=false",
+    "agents.enabled=false",
     "features.computer_use=false",
     "features.browser_use=false",
     "features.browser_use_external=false",
@@ -40,6 +46,8 @@ const NO_TOOLS: [&str; 20] = [
     "features.skill_search=false",
     "features.tool_suggest=false",
     "features.sleep_tool=false",
+    // Otherwise the names and descriptions of the user's skills are sent with the prompt.
+    "skills.include_instructions=false",
     "web_search=\"disabled\"",
 ];
 
@@ -366,6 +374,9 @@ mod tests {
             "features.plugins=false",
             "features.hooks=false",
             "features.multi_agent=false",
+            "features.multi_agent_v2.enabled=false",
+            "agents.enabled=false",
+            "skills.include_instructions=false",
             "web_search=\"disabled\"",
         ] {
             assert!(
