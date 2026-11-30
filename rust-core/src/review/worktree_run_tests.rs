@@ -328,6 +328,44 @@ fn marking_an_index_entry_is_tampering() {
 }
 
 #[test]
+fn a_sparse_checkout_still_gives_the_review_every_file() {
+    for mode in ["--cone", "--no-cone"] {
+        for sparse_index in ["--sparse-index", "--no-sparse-index"] {
+            if mode == "--no-cone" && sparse_index == "--sparse-index" {
+                continue;
+            }
+            let f = fixture_with(&[("shown/a.txt", "a"), ("hidden/deep/b.txt", "b")]);
+            // The user works on the branch with only part of it checked out.
+            git(f.path(), &["switch", "-q", "topic"]);
+            let mut args = vec!["sparse-checkout", "set", mode];
+            if mode == "--cone" {
+                args.extend([sparse_index, "shown"]);
+            } else {
+                args.push("/shown/");
+            }
+            git(f.path(), &args);
+            assert!(!f.path().join("hidden").exists());
+            let settings = || {
+                (
+                    git(f.path(), &["config", "--list", "--show-origin"]),
+                    git(f.path(), &["sparse-checkout", "list"]),
+                )
+            };
+            let before = settings();
+
+            let tree = f.create();
+            for name in ["shown/a.txt", "hidden/deep/b.txt", "b.txt"] {
+                assert!(tree.path().join(name).exists(), "{mode}: {name} is missing");
+            }
+            assert!(f.session.verify_review_worktree(&tree).is_clean());
+            f.session.remove_review_worktree(tree).unwrap();
+            assert_eq!(settings(), before);
+            assert!(!f.path().join("hidden").exists());
+        }
+    }
+}
+
+#[test]
 fn no_filter_program_runs_when_the_worktree_is_made() {
     // The reviewed branch chooses which files a filter of the user's applies to.
     let f = fixture_with(&[(

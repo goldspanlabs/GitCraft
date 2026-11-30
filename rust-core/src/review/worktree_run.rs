@@ -199,7 +199,7 @@ fn without_filters(worktree: &Path) -> Result<Vec<(String, OsString)>, GitCraftE
     Ok(variables)
 }
 
-/// Writes the files of a worktree that was added without them, running no hook, file system
+/// Writes every file of a worktree that was added without them, running no hook, file system
 /// monitor, or filter. Files kept by Git LFS are left as their pointers.
 fn check_out(worktree: &Path) -> Result<(), GitCraftError> {
     // Read inside the worktree, where settings that apply only to it are in force.
@@ -215,6 +215,12 @@ fn check_out(worktree: &Path) -> Result<(), GitCraftError> {
             "core.hooksPath=/dev/null",
             "-c",
             "core.fsmonitor=false",
+            // A new worktree takes over the sparse patterns of the checkout it is made from,
+            // and the review needs every file. The user's settings are not changed.
+            "-c",
+            "core.sparseCheckout=false",
+            "-c",
+            "index.sparse=false",
             "reset",
             "--hard",
             "--quiet",
