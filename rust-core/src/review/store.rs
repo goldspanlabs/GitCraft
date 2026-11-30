@@ -45,6 +45,49 @@ struct ListFile<T> {
     /// the change, so a crash cannot leave one without the other (see `resolve_proposal`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     applied: Vec<String>,
+    /// What each applied review run came to, written with the comments it changed (see
+    /// `apply_review_result`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    results: Vec<AppliedResult>,
+}
+
+/// A finished review run, whole: its record, and what it set on the review.
+#[derive(Clone, Serialize, Deserialize)]
+struct AppliedResult {
+    run: ReviewRun,
+    intent: Option<Intent>,
+}
+
+/// What a list file records beside its items.
+#[derive(Default)]
+struct Notes {
+    applied: Vec<String>,
+    results: Vec<AppliedResult>,
+}
+
+/// Finishes the job if the app stopped part way through saving a review's result. The comments
+/// and the whole result are written first, so the run's record and the review can be brought up
+/// to date from them. A review that is already up to date is left as it is, so nothing set
+/// since is replaced. Returns whether `runs` changed.
+fn recover(results: &[AppliedResult], review: &mut Review, runs: &mut [ReviewRun]) -> bool {
+    let mut changed = false;
+    for result in results {
+        let Some(run) = runs.iter_mut().find(|r| r.id == result.run.id) else {
+            continue;
+        };
+        if run.state.is_active() {
+            *run = result.run.clone();
+            changed = true;
+        }
+    }
+    if let Some(latest) = results.last() {
+        let finished = latest.run.finished_at_ms;
+        if review.last_reviewed_at_ms < finished {
+            review.last_reviewed_at_ms = finished;
+            review.intent = latest.intent.clone();
+        }
+    }
+    changed
 }
 
 fn current_version() -> u32 {
@@ -332,37 +375,41 @@ impl ReviewStore {
         self.read_list_with(dir, file, true)
     }
 
-    /// The proposals already applied, kept in `file` next to the items they changed.
-    fn read_applied(&self, dir: &Path, file: &str) -> Vec<String> {
+    /// What `file` records beside the items it holds.
+    fn read_notes(&self, dir: &Path, file: &str) -> Notes {
         read_json::<ListFile<serde_json::Value>>(&dir.join(file))
-            .map(|list| list.applied)
+            .map(|list| Notes {
+                applied: list.applied,
+                results: list.results,
+            })
             .unwrap_or_default()
     }
 
-    /// Writes the items and keeps the record of applied proposals as it was.
+    /// Writes the items and keeps the file's notes as they were.
     fn write_list<T: Serialize>(
         &self,
         dir: &Path,
         file: &str,
         items: Vec<T>,
     ) -> Result<(), GitCraftError> {
-        let applied = self.read_applied(dir, file);
-        self.write_list_applied(dir, file, items, applied)
+        let notes = self.read_notes(dir, file);
+        self.write_list_noted(dir, file, items, notes)
     }
 
-    fn write_list_applied<T: Serialize>(
+    fn write_list_noted<T: Serialize>(
         &self,
         dir: &Path,
         file: &str,
         items: Vec<T>,
-        applied: Vec<String>,
+        notes: Notes,
     ) -> Result<(), GitCraftError> {
         write_json(
             &dir.join(file),
             &ListFile {
                 schema_version: SCHEMA_VERSION,
                 items,
-                applied,
+                applied: notes.applied,
+                results: notes.results,
             },
         )
     }
@@ -376,6 +423,13 @@ impl ReviewStore {
         let dir = self.review_dir(id)?;
         let _guard = self.lock()?;
         let mut review = self.load_review(id)?;
+        let results = self.read_notes(&dir, "comments.json").results;
+        // A runs file that cannot be read is left for whatever needs it to report.
+        if let Ok(mut runs) = read_json::<ListFile<ReviewRun>>(&dir.join("runs.json")) {
+            if recover(&results, &mut review, &mut runs.items) {
+                self.write_list(&dir, "runs.json", runs.items)?;
+            }
+        }
         let result = change(self, &dir, &mut review)?;
         // A comments file that cannot be read leaves the last counts as they were.
         if let Ok(list) = read_json::<ListFile<Comment>>(&dir.join("comments.json")) {
@@ -567,7 +621,7 @@ impl ReviewStore {
     pub fn read_review(&self, id: &str) -> Result<ReviewDetail, GitCraftError> {
         let dir = self.review_dir(id)?;
         let review = self.load_review_with(id, false)?;
-        let runs: Vec<ReviewRun> = self.read_list_with(&dir, "runs.json", false)?;
+        let mut runs: Vec<ReviewRun> = self.read_list_with(&dir, "runs.json", false)?;
         let comments: Vec<Comment> = self.read_list_with(&dir, "comments.json", false)?;
         let instructions: Vec<StandingInstruction> =
             self.read_list_with(&dir, "instructions.json", false)?;
@@ -578,6 +632,9 @@ impl ReviewStore {
         // is the truth, so the review follows it, and a success at an older head cannot make
         // the current one look reviewed.
         let mut review = review;
+        // Shown whole, and saved by the next change.
+        let results = self.read_notes(&dir, "comments.json").results;
+        recover(&results, &mut review, &mut runs);
         if let Some(latest) = runs.iter().rev().find(|r| r.kind == RunKind::Review) {
             review.head_oid = latest.head_oid.clone();
             review.base_oid = latest.base_oid.clone();
@@ -780,7 +837,7 @@ impl ReviewStore {
                 .find(|r| r.id == run.id)
                 .ok_or_else(|| GitCraftError::message("That run is not part of this review."))?;
             if !stored.state.is_active() {
-                let applied = store.read_applied(dir, "comments.json");
+                let applied = store.read_notes(dir, "comments.json").applied;
                 return if applied.contains(&stored.id) {
                     Ok(stored)
                 } else {
@@ -791,7 +848,7 @@ impl ReviewStore {
                 return Err(GitCraftError::message("That run was not a review."));
             }
             // The commits and the start are the ones recorded when the run began.
-            let mut done = ReviewRun {
+            let run = ReviewRun {
                 review_id: id.to_owned(),
                 kind: stored.kind,
                 head_oid: stored.head_oid,
@@ -800,88 +857,88 @@ impl ReviewStore {
                 started_at_ms: stored.started_at_ms,
                 ..run
             };
-            done.counts = Some(store.apply_to_comments(dir, id, &done, &parsed, sent)?);
-            done.summary = Some(parsed.summary.clone());
-            done.suggested_verdict = parsed.suggested_verdict.clone();
-            done.dropped_items = parsed.dropped_items.saturating_add(parsed.dropped_for_cap);
+            let done = store.apply_to_comments(dir, &run, &parsed, sent)?;
             review.intent = parsed.intent.clone();
             store.replace_run(dir, review, done.clone())?;
             Ok(done)
         })
     }
 
-    /// The comment half of `apply_review_result`, in one file write. The run is noted in the
-    /// same write, so if the app stops before the run's record is saved, finishing the job
-    /// does not add the findings twice. For callers inside `mutate`.
+    /// The first write of `apply_review_result`: the comments, the run's finished record, and
+    /// a note that the run is applied, all in one file. If the app stops before the other files
+    /// are saved, `recover` completes them from this, and nothing is added twice. For callers
+    /// inside `mutate`.
     fn apply_to_comments(
         &self,
         dir: &Path,
-        id: &str,
         run: &ReviewRun,
         parsed: &ParsedReview,
         sent: &[String],
-    ) -> Result<ReviewCounts, GitCraftError> {
+    ) -> Result<ReviewRun, GitCraftError> {
         let mut comments: Vec<Comment> = self.read_list(dir, "comments.json")?;
-        let mut applied = self.read_applied(dir, "comments.json");
-        if !applied.contains(&run.id) {
-            let now = now_ms();
-            for check in parsed
-                .checks
-                .iter()
-                .filter(|c| sent.contains(&c.comment_id))
-            {
-                // The user may have removed their comment while the agent was working.
-                let Some(comment) = comments.iter_mut().find(|c| c.id == check.comment_id) else {
-                    continue;
-                };
-                comment.checks.push(CommentCheck {
-                    run_id: run.id.clone(),
-                    head_oid: run.head_oid.clone(),
-                    report: check.report,
-                    anchor: check.anchor.clone(),
-                    reason: check.reason.clone(),
-                });
-                // A choice the user made after the run began stands.
-                let reopened_since = comment
-                    .reopened_at_ms
-                    .is_some_and(|at| at > run.started_at_ms.unwrap_or(0));
-                if check.report == Report::Fixed
-                    && comment.status == CommentStatus::Open
-                    && !reopened_since
-                {
-                    comment.status = CommentStatus::Resolved;
-                    comment.resolved_by = Some(Resolver::Agent);
-                }
-                comment.updated_at_ms = now;
-            }
-            for finding in parsed.findings.iter().cloned() {
-                let mut comment = finding.into_comment(&run.id, &run.head_oid);
-                validate_comment(&comment)?;
-                comment.id = new_id()?;
-                comment.review_id = id.to_owned();
-                comment.created_at_ms = now;
-                comment.updated_at_ms = now;
-                comments.push(comment);
-            }
-            applied.push(run.id.clone());
-            self.write_list_applied(dir, "comments.json", comments.clone(), applied)?;
+        let mut notes = self.read_notes(dir, "comments.json");
+        if let Some(saved) = notes.results.iter().find(|r| r.run.id == run.id) {
+            return Ok(saved.run.clone());
         }
+        let now = now_ms();
         let mut counts = ReviewCounts::default();
-        for comment in &comments {
-            if comment.run_id.as_deref() == Some(run.id.as_str()) {
-                counts.new += 1;
-            }
-            let Some(check) = comment.checks.iter().find(|c| c.run_id == run.id) else {
+        for check in parsed
+            .checks
+            .iter()
+            .filter(|c| sent.contains(&c.comment_id))
+        {
+            // The user may have removed their comment while the agent was working.
+            let Some(comment) = comments.iter_mut().find(|c| c.id == check.comment_id) else {
                 continue;
             };
-            if comment.status == CommentStatus::Open {
-                counts.still_open += 1;
-            } else if check.report == Report::Fixed && comment.resolved_by == Some(Resolver::Agent)
+            comment.checks.push(CommentCheck {
+                run_id: run.id.clone(),
+                head_oid: run.head_oid.clone(),
+                report: check.report,
+                anchor: check.anchor.clone(),
+                reason: check.reason.clone(),
+            });
+            // A choice the user made after the run began stands.
+            let reopened_since = comment
+                .reopened_at_ms
+                .is_some_and(|at| at > run.started_at_ms.unwrap_or(0));
+            if check.report == Report::Fixed
+                && comment.status == CommentStatus::Open
+                && !reopened_since
             {
+                comment.status = CommentStatus::Resolved;
+                comment.resolved_by = Some(Resolver::Agent);
                 counts.fixed += 1;
+            } else if comment.status == CommentStatus::Open {
+                counts.still_open += 1;
             }
+            comment.updated_at_ms = now;
         }
-        Ok(counts)
+        for finding in parsed.findings.iter().cloned() {
+            let mut comment = finding.into_comment(&run.id, &run.head_oid);
+            validate_comment(&comment)?;
+            comment.id = new_id()?;
+            comment.review_id = run.review_id.clone();
+            comment.created_at_ms = now;
+            comment.updated_at_ms = now;
+            comments.push(comment);
+            counts.new += 1;
+        }
+        let done = ReviewRun {
+            finished_at_ms: run.finished_at_ms.or(Some(now)),
+            counts: Some(counts),
+            summary: Some(parsed.summary.clone()),
+            suggested_verdict: parsed.suggested_verdict.clone(),
+            dropped_items: parsed.dropped_items.saturating_add(parsed.dropped_for_cap),
+            ..run.clone()
+        };
+        notes.applied.push(run.id.clone());
+        notes.results.push(AppliedResult {
+            run: done.clone(),
+            intent: parsed.intent.clone(),
+        });
+        self.write_list_noted(dir, "comments.json", comments, notes)?;
+        Ok(done)
     }
 
     // ----- comments -----
@@ -1279,8 +1336,8 @@ impl ReviewStore {
             // The change and the note that it was made go into one file write. If the app
             // stops before the answer below is saved, the proposal is still pending, and
             // answering it again finishes the job without making the change twice.
-            let mut applied = store.read_applied(dir, "comments.json");
-            let already_applied = applied.contains(&proposal.id);
+            let mut notes = store.read_notes(dir, "comments.json");
+            let already_applied = notes.applied.contains(&proposal.id);
             if !accept && already_applied {
                 return Err(GitCraftError::message(
                     "That proposal was already applied. Accept it to finish.",
@@ -1311,8 +1368,8 @@ impl ReviewStore {
                     comment.resolved_by = Some(Resolver::Agent);
                 }
                 comment.updated_at_ms = now;
-                applied.push(proposal.id.clone());
-                store.write_list_applied(dir, "comments.json", comments, applied)?;
+                notes.applied.push(proposal.id.clone());
+                store.write_list_noted(dir, "comments.json", comments, notes)?;
             }
             store.append_entry(
                 dir,

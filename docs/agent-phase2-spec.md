@@ -777,6 +777,11 @@ The core changes section 12a needs: open and resolved comments with threads, rep
 
 **Left for P4.** Comparing a viewed mark's hash with `viewed::file_diff_hash` of the current diff, the *Changes since last review* diff, and calling `apply_review_result` with the ids that were in the prompt.
 
+**Changed after Copilot's review (3 comments).**
+
+- A review run's record, counts, and intent are written in the same file write as its comment changes. If the app stops before `runs.json` or `review.json` is saved, reading the review shows the whole result, and the next change saves it. The reviews list can lag until then.
+- `viewed::file_diff_hash` reads the diff's own text, so changes past the diff view's 20,000-row limit count. It includes file modes, and for a binary file its content ids.
+
 **Real agents.** On macOS, one Quick review each through Claude Code and Codex accepted the new review schema, reported the earlier comment as `fixed` with a reason, and left the worktree clean (`real_claude_reviews_a_branch`, `real_codex_reviews_a_branch_and_its_commands_carry_the_runs_name`).
 
 **Not checked.** The new follow-up schema has not been run against either agent. The gateway test was not run, since it needs `GITCRAFT_TEST_GATEWAY`.

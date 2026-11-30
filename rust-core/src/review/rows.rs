@@ -80,7 +80,7 @@ pub fn files_in_diff(rows: &[ReviewDiffRow]) -> Vec<String> {
 /// The path in a `diff --git a/X b/X` line. Renames are turned off when the diff is read,
 /// so both sides name the same file. Returns `None` for any other line, or a name that is not
 /// valid text.
-fn path_from_diff_line(line: &str) -> Option<String> {
+pub(super) fn path_from_diff_line(line: &str) -> Option<String> {
     let rest = line.strip_prefix("diff --git ")?;
     if rest.starts_with('"') {
         let (left, after) = take_quoted(rest)?;

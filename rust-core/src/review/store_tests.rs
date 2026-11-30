@@ -1826,35 +1826,126 @@ fn a_comment_the_user_resolved_during_the_run_keeps_the_user_as_resolver() {
     );
 }
 
+/// Saves what `apply_review_result` writes first, and stops there, as if the app had quit.
+fn apply_and_stop(
+    store: &ReviewStore,
+    review: &Review,
+    run: &ReviewRun,
+    result: &ParsedReview,
+    sent: &[String],
+) {
+    store
+        .mutate(&review.id, |store, dir, _| {
+            store.apply_to_comments(dir, &finished(run.clone()), result, sent)
+        })
+        .unwrap();
+}
+
+fn with_intent(mut result: ParsedReview) -> ParsedReview {
+    result.intent = Some(Intent {
+        text: "Cache tokens".into(),
+        source: IntentSource::Inferred,
+    });
+    result
+}
+
 #[test]
-fn an_interrupted_apply_can_be_finished() {
+fn an_interrupted_apply_is_whole_when_it_is_next_read() {
     let (_d, store) = store();
     let review = make(&store);
     let c = mine(&store, &review);
     let run = started(&store, &review);
-    let result = parsed(vec![check(&c.id, Report::Fixed)], 2);
+    let result = with_intent(parsed(vec![check(&c.id, Report::Fixed)], 2));
     let ids = [c.id.clone()];
-    // The comments are saved, and the app stops before the run's record is.
+    apply_and_stop(&store, &review, &run, &result, &ids);
+
+    let detail = store.read_review(&review.id).unwrap();
+    assert_eq!(detail.runs[0].state, RunOutcome::Succeeded);
+    let counts = Some(ReviewCounts {
+        fixed: 1,
+        still_open: 0,
+        new: 2,
+    });
+    assert_eq!(detail.runs[0].counts, counts);
+    assert_eq!(detail.runs[0].summary.as_deref(), Some("One sentence."));
+    assert_eq!(detail.review.intent, result.intent);
+    assert_eq!(detail.review.last_reviewed_at_ms, Some(2));
+
+    // The user changes a comment before the result is applied again. The counts are the ones
+    // of the review, not of the comments as they are now.
     store
-        .mutate(&review.id, |store, dir, _| {
-            store.apply_to_comments(dir, &review.id, &finished(run.clone()), &result, &ids)
-        })
+        .set_comment_status(&review.id, &c.id, CommentStatus::Open)
         .unwrap();
     let done = store
-        .apply_review_result(&review.id, finished(run), result, &ids)
+        .apply_review_result(&review.id, finished(run), result.clone(), &ids)
         .unwrap();
-    assert_eq!(done.state, RunOutcome::Succeeded);
-    assert_eq!(
-        done.counts,
-        Some(ReviewCounts {
-            fixed: 1,
-            still_open: 0,
-            new: 2
-        })
-    );
+    assert_eq!(done.counts, counts);
     let detail = store.read_review(&review.id).unwrap();
     assert_eq!(detail.comments.len(), 3);
     assert_eq!(detail.comments[0].checks.len(), 1);
+    assert_eq!(detail.comments[0].status, CommentStatus::Open);
+    assert_eq!(detail.review.intent, result.intent);
+    assert_eq!(
+        store.list_reviews().unwrap()[0].last_reviewed_at_ms,
+        Some(2)
+    );
+}
+
+#[test]
+fn an_interrupted_apply_lets_the_next_run_start() {
+    let (_d, store) = store();
+    let review = make(&store);
+    let run = started(&store, &review);
+    apply_and_stop(&store, &review, &run, &parsed(vec![], 1), &[]);
+    started(&store, &review);
+    let detail = store.read_review(&review.id).unwrap();
+    assert_eq!(detail.runs[0].state, RunOutcome::Succeeded);
+}
+
+#[test]
+fn a_stop_before_the_review_file_is_saved_keeps_the_intent_and_time() {
+    let (dir, store) = store();
+    let review = make(&store);
+    let run = started(&store, &review);
+    let path = review_dir(&dir, &review.id).join("review.json");
+    let before = fs::read(&path).unwrap();
+    let result = with_intent(parsed(vec![], 0));
+    store
+        .apply_review_result(&review.id, finished(run.clone()), result.clone(), &[])
+        .unwrap();
+    fs::write(&path, before).unwrap(); // the last of the three writes never happened
+
+    let read = store.read_review(&review.id).unwrap().review;
+    assert_eq!(read.intent, result.intent);
+    assert_eq!(read.last_reviewed_at_ms, Some(2));
+    store
+        .apply_review_result(&review.id, finished(run), result.clone(), &[])
+        .unwrap();
+    assert_eq!(
+        store.list_reviews().unwrap()[0].last_reviewed_at_ms,
+        Some(2)
+    );
+}
+
+#[test]
+fn recovering_a_run_never_replaces_a_later_intent() {
+    let (_d, store) = store();
+    let review = make(&store);
+    let run = started(&store, &review);
+    store
+        .apply_review_result(
+            &review.id,
+            finished(run),
+            with_intent(parsed(vec![], 0)),
+            &[],
+        )
+        .unwrap();
+    let later = Some(Intent {
+        text: "Set afterwards".into(),
+        source: IntentSource::User,
+    });
+    store.set_intent(&review.id, later.clone()).unwrap();
+    assert_eq!(store.read_review(&review.id).unwrap().review.intent, later);
 }
 
 #[test]
