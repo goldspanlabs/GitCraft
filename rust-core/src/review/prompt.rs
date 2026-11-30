@@ -54,6 +54,9 @@ pub struct ReviewPrompt {
     pub stdin: String,
     /// The id on the data markers, kept so a test or a log can say which one was used.
     pub delimiter: String,
+    /// The comments the agent was shown and asked about, in order. The same ids go to the
+    /// parser and to the store, so the three cannot disagree.
+    pub sent_comment_ids: Vec<String>,
 }
 
 pub fn depth_text(depth: ReviewDepth) -> &'static str {
@@ -265,6 +268,11 @@ pub fn build_review_prompt(
         instruction,
         stdin,
         delimiter,
+        sent_comment_ids: comments
+            .iter()
+            .filter(|c| c.status == CommentStatus::Open)
+            .map(|c| c.id.clone())
+            .collect(),
     }
 }
 
@@ -385,6 +393,7 @@ pub fn build_follow_up_prompt(
         instruction,
         stdin,
         delimiter,
+        sent_comment_ids: vec![comment.id.clone()],
     }
 }
 

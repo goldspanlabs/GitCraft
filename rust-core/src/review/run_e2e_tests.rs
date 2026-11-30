@@ -134,6 +134,7 @@ fn prompt() -> ReviewPrompt {
         instruction: "Review this.".into(),
         stdin: "the data".into(),
         delimiter: "0123".into(),
+        sent_comment_ids: vec![],
     }
 }
 

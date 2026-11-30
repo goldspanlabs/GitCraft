@@ -778,9 +778,23 @@ impl ReviewStore {
         })
     }
 
-    /// Replaces a run's record. A run that has finished cannot be changed again.
+    /// Replaces a run's record. A run that has finished cannot be changed again. A review run
+    /// cannot be marked succeeded here: only `apply_review_result` does that, with what the
+    /// run found.
     pub fn update_run(&self, id: &str, run: ReviewRun) -> Result<(), GitCraftError> {
-        self.mutate(id, |store, dir, review| store.replace_run(dir, review, run))
+        self.mutate(id, |store, dir, review| {
+            let runs: Vec<ReviewRun> = store.read_list(dir, "runs.json")?;
+            let saves_success = run.state == RunOutcome::Succeeded
+                && runs
+                    .iter()
+                    .any(|r| r.id == run.id && r.kind == RunKind::Review && r.state.is_active());
+            if saves_success {
+                return Err(GitCraftError::message(
+                    "A review run succeeds only when its result is saved.",
+                ));
+            }
+            store.replace_run(dir, review, run)
+        })
     }
 
     /// For callers inside `mutate`: replaces an active run's record.

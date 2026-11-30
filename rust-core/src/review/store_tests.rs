@@ -512,7 +512,9 @@ fn only_one_run_per_review_may_be_active() {
     let mut done = first.clone();
     done.state = RunOutcome::Succeeded;
     done.finished_at_ms = Some(42);
-    store.update_run(&review.id, done.clone()).unwrap();
+    let done = store
+        .apply_review_result(&review.id, done, parsed(vec![], 0), &[])
+        .unwrap();
     assert_eq!(
         store
             .read_review(&review.id)
@@ -2082,4 +2084,19 @@ fn the_list_counts_comments_and_search_finds_them() {
         .search_reviews("nothing like this")
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn only_applying_a_result_can_mark_a_review_run_succeeded() {
+    let (_d, store) = store();
+    let review = make(&store);
+    let run = started(&store, &review);
+    assert!(store.update_run(&review.id, finished(run.clone())).is_err());
+    assert_eq!(
+        store.read_review(&review.id).unwrap().runs[0].state,
+        RunOutcome::Running
+    );
+    store
+        .apply_review_result(&review.id, finished(run), parsed(vec![], 0), &[])
+        .unwrap();
 }
