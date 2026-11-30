@@ -9,8 +9,10 @@ use super::*;
 use crate::{
     agents::{AgentAdapter, AgentTaskKind, EnvVar, RunSnapshot, RunState},
     review::{
-        context::RefKind, worktree_run::TamperCheck, CommentStatus, FocusToggles, ReviewAgent,
-        ReviewCounts, ReviewDepth, RunKind, RunOutcome,
+        context::RefKind, parse::parse_follow_up_result, worktree_run::TamperCheck, Comment,
+        CommentOrigin, CommentStatus, FocusToggles, Message, MessageKind, MessageRole,
+        MessageState, Pointer, ProposalState, ReviewAgent, ReviewCounts, ReviewDepth, RunKind,
+        RunOutcome, Severity,
     },
 };
 
@@ -506,4 +508,233 @@ fn another_session_can_finish_the_run() {
         matches!(result, ReviewRunResult::Saved { .. }),
         "{result:?}"
     );
+}
+
+// ----- follow-ups -----
+
+/// A saved review with one comment, and a message from the user on it.
+fn with_question() -> (tempfile::TempDir, RepoSession, Review, String, String) {
+    let (repo, session, review, run) = prepared();
+    finish(&session, &review, &run, done(RunState::Succeeded, ANSWER));
+    let comment = read(&session, &review).comments[0].id.clone();
+    let message = session
+        .review_store()
+        .append_message(
+            &review.id,
+            Message {
+                id: String::new(),
+                review_id: String::new(),
+                role: MessageRole::User,
+                kind: MessageKind::Text,
+                text: "Why does this matter?".into(),
+                pointer: Some(Pointer {
+                    comment_id: Some(comment.clone()),
+                    path: None,
+                    line_start: None,
+                    line_end: None,
+                }),
+                state: MessageState::Queued,
+                run_id: None,
+                created_at_ms: 0,
+            },
+        )
+        .unwrap();
+    (repo, session, review, comment, message.id)
+}
+
+fn reply(comment: &str) -> String {
+    format!(
+        r#"{{"answer":"Because.","proposals":[{{"kind":"withdraw","target_comment_id":"{comment}","new_title":null,"new_rationale":null,"new_severity":null}}]}}"#
+    )
+}
+
+#[test]
+fn a_follow_up_replies_in_the_thread_and_changes_no_comment() {
+    let (_repo, session, review, comment, message) = with_question();
+    let before = read(&session, &review);
+    let run = session
+        .prepare_follow_up_run(&review.id, &message, options())
+        .unwrap();
+    assert_eq!(run.request.task, AgentTaskKind::ReviewFollowUp);
+    assert!(run.request.stdin_text.contains("Why does this matter?"));
+    let result = finish(
+        &session,
+        &review,
+        &run,
+        done(RunState::Succeeded, &reply(&comment)),
+    );
+    assert!(
+        matches!(result, ReviewRunResult::Saved { .. }),
+        "{result:?}"
+    );
+    let after = read(&session, &review);
+    let thread: Vec<_> = after
+        .conversation
+        .messages
+        .iter()
+        .map(|m| (m.role, m.text.as_str(), m.state))
+        .collect();
+    assert_eq!(
+        thread,
+        [
+            (
+                MessageRole::User,
+                "Why does this matter?",
+                MessageState::Delivered
+            ),
+            (MessageRole::Agent, "Because.", MessageState::Sent),
+        ]
+    );
+    let answer = &after.conversation.messages[1];
+    assert_eq!(answer.run_id.as_deref(), Some(run.run_id.as_str()));
+    assert_eq!(
+        answer.pointer.as_ref().unwrap().comment_id.as_deref(),
+        Some(comment.as_str())
+    );
+    assert_eq!(after.conversation.proposals.len(), 1);
+    assert_eq!(
+        after.conversation.proposals[0].state,
+        ProposalState::Pending
+    );
+    assert_eq!(after.comments, before.comments);
+    assert_eq!(after.review.head_oid, before.review.head_oid);
+    assert!(!work_dir(&run).exists());
+}
+
+#[test]
+fn a_follow_up_runs_at_the_reviewed_commit_after_the_branch_moves() {
+    let (repo, session, review, _comment, message) = with_question();
+    let reviewed = git(repo.path(), &["rev-parse", "topic"]);
+    move_topic(repo.path());
+    let run = session
+        .prepare_follow_up_run(&review.id, &message, options())
+        .unwrap();
+    assert_eq!(git(&work_dir(&run), &["rev-parse", "HEAD"]), reviewed);
+    assert!(!run.request.stdin_text.contains("+charlie"));
+}
+
+#[test]
+fn applying_a_follow_up_twice_adds_one_reply() {
+    let (_repo, session, review, comment, message) = with_question();
+    let run = session
+        .prepare_follow_up_run(&review.id, &message, options())
+        .unwrap();
+    let store = session.review_store();
+    let mut record = read(&session, &review).runs[1].clone();
+    assert_eq!(record.id, run.run_id);
+    record.state = RunOutcome::Succeeded;
+    let asked = read(&session, &review).comments[0].clone();
+    let parsed = parse_follow_up_result(&reply(&comment), &asked);
+    let first = store
+        .apply_follow_up(&review.id, record.clone(), parsed.clone(), &message)
+        .unwrap();
+    let again = store
+        .apply_follow_up(&review.id, record, parsed, &message)
+        .unwrap();
+    assert_eq!(first, again);
+    let conversation = read(&session, &review).conversation;
+    assert_eq!(conversation.messages.len(), 2);
+    assert_eq!(conversation.proposals.len(), 1);
+    session.discard_review_run(&review.id, &run.run_id).unwrap();
+}
+
+#[test]
+fn a_saved_reply_is_not_lost_when_gitcraft_quits_before_recording_the_run() {
+    let (repo, session, review, comment, message) = with_question();
+    let run = session
+        .prepare_follow_up_run(&review.id, &message, options())
+        .unwrap();
+    let path = repo
+        .path()
+        .join(".git/gitcraft/reviews")
+        .join(&review.id)
+        .join("runs.json");
+    let before = fs::read(&path).unwrap();
+    finish(
+        &session,
+        &review,
+        &run,
+        done(RunState::Succeeded, &reply(&comment)),
+    );
+    fs::write(&path, before).unwrap(); // the run's record was never saved
+    let store = session.review_store();
+    assert_eq!(
+        store.fail_abandoned_runs(&review.id, &|_| false).unwrap(),
+        0
+    );
+    assert_eq!(read(&session, &review).runs[1].state, RunOutcome::Succeeded);
+}
+
+#[test]
+fn an_empty_reply_fails_the_run() {
+    let (_repo, session, review, _comment, message) = with_question();
+    let run = session
+        .prepare_follow_up_run(&review.id, &message, options())
+        .unwrap();
+    let result = finish(&session, &review, &run, done(RunState::Succeeded, "  "));
+    assert!(
+        matches!(result, ReviewRunResult::Failed { .. }),
+        "{result:?}"
+    );
+    let conversation = read(&session, &review).conversation;
+    assert_eq!(conversation.messages.len(), 1);
+    assert_eq!(conversation.messages[0].state, MessageState::Queued);
+}
+
+#[test]
+fn a_follow_up_needs_a_finished_review() {
+    let (_repo, session, review) = reviewed_fixture();
+    let store = session.review_store();
+    let comment = store
+        .add_comment(
+            &review.id,
+            Comment {
+                id: String::new(),
+                review_id: String::new(),
+                run_id: None,
+                origin: CommentOrigin::Human,
+                commit_oid: review.head_oid.clone(),
+                path: "b.txt".into(),
+                line_start: 1,
+                line_end: 1,
+                severity: Severity::Info,
+                category: "note".into(),
+                title: "Mine".into(),
+                rationale: String::new(),
+                suggested_patch: None,
+                confidence: None,
+                status: CommentStatus::Open,
+                resolved_by: None,
+                reopened_at_ms: None,
+                checks: vec![],
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            },
+        )
+        .unwrap();
+    let message = store
+        .append_message(
+            &review.id,
+            Message {
+                id: String::new(),
+                review_id: String::new(),
+                role: MessageRole::User,
+                kind: MessageKind::Text,
+                text: "?".into(),
+                pointer: Some(Pointer {
+                    comment_id: Some(comment.id),
+                    path: None,
+                    line_start: None,
+                    line_end: None,
+                }),
+                state: MessageState::Sent,
+                run_id: None,
+                created_at_ms: 0,
+            },
+        )
+        .unwrap();
+    assert!(session
+        .prepare_follow_up_run(&review.id, &message.id, options())
+        .is_err());
+    assert!(read(&session, &review).runs.is_empty());
 }

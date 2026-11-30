@@ -18,7 +18,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use super::{
     model::*,
-    parse::ParsedReview,
+    parse::{ParsedFollowUp, ParsedReview},
     snapshot::{self, is_oid, SnapshotHeader},
 };
 use crate::GitCraftError;
@@ -970,9 +970,18 @@ impl ReviewStore {
         }
         self.mutate(id, |store, dir, _| {
             let mut runs: Vec<ReviewRun> = store.read_list(dir, "runs.json")?;
+            let conversation = store.read_conversation(dir).unwrap_or_default();
             let mut failed = 0;
+            let mut changed = false;
             for run in runs.iter_mut().filter(|r| r.state.is_active()) {
                 if run.owner.as_deref().is_some_and(alive) {
+                    continue;
+                }
+                changed = true;
+                // A reply that was saved is not lost because the run's record was not.
+                if run.kind == RunKind::FollowUp && has_answer(&conversation, &run.id) {
+                    run.state = RunOutcome::Succeeded;
+                    run.finished_at_ms = Some(now_ms());
                     continue;
                 }
                 run.state = RunOutcome::Failed;
@@ -980,10 +989,100 @@ impl ReviewStore {
                 run.finished_at_ms = Some(now_ms());
                 failed += 1;
             }
-            if failed > 0 {
+            if changed {
                 store.write_list(dir, "runs.json", runs)?;
             }
             Ok(failed)
+        })
+    }
+
+    /// Stores a follow-up that succeeded: its proposals, that the message it answers was
+    /// delivered, and the reply in that message's thread. It changes no comment. Applying the
+    /// same run again adds only what is missing.
+    pub fn apply_follow_up(
+        &self,
+        id: &str,
+        run: ReviewRun,
+        parsed: ParsedFollowUp,
+        message_id: &str,
+    ) -> Result<ReviewRun, GitCraftError> {
+        if run.kind != RunKind::FollowUp || run.state != RunOutcome::Succeeded {
+            return Err(GitCraftError::message(
+                "Only a follow-up that succeeded has a reply to save.",
+            ));
+        }
+        check_text("answer", &parsed.answer, MAX_TEXT_BYTES)?;
+        self.mutate(id, |store, dir, review| {
+            let runs: Vec<ReviewRun> = store.read_list(dir, "runs.json")?;
+            let stored = runs
+                .into_iter()
+                .find(|r| r.id == run.id && r.kind == RunKind::FollowUp)
+                .ok_or_else(|| {
+                    GitCraftError::message("That follow-up is not part of this review.")
+                })?;
+            let conversation = store.read_conversation(dir)?;
+            let answered = has_answer(&conversation, &run.id);
+            if !stored.state.is_active() {
+                return if answered {
+                    Ok(stored)
+                } else {
+                    Err(GitCraftError::message("That run has already finished."))
+                };
+            }
+            let question = conversation
+                .messages
+                .iter()
+                .find(|m| m.id == message_id)
+                .ok_or_else(|| GitCraftError::message("That message no longer exists."))?;
+            if !answered {
+                let mut entries = Vec::new();
+                for proposal in &parsed.proposals {
+                    let mut proposal = proposal.clone().into_proposal(&run.id);
+                    // Left from an attempt that stopped before the reply was written.
+                    let saved = conversation.proposals.iter().any(|p| {
+                        p.run_id == proposal.run_id
+                            && p.kind == proposal.kind
+                            && p.target_comment_id == proposal.target_comment_id
+                            && p.new_title == proposal.new_title
+                            && p.new_rationale == proposal.new_rationale
+                            && p.new_severity == proposal.new_severity
+                    });
+                    if !saved {
+                        proposal.id = new_id()?;
+                        proposal.review_id = id.to_owned();
+                        entries.push(ConversationEntry::Proposal(Box::new(proposal)));
+                    }
+                }
+                if question.state != MessageState::Delivered {
+                    entries.push(ConversationEntry::MessageDelivered {
+                        message_id: message_id.to_owned(),
+                    });
+                }
+                // Last, so that its presence says the rest was written.
+                entries.push(ConversationEntry::Message(Message {
+                    id: new_id()?,
+                    review_id: id.to_owned(),
+                    role: MessageRole::Agent,
+                    kind: MessageKind::Answer,
+                    text: parsed.answer.clone(),
+                    pointer: question.pointer.clone(),
+                    state: MessageState::Sent,
+                    run_id: Some(run.id.clone()),
+                    created_at_ms: now_ms(),
+                }));
+                store.append_entries(dir, &entries)?;
+            }
+            let done = ReviewRun {
+                review_id: id.to_owned(),
+                head_oid: stored.head_oid,
+                base_oid: stored.base_oid,
+                merge_base_oid: stored.merge_base_oid,
+                started_at_ms: stored.started_at_ms,
+                dropped_items: parsed.dropped_items,
+                ..run
+            };
+            store.replace_run(dir, review, done.clone())?;
+            Ok(done)
         })
     }
 
@@ -1228,9 +1327,21 @@ impl ReviewStore {
     /// Adds one line. A line is one `write`, followed by a sync. If a crash left the last line
     /// without its newline, a newline goes first so the new entry is not glued onto it.
     fn append_entry(&self, dir: &Path, entry: &ConversationEntry) -> Result<(), GitCraftError> {
+        self.append_entries(dir, std::slice::from_ref(entry))
+    }
+
+    /// Adds several lines as one `write`, in order.
+    fn append_entries(
+        &self,
+        dir: &Path,
+        entries: &[ConversationEntry],
+    ) -> Result<(), GitCraftError> {
         let path = dir.join("conversation.jsonl");
-        let mut line = serde_json::to_string(entry).map_err(GitCraftError::from_display)?;
-        line.push('\n');
+        let mut line = String::new();
+        for entry in entries {
+            line.push_str(&serde_json::to_string(entry).map_err(GitCraftError::from_display)?);
+            line.push('\n');
+        }
         // Reads and writes both work on this handle, and every write goes to the end. Only the
         // last byte is looked at, so a long conversation does not cost a read of all of it
         // for each new entry.
@@ -1426,6 +1537,14 @@ impl ReviewStore {
             )
         })
     }
+}
+
+/// Whether the reply of follow-up `run_id` is saved.
+fn has_answer(conversation: &Conversation, run_id: &str) -> bool {
+    conversation
+        .messages
+        .iter()
+        .any(|m| m.role == MessageRole::Agent && m.run_id.as_deref() == Some(run_id))
 }
 
 fn validate_comment(comment: &Comment) -> Result<(), GitCraftError> {

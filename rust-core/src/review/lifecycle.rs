@@ -9,17 +9,17 @@ use std::{
 
 use super::{
     context::{ContextRequest, PlanProblem, RefChoice, RefKind, ReviewPlan},
-    owner,
-    parse::{parse_review_result, ReviewedFiles},
-    prompt::build_review_prompt,
+    latest_review, owner,
+    parse::{parse_follow_up_result, parse_review_result, ReviewedFiles},
+    prompt::{build_follow_up_prompt, build_review_prompt},
     store::now_ms,
     worktree_run::{ReviewWorktree, TamperFailure},
-    BranchKind, Comment, NewReview, Review, ReviewDetail, ReviewRun, ReviewSettings, ReviewStore,
-    RunKind, RunOutcome,
+    BranchKind, Comment, Message, MessageRole, MessageState, NewReview, Review, ReviewDetail,
+    ReviewRun, ReviewSettings, ReviewStore, RunKind, RunOutcome,
 };
 use crate::{
     agents::{
-        tasks::review::{build_review_request, ReviewRunOptions},
+        tasks::review::{build_follow_up_request, build_review_request, ReviewRunOptions},
         RunRequest, RunSnapshot, RunState,
     },
     GitCraftError, RepoSession,
@@ -254,6 +254,75 @@ impl RepoSession {
         })
     }
 
+    /// Prepares the answer to a message on a comment. It runs at the commit of the latest
+    /// successful review, whatever the branch has done since.
+    pub fn prepare_follow_up_run(
+        &self,
+        review_id: &str,
+        message_id: &str,
+        options: ReviewRunOptions,
+    ) -> Result<PreparedReviewRun, GitCraftError> {
+        let detail = self.open_review(review_id)?;
+        let gone = || GitCraftError::message("That message is not on a comment of this review.");
+        let message = detail
+            .conversation
+            .messages
+            .iter()
+            .find(|m| m.id == message_id && m.role == MessageRole::User)
+            .cloned()
+            .ok_or_else(gone)?;
+        let comment = message
+            .pointer
+            .as_ref()
+            .and_then(|p| p.comment_id.as_deref())
+            .and_then(|id| detail.comments.iter().find(|c| c.id == id))
+            .cloned()
+            .ok_or_else(gone)?;
+        let reviewed = latest_review(&detail.runs).ok_or_else(|| {
+            GitCraftError::message("There is no finished review to ask about yet.")
+        })?;
+        let context = context_request(&detail)?;
+        let plan = self.plan_commits(&reviewed.head_oid, &reviewed.base_oid)?;
+        refuse_empty(&plan)?;
+        // The thread up to now. Messages still waiting have turns of their own.
+        let thread: Vec<Message> = detail
+            .conversation
+            .messages
+            .iter()
+            .filter(|m| m.id != message_id && m.state != MessageState::Queued)
+            .cloned()
+            .collect();
+
+        let run = self.review_store().record_run(
+            review_id,
+            new_run(
+                RunKind::FollowUp,
+                (&plan.head_oid, &plan.base_oid, &plan.merge_base_oid),
+                owner::current(&self.review_root())?,
+            ),
+        )?;
+        self.finish_preparing(review_id, run, |run| {
+            let tree = self.create_review_worktree(&run.id, &plan.head_oid)?;
+            let bundle = self.build_review_context_for(&context, &plan)?;
+            let prompt =
+                build_follow_up_prompt(&bundle, options.depth, &comment, &thread, &message);
+            let sent = prompt.sent_comment_ids.clone();
+            let request = build_follow_up_request(options, prompt, work_dir_text(&tree)?)
+                .map_err(GitCraftError::message)?;
+            Ok((
+                request,
+                Pending {
+                    review_id: review_id.to_owned(),
+                    tree,
+                    sent,
+                    files: ReviewedFiles::default(),
+                    context_given: false,
+                    message_id: Some(message.id.clone()),
+                },
+            ))
+        })
+    }
+
     /// Does the rest of preparing a recorded run. If any of it fails, the run is recorded as
     /// failed and its worktree removed, so another can start.
     fn finish_preparing(
@@ -421,6 +490,24 @@ impl RepoSession {
             .iter()
             .filter_map(|id| detail.comments.iter().find(|c| &c.id == id).cloned())
             .collect();
+        if let Some(message_id) = &pending.message_id {
+            let Some(comment) = asked.first() else {
+                return failed(
+                    RunOutcome::Failed,
+                    Some("The comment this reply was about no longer exists.".into()),
+                );
+            };
+            let parsed = parse_follow_up_result(&text, comment);
+            if parsed.answer.is_empty() {
+                return unreadable(Some(text));
+            }
+            let succeeded = ReviewRun {
+                state: RunOutcome::Succeeded,
+                ..run.clone()
+            };
+            let saved = store.apply_follow_up(review_id, succeeded, parsed, message_id)?;
+            return Ok(ReviewRunResult::Saved { run: saved });
+        }
         let parsed = parse_review_result(&text, &pending.files, pending.context_given, &asked);
         if parsed.unparsed_text.is_some() {
             return unreadable(parsed.unparsed_text);
