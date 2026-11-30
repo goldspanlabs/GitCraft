@@ -76,14 +76,18 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-rust-
       - name: Show tool versions
-        run: git --version && cargo --version
+        run: git --version && rustc --version && cargo --version && cargo clippy --version
+      - name: Check the pinned toolchain
+        run: |
+          pinned="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustc --version | grep -qF "rustc ${pinned} " || { echo "expected rustc ${pinned}, got $(rustc --version)"; exit 1; }
       - name: Check formatting
         run: cargo fmt --manifest-path rust-core/Cargo.toml --check
       - name: Run clippy
-        run: cargo clippy --manifest-path rust-core/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path rust-core/Cargo.toml --all-targets -- -D warnings
       - name: Run Rust tests
         if: needs.changes.outputs.rust_tests == 'true'
-        run: cargo test --manifest-path rust-core/Cargo.toml
+        run: cargo test --locked --manifest-path rust-core/Cargo.toml
 
   # The Rust tests against the oldest git the app supports (MINIMUM_VERSION in git_cli.rs).
   rust-oldest-git:
@@ -128,7 +132,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-rust-
       - name: Run Rust tests
-        run: cargo test --manifest-path rust-core/Cargo.toml
+        run: cargo test --locked --manifest-path rust-core/Cargo.toml
 
   build-app:
     needs: changes
@@ -167,13 +171,13 @@ jobs:
       # Reuse the release Rust artifacts produced by make test-swift.
       - name: Run undo safety tests on macOS
         if: needs.changes.outputs.swift_tests == 'true'
-        run: cargo test --release --manifest-path rust-core/Cargo.toml --test undo_safety -- --nocapture
+        run: cargo test --locked --release --manifest-path rust-core/Cargo.toml --test undo_safety -- --nocapture
       # The review store depends on file locks and renames, which behave differently on macOS
       # than on the Linux job, and one test runs several processes against one store. These
       # are unit tests inside the library, so they need their own filter.
       - name: Run review store tests on macOS
         if: needs.changes.outputs.swift_tests == 'true'
-        run: "cargo test --release --manifest-path rust-core/Cargo.toml --lib -- review::"
+        run: "cargo test --locked --release --manifest-path rust-core/Cargo.toml --lib -- review::"
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Build GitCraft.app
