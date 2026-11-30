@@ -22,3 +22,8 @@ uniffi = { version = "0.28", features = ["cli"] }
 
 [build-dependencies]
 uniffi = { version = "0.28", features = ["build"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+

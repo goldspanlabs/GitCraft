@@ -3,7 +3,8 @@ mod lanes;
 mod refs;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::hash::{Hash, Hasher};
+use std::sync::{Mutex, OnceLock};
 
 use gix::bstr::ByteSlice;
 
@@ -52,6 +53,9 @@ enum CachedWalk {
         checkpoints: Vec<LaneState>,
         exhausted: bool,
         view: IndexView,
+        /// Built lazily on the first `find_commit_index` call so indexing itself pays zero
+        /// memory or CPU cost for it.
+        oid_index: OnceLock<HashMap<gix::ObjectId, u32>>,
     },
     Rows {
         rows: Vec<CommitRow>,
@@ -71,11 +75,55 @@ struct IndexView {
 /// sort); any change to those starts a new walk.
 #[derive(Default)]
 pub(crate) struct GraphCache {
-    key: String,
+    key: Option<u64>,
     walk: CachedWalk,
 }
 
 pub(crate) type SharedGraphCache = Mutex<GraphCache>;
+
+type WalkStep = Result<(gix::ObjectId, CommitParents), GitCraftError>;
+
+fn start_walk<'repo>(
+    repo: &'repo gix::Repository,
+    tips: Vec<gix::ObjectId>,
+    hidden: Vec<gix::ObjectId>,
+    sort: CommitSort,
+) -> Result<Box<dyn Iterator<Item = WalkStep> + 'repo>, GitCraftError> {
+    match sort {
+        CommitSort::ByDate => {
+            let walk = repo
+                .rev_walk(tips)
+                .with_hidden(hidden)
+                .sorting(gix::revision::walk::Sorting::ByCommitTime(
+                    gix::traverse::commit::simple::CommitTimeOrder::NewestFirst,
+                ))
+                .all()
+                .map_err(GitCraftError::from_display)?;
+            Ok(Box::new(walk.map(|entry| {
+                entry
+                    .map(|info| (info.id, CommitParents::from_iter(info.parent_ids)))
+                    .map_err(GitCraftError::from_display)
+            })))
+        }
+        CommitSort::Topological => {
+            // Like `git log --topo-order`: a parent never appears before its children and
+            // commits of one line of history are not interleaved with another's.
+            let commit_graph = repo.commit_graph_if_enabled().ok().flatten();
+            let topo =
+                gix::traverse::commit::topo::Builder::from_iters(&repo.objects, tips, Some(hidden))
+                    .with_commit_graph(commit_graph)
+                    .sorting(gix::traverse::commit::topo::Sorting::TopoOrder)
+                    .parents(gix::traverse::commit::Parents::All)
+                    .build()
+                    .map_err(GitCraftError::from_display)?;
+            Ok(Box::new(topo.map(|entry| {
+                entry
+                    .map(|info| (info.id, CommitParents::from_iter(info.parent_ids)))
+                    .map_err(GitCraftError::from_display)
+            })))
+        }
+    }
+}
 
 pub fn get_commit_graph(
     sync_repo: &gix::ThreadSafeRepository,
@@ -119,6 +167,7 @@ pub fn cached_graph_window(
         checkpoints,
         exhausted,
         view,
+        ..
     } = &guard.walk
     else {
         return None;
@@ -148,8 +197,6 @@ pub fn graph_state_token(
     scoped: bool,
     sort: CommitSort,
 ) -> Result<u64, GitCraftError> {
-    use std::hash::{Hash, Hasher};
-
     let repo = sync_repo.to_thread_local();
     let (refs_by_oid, mut tips, local_reachable) = collect_refs_and_tips(&repo)?;
     if scoped {
@@ -157,7 +204,7 @@ pub fn graph_state_token(
             tips = scoped_tips;
         }
     }
-    let key = cache_key(
+    Ok(cache_key(
         &repo,
         &refs_by_oid,
         &tips,
@@ -165,10 +212,7 @@ pub fn graph_state_token(
         None,
         scoped,
         sort,
-    );
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    key.hash(&mut hasher);
-    Ok(hasher.finish())
+    ))
 }
 
 /// Walk and index the unfiltered commit graph (up to `MAX_INDEXED_COMMITS`) into [`GraphCache`]
@@ -208,7 +252,7 @@ pub fn index_commit_graph(
     );
 
     if let Ok(guard) = cache.lock() {
-        if guard.key == key {
+        if guard.key == Some(key) {
             if let CachedWalk::Indexed {
                 commits, exhausted, ..
             } = &guard.walk
@@ -225,53 +269,27 @@ pub fn index_commit_graph(
 
     let has_local_refs = !local_reachable.is_empty();
     let unpushed = unpushed_head_commits(&repo, &refs_by_oid);
+    // Shallow boundary commits have empty traversal `parent_ids` in `rev_walk`, even though
+    // `find_commit` retains their stored parents. Only check stored parents when shallow.
+    let has_shallow = repo.common_dir().join("shallow").exists();
 
-    let ids: Box<dyn Iterator<Item = Result<gix::ObjectId, GitCraftError>>> = match sort {
-        CommitSort::ByDate => {
-            let walk = repo
-                .rev_walk(tips)
-                .with_hidden(hidden)
-                .sorting(gix::revision::walk::Sorting::ByCommitTime(
-                    gix::traverse::commit::simple::CommitTimeOrder::NewestFirst,
-                ))
-                .all()
-                .map_err(GitCraftError::from_display)?;
-            Box::new(walk.map(|entry| {
-                entry
-                    .map(|info| info.id)
-                    .map_err(GitCraftError::from_display)
-            }))
-        }
-        CommitSort::Topological => {
-            let commit_graph = repo.commit_graph_if_enabled().ok().flatten();
-            let topo =
-                gix::traverse::commit::topo::Builder::from_iters(&repo.objects, tips, Some(hidden))
-                    .with_commit_graph(commit_graph)
-                    .sorting(gix::traverse::commit::topo::Sorting::TopoOrder)
-                    .parents(gix::traverse::commit::Parents::All)
-                    .build()
-                    .map_err(GitCraftError::from_display)?;
-            Box::new(topo.map(|entry| {
-                entry
-                    .map(|info| info.id)
-                    .map_err(GitCraftError::from_display)
-            }))
-        }
-    };
+    let walk = start_walk(&repo, tips, hidden, sort)?;
 
     let mut lanes = LaneState::default();
     let mut indexed_commits: Vec<IndexedCommit> = Vec::new();
     let mut checkpoints: Vec<LaneState> = Vec::new();
     let mut exhausted = true;
 
-    for entry in ids {
+    for entry in walk {
         if indexed_commits.len() >= MAX_INDEXED_COMMITS {
             exhausted = false;
             break;
         }
-        let oid = entry?;
-        let commit = repo.find_commit(oid).map_err(GitCraftError::from_display)?;
-        let parents = CommitParents::from_iter(commit.parent_ids().map(|id| id.detach()));
+        let (oid, mut parents) = entry?;
+        if has_shallow && parents.is_empty() {
+            let commit = repo.find_commit(oid).map_err(GitCraftError::from_display)?;
+            parents = CommitParents::from_iter(commit.parent_ids().map(|id| id.detach()));
+        }
 
         let is_local = !has_local_refs || local_reachable.remove(&oid);
         if is_local {
@@ -298,7 +316,7 @@ pub fn index_commit_graph(
     let total_count = indexed_commits.len() as u32;
     if let Ok(mut guard) = cache.lock() {
         *guard = GraphCache {
-            key,
+            key: Some(key),
             walk: CachedWalk::Indexed {
                 commits: indexed_commits,
                 checkpoints,
@@ -308,6 +326,7 @@ pub fn index_commit_graph(
                     sort,
                     refs_by_oid,
                 },
+                oid_index: OnceLock::new(),
             },
         };
     }
@@ -350,14 +369,30 @@ pub fn find_commit_index(
         sort,
     );
 
+    let lookup = |commits: &[IndexedCommit],
+                  oid_index: &OnceLock<HashMap<gix::ObjectId, u32>>|
+     -> Option<u32> {
+        let map = oid_index.get_or_init(|| {
+            let mut m = HashMap::with_capacity(commits.len());
+            for (idx, c) in commits.iter().enumerate() {
+                m.insert(c.oid, idx as u32);
+            }
+            m
+        });
+        map.get(&target_oid).copied()
+    };
+
     if let Ok(guard) = cache.lock() {
-        if guard.key == key {
+        if guard.key == Some(key) {
             if let CachedWalk::Indexed {
-                commits, exhausted, ..
+                commits,
+                exhausted,
+                oid_index,
+                ..
             } = &guard.walk
             {
-                if let Some(idx) = commits.iter().position(|c| c.oid == target_oid) {
-                    return Ok(Some(idx as u32));
+                if let Some(idx) = lookup(commits, oid_index) {
+                    return Ok(Some(idx));
                 }
                 if *exhausted || commits.len() >= MAX_INDEXED_COMMITS {
                     return Ok(None);
@@ -369,12 +404,12 @@ pub fn find_commit_index(
     index_commit_graph(sync_repo, cache, scoped, sort)?;
 
     if let Ok(guard) = cache.lock() {
-        if guard.key == key {
-            if let CachedWalk::Indexed { commits, .. } = &guard.walk {
-                return Ok(commits
-                    .iter()
-                    .position(|c| c.oid == target_oid)
-                    .map(|idx| idx as u32));
+        if guard.key == Some(key) {
+            if let CachedWalk::Indexed {
+                commits, oid_index, ..
+            } = &guard.walk
+            {
+                return Ok(lookup(commits, oid_index));
             }
         }
     }
@@ -436,7 +471,7 @@ fn graph_walk(
     );
     let mut cached_len = 0;
     if let Ok(mut guard) = cache.lock() {
-        if guard.key == key {
+        if guard.key == Some(key) {
             match &guard.walk {
                 CachedWalk::Indexed {
                     commits,
@@ -489,41 +524,9 @@ fn graph_walk(
 
     let has_local_refs = !local_reachable.is_empty();
     let unpushed = unpushed_head_commits(&repo, &refs_by_oid);
+    let has_shallow = repo.common_dir().join("shallow").exists();
 
-    let ids: Box<dyn Iterator<Item = Result<gix::ObjectId, GitCraftError>>> = match sort {
-        CommitSort::ByDate => {
-            let walk = repo
-                .rev_walk(tips)
-                .with_hidden(hidden)
-                .sorting(gix::revision::walk::Sorting::ByCommitTime(
-                    gix::traverse::commit::simple::CommitTimeOrder::NewestFirst,
-                ))
-                .all()
-                .map_err(GitCraftError::from_display)?;
-            Box::new(walk.map(|entry| {
-                entry
-                    .map(|info| info.id)
-                    .map_err(GitCraftError::from_display)
-            }))
-        }
-        CommitSort::Topological => {
-            // Like `git log --topo-order`: a parent never appears before its children and
-            // commits of one line of history are not interleaved with another's.
-            let commit_graph = repo.commit_graph_if_enabled().ok().flatten();
-            let topo =
-                gix::traverse::commit::topo::Builder::from_iters(&repo.objects, tips, Some(hidden))
-                    .with_commit_graph(commit_graph)
-                    .sorting(gix::traverse::commit::topo::Sorting::TopoOrder)
-                    .parents(gix::traverse::commit::Parents::All)
-                    .build()
-                    .map_err(GitCraftError::from_display)?;
-            Box::new(topo.map(|entry| {
-                entry
-                    .map(|info| info.id)
-                    .map_err(GitCraftError::from_display)
-            }))
-        }
-    };
+    let walk = start_walk(&repo, tips, hidden, sort)?;
 
     let mut lanes = LaneState::default();
     let mut indexed_commits: Vec<IndexedCommit> = Vec::new();
@@ -536,14 +539,13 @@ fn graph_walk(
     // were only a lookahead for the cache, so the page is still returned, but the partial
     // walk is not cached.
     let mut lookahead_failed = false;
+    let query_is_hex = query
+        .as_deref()
+        .is_some_and(|q| q.bytes().all(|b| b.is_ascii_hexdigit()));
+    let mut search_buf: Vec<u8> = Vec::new();
 
-    for entry in ids {
-        let step = entry.and_then(|oid| {
-            repo.find_commit(oid)
-                .map(|commit| (oid, commit))
-                .map_err(GitCraftError::from_display)
-        });
-        let (oid, commit) = match step {
+    for entry in walk {
+        let (oid, mut parents) = match entry {
             Ok(found) => found,
             Err(_) if matched_count >= target_count => {
                 lookahead_failed = true;
@@ -552,7 +554,18 @@ fn graph_walk(
             Err(e) => return Err(e),
         };
 
-        let parents = CommitParents::from_iter(commit.parent_ids().map(|id| id.detach()));
+        if has_shallow && parents.is_empty() {
+            match repo.find_commit(oid).map_err(GitCraftError::from_display) {
+                Ok(c) => {
+                    parents = CommitParents::from_iter(c.parent_ids().map(|id| id.detach()));
+                }
+                Err(_) if matched_count >= target_count => {
+                    lookahead_failed = true;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
 
         // Removing visited OIDs keeps `local_reachable` proportional to the active branch
         // frontier instead of growing with total walked commits.
@@ -564,13 +577,52 @@ fn graph_walk(
         }
 
         if let Some(q) = query.as_deref() {
-            if !commit_matches_query(&commit, oid, q) {
-                lanes.advance_commit(oid, &parents);
-                continue;
+            use gix::prelude::Find;
+            let raw_ok = match repo.objects.try_find(&oid, &mut search_buf) {
+                Ok(Some(obj)) => Some(raw_commit_matches_query(obj.data, oid, q, query_is_hex)),
+                Ok(None) => None,
+                Err(_) if matched_count >= target_count => {
+                    lookahead_failed = true;
+                    break;
+                }
+                Err(e) => return Err(GitCraftError::from_display(e)),
+            };
+            match raw_ok {
+                Some(false) => {
+                    lanes.advance_commit(oid, &parents);
+                    continue;
+                }
+                Some(true) => {}
+                None if matched_count >= target_count => {
+                    lookahead_failed = true;
+                    break;
+                }
+                None => return Err(GitCraftError::message(format!("missing commit {oid}"))),
             }
         }
 
         let idx = matched_count;
+        let will_materialize = if use_index {
+            idx >= start && idx < target_count
+        } else if will_cache {
+            true
+        } else {
+            idx >= start
+        };
+
+        let commit = if will_materialize {
+            match repo.find_commit(oid).map_err(GitCraftError::from_display) {
+                Ok(c) => Some(c),
+                Err(_) if matched_count >= target_count => {
+                    lookahead_failed = true;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+
         let is_remote_only = !is_local;
         let is_unpushed = unpushed.contains(&oid);
 
@@ -589,7 +641,7 @@ fn graph_walk(
 
             if idx >= start && idx < target_count {
                 let row = build_commit_row(
-                    &commit,
+                    commit.as_ref().expect("commit loaded for page row"),
                     oid,
                     parents,
                     &mut lanes,
@@ -604,7 +656,9 @@ fn graph_walk(
         } else if will_cache {
             // Search walk within cache cap: materialize rows for caching.
             let row = build_commit_row(
-                &commit,
+                commit
+                    .as_ref()
+                    .expect("commit loaded for cached search row"),
                 oid,
                 parents,
                 &mut lanes,
@@ -617,7 +671,9 @@ fn graph_walk(
             lanes.advance_commit(oid, &parents);
         } else {
             let row = build_commit_row(
-                &commit,
+                commit
+                    .as_ref()
+                    .expect("commit loaded for uncached page row"),
                 oid,
                 parents,
                 &mut lanes,
@@ -649,7 +705,7 @@ fn graph_walk(
     }
     if let Ok(mut guard) = cache.lock() {
         *guard = GraphCache {
-            key,
+            key: Some(key),
             walk: if use_index {
                 CachedWalk::Indexed {
                     commits: indexed_commits,
@@ -660,6 +716,7 @@ fn graph_walk(
                         sort,
                         refs_by_oid,
                     },
+                    oid_index: OnceLock::new(),
                 }
             } else {
                 CachedWalk::Rows {
@@ -742,36 +799,68 @@ fn materialize_indexed_page(
     Ok(out)
 }
 
-/// Matches a commit against an already-lowercased search query without allocating `String`s
-/// for the common ASCII case.
-fn commit_matches_query(commit: &gix::Commit<'_>, oid: gix::ObjectId, query_lower: &str) -> bool {
-    let raw_msg = commit.message_raw_sloppy();
-    let first_line = raw_msg
-        .split(|&b| b == b'\n')
-        .next()
-        .unwrap_or_default()
-        .trim();
+/// Matches a raw Git commit object against an already-lowercased search query in a single
+/// pass without allocating `String`s for the common ASCII case.
+fn raw_commit_matches_query(
+    raw: &[u8],
+    oid: gix::ObjectId,
+    query_lower: &str,
+    query_is_hex: bool,
+) -> bool {
+    let (headers, msg) = match raw.windows(2).position(|w| w == b"\n\n") {
+        Some(pos) => (&raw[..pos], &raw[pos + 2..]),
+        None => (raw, &[][..]),
+    };
+
+    let first_line = msg.split(|&b| b == b'\n').next().unwrap_or_default().trim();
     if bytes_contain_ignore_case(first_line, query_lower) {
         return true;
     }
-    if let Ok(author) = commit.author() {
-        if bytes_contain_ignore_case(author.name.as_ref(), query_lower) {
-            return true;
+
+    for line in headers.split(|&b| b == b'\n') {
+        if let Some(rest) = line.strip_prefix(b"author ") {
+            let name = match rest.iter().rposition(|&b| b == b'<') {
+                Some(lt) => rest[..lt].trim_end(),
+                None => rest.trim(),
+            };
+            if bytes_contain_ignore_case(name, query_lower) {
+                return true;
+            }
+            break;
         }
     }
-    let (hex_buf, hex_len) = oid_hex_bytes(oid);
-    bytes_contain_ignore_case(&hex_buf[..hex_len], query_lower)
+
+    if query_is_hex {
+        let (hex_buf, hex_len) = oid_hex_bytes(oid);
+        return bytes_contain_ignore_case(&hex_buf[..hex_len], query_lower);
+    }
+    false
 }
 
 fn bytes_contain_ignore_case(haystack: &[u8], needle_lower: &str) -> bool {
     if needle_lower.is_ascii() && haystack.is_ascii() {
         let needle = needle_lower.as_bytes();
-        if needle.is_empty() {
+        let nlen = needle.len();
+        if nlen == 0 {
             return true;
         }
-        return haystack
-            .windows(needle.len())
-            .any(|window| window.eq_ignore_ascii_case(needle));
+        if haystack.len() < nlen {
+            return false;
+        }
+        let first_lo = needle[0];
+        let first_hi = first_lo.to_ascii_uppercase();
+        let limit = haystack.len() - nlen;
+        let mut i = 0;
+        while i <= limit {
+            let b = haystack[i];
+            if (b == first_lo || b == first_hi)
+                && haystack[i + 1..i + nlen].eq_ignore_ascii_case(&needle[1..])
+            {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
     }
     haystack
         .to_str_lossy()
@@ -809,20 +898,42 @@ fn cache_key(
     query: Option<&str>,
     scoped: bool,
     sort: CommitSort,
-) -> String {
-    let mut refs: Vec<String> = refs_by_oid
-        .iter()
-        .map(|(oid, badges)| format!("{oid}{badges:?}"))
-        .collect();
-    refs.sort();
+) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+
+    let mut refs: Vec<(&gix::ObjectId, &Vec<RefBadge>)> = refs_by_oid.iter().collect();
+    refs.sort_unstable_by_key(|(oid, _)| *oid);
+    refs.len().hash(&mut hasher);
+    for (oid, badges) in refs {
+        oid.as_bytes().hash(&mut hasher);
+        badges.len().hash(&mut hasher);
+        for badge in badges {
+            badge.name.hash(&mut hasher);
+            std::mem::discriminant(&badge.kind).hash(&mut hasher);
+            badge.is_current.hash(&mut hasher);
+        }
+    }
+
+    tips.len().hash(&mut hasher);
+    for tip in tips {
+        tip.as_bytes().hash(&mut hasher);
+    }
+
     // Which commits count as local also depends on checked-out detached worktrees, whose
     // HEAD can sit on a commit that no ref names.
-    let mut local: Vec<String> = local_tips.iter().map(|oid| oid.to_string()).collect();
-    local.sort();
+    let mut local: Vec<gix::ObjectId> = local_tips.iter().copied().collect();
+    local.sort_unstable();
+    local.len().hash(&mut hasher);
+    for oid in local {
+        oid.as_bytes().hash(&mut hasher);
+    }
+
     // Deepening or unshallowing a clone adds history without touching any ref.
     let shallow = std::fs::metadata(repo.common_dir().join("shallow"))
         .ok()
         .map(|m| (m.len(), m.modified().ok()));
+    shallow.hash(&mut hasher);
+
     let head = repo.head().ok();
     let head_state = head.as_ref().map(|h| {
         let name = refs::head_ref_name(h);
@@ -832,7 +943,12 @@ fn cache_key(
             .is_some_and(|b| upstream_is_gone(repo, b));
         (name, h.id().map(|id| id.detach()), gone)
     });
-    format!("{refs:?}|{tips:?}|{local:?}|{shallow:?}|{head_state:?}|{query:?}|{scoped}|{sort:?}")
+    head_state.hash(&mut hasher);
+
+    query.hash(&mut hasher);
+    scoped.hash(&mut hasher);
+    sort.to_u8().hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Upper bound on how many unpushed commits we mark, so a never-pushed branch with a huge

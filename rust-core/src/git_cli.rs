@@ -142,8 +142,7 @@ fn execute_capture(
     env: &[(&str, OsString)],
     stdout_cap: Option<usize>,
 ) -> Result<Captured, crate::GitCraftError> {
-    let path_env = augmented_path();
-    let Some(git) = resolve_git(&path_env) else {
+    let Some((git, path_env)) = cached_git_and_path() else {
         // A missing repository folder is the more useful thing to report.
         std::fs::metadata(repo)?;
         return Err(crate::GitCraftError::GitNotFound);
@@ -447,6 +446,39 @@ pub(crate) fn is_executable(path: &Path) -> bool {
     };
     // SAFETY: `path` is a NUL-terminated string that outlives the call.
     unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
+}
+
+/// Cached `(raw_path_env, augmented_path, resolved_git)` so repeated git invocations don't
+/// re-split `PATH` and `faccessat` every entry. Invalidated automatically if `PATH` changes.
+struct CachedGitLookup {
+    raw_path: Option<OsString>,
+    augmented: OsString,
+    git: PathBuf,
+}
+
+fn cached_git_and_path() -> Option<(PathBuf, OsString)> {
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<Option<CachedGitLookup>>> = OnceLock::new();
+    let raw_path = std::env::var_os("PATH");
+    let mutex = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = mutex.lock() {
+        if let Some(entry) = guard.as_ref() {
+            if entry.raw_path == raw_path {
+                return Some((entry.git.clone(), entry.augmented.clone()));
+            }
+        }
+    }
+    let augmented = augmented_path();
+    let git = resolve_git(&augmented)?;
+    if let Ok(mut guard) = mutex.lock() {
+        *guard = Some(CachedGitLookup {
+            raw_path,
+            augmented: augmented.clone(),
+            git: git.clone(),
+        });
+    }
+    Some((git, augmented))
 }
 
 /// A GUI app launched from Finder gets a minimal PATH, so tools used by hooks and

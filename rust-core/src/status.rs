@@ -89,28 +89,18 @@ impl RepoSession {
             }
         }
 
-        // One git call for all in-progress markers instead of one per marker.
-        let markers = self
-            .git_paths(&[
-                "MERGE_HEAD",
-                "rebase-merge",
-                "rebase-apply",
-                "CHERRY_PICK_HEAD",
-                "REVERT_HEAD",
-                "sequencer/todo",
-            ])
-            .unwrap_or_default();
-        let exists = |i: usize| markers.get(i).is_some_and(|p| p.exists());
-        let is_merging = exists(0);
-        let is_rebasing = exists(1) || exists(2);
+        // All in-progress operation markers are per-worktree and live under git_dir, so we
+        // can check them directly instead of spawning a second `git rev-parse` subprocess.
+        let git_dir = &self.git_dir;
+        let is_merging = git_dir.join("MERGE_HEAD").exists();
+        let is_rebasing =
+            git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists();
         // Committing a resolved conflict by hand removes the `*_HEAD` marker while later
         // commits of a sequence stay queued; the todo list says which operation that is.
-        let todo = markers
-            .get(5)
-            .and_then(|path| std::fs::read(path).ok())
-            .unwrap_or_default();
-        let is_cherry_picking = exists(3) || todo.starts_with(b"pick ");
-        let is_reverting = exists(4) || todo.starts_with(b"revert ");
+        let todo = std::fs::read(git_dir.join("sequencer/todo")).unwrap_or_default();
+        let is_cherry_picking =
+            git_dir.join("CHERRY_PICK_HEAD").exists() || todo.starts_with(b"pick ");
+        let is_reverting = git_dir.join("REVERT_HEAD").exists() || todo.starts_with(b"revert ");
         let files: Vec<String> = all_paths.into_iter().collect();
         Ok(RepoStatus {
             is_clean: staged_files.is_empty() && unstaged_files.is_empty(),
