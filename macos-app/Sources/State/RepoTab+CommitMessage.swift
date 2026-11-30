@@ -24,6 +24,28 @@ extension RepoTab {
     /// How much of the staged diff is sent to the agent.
     private static let commitMessagePatchLimit: UInt32 = 60_000
 
+    /// A longer summary than this is pointed out. The 72 characters asked of the agent are
+    /// advice, not a limit.
+    private static let longSummaryLength = 100
+
+    /// Offers to put back the message a draft replaced. The fields can't undo a replacement
+    /// themselves: the description drops its undo history when its text is set from outside.
+    private func offerToRestore(summary: String, body: String, replacedBy draft: (String, String)) {
+        let session = self.session
+        let restore = ToastAction(title: "Restore", help: "Put back the message you had") { [weak self] in
+            guard let self else { return }
+            // Only over the untouched draft. Anything typed since, a commit, or another
+            // checkout leaves the composer as it is.
+            guard self.session === session, commitSummary == draft.0, commitBody == draft.1 else {
+                showToast("The message has changed since the draft, so nothing was restored.")
+                return
+            }
+            commitSummary = summary
+            commitBody = body
+        }
+        showToast("Replaced your message with the draft.", isSuccess: true, action: restore)
+    }
+
     /// Asks the chosen agent to draft a message for the staged changes and puts it in the
     /// composer. It never commits. The composer's button asks before calling this when there is
     /// text already, since the draft replaces it.
@@ -38,9 +60,7 @@ extension RepoTab {
         }
         let settings = model.settings
         let adapter = AgentSettings.adapter(forKey: settings.commitMessageAdapter)
-        let instruction = commitMessagePresets()
-            .first { $0.id == (presetID ?? settings.commitMessagePresetID) }?.instruction
-            ?? commitMessagePresets().first?.instruction ?? ""
+        let instruction = settings.instruction(presetID: presetID)
         let session = self.session
         let patchLimit = Self.commitMessagePatchLimit
         // What the composer held when this started. The draft is only put in if it still does.
@@ -120,9 +140,8 @@ extension RepoTab {
         guard !excluded.isEmpty || truncated else { return nil }
         var parts: [String] = []
         if !excluded.isEmpty {
-            let shown = excluded.prefix(3).joined(separator: "; ")
-            let more = excluded.count > 3 ? " and \(excluded.count - 3) more" : ""
-            parts.append("Left out of what the agent saw: \(shown)\(more).")
+            // All of them: the note's Show Details gives the whole list when it is long.
+            parts.append("Left out of what the agent saw: \(excluded.joined(separator: "; ")).")
         }
         if truncated { parts.append("Large changes were cut to the size limit.") }
         return parts.joined(separator: " ")
@@ -164,10 +183,19 @@ extension RepoTab {
                     showToast("The staged files changed while the message was being written, so the draft was not used.")
                     return
                 }
-                commitSummary = draft.summary.joinedOntoOneLine
+                let summary = draft.summary.joinedOntoOneLine
+                commitSummary = summary
                 commitBody = draft.description
                 if let notice = Self.omissionNotice(excluded: excluded, truncated: truncated) {
                     showToast(notice)
+                }
+                if !startingSummary.trimmed.isEmpty || !startingBody.trimmed.isEmpty {
+                    offerToRestore(
+                        summary: startingSummary, body: startingBody,
+                        replacedBy: (summary, draft.description))
+                }
+                if summary.count > Self.longSummaryLength {
+                    showToast("The summary is \(summary.count) characters long. Consider shortening it.")
                 }
             } catch {
                 errorMessage = "\(name) answered, but the message could not be read. \(error.displayMessage)"

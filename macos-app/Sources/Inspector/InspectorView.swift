@@ -249,7 +249,8 @@ private struct WorkingChangesInspectorView: View {
 
                 // Commit Composer
                 VStack(alignment: .leading, spacing: 8) {
-                    CommitMessageFields(tab: tab, draft: tab.commitDraft)
+                    CommitMessageFields(
+                        tab: tab, draft: tab.commitDraft, hasStagedChanges: !tab.stagedFiles.isEmpty)
 
                     // Wide: everything on one row. Narrow: options on top, actions below, so
                     // labels never wrap and the Commit button keeps its size.
@@ -313,6 +314,7 @@ private struct WorkingChangesInspectorView: View {
 private struct CommitMessageFields: View {
     let tab: RepoTab
     @ObservedObject var draft: CommitDraft
+    let hasStagedChanges: Bool
     @State private var isExpandingDescription = false
 
     /// Writes go through the tab, which tracks whether there is a summary to commit.
@@ -337,7 +339,7 @@ private struct CommitMessageFields: View {
                     .padding(.vertical, 6)
                     .inputFieldBox()
                     .accessibilityIdentifier("commit-summary")
-                GenerateCommitMessageControls(tab: tab, draft: draft)
+                GenerateCommitMessageControls(tab: tab, draft: draft, hasStagedChanges: hasStagedChanges)
             }
 
             ZStack(alignment: .topLeading) {
@@ -375,60 +377,84 @@ private struct CommitMessageFields: View {
     }
 }
 
-/// The Generate button and its style menu. Hidden until AI features are turned on in Settings.
+/// The Generate button and its style menu. Shown disabled, saying why, when a message can't
+/// be written.
 private struct GenerateCommitMessageControls: View {
     let tab: RepoTab
     @ObservedObject var draft: CommitDraft
+    let hasStagedChanges: Bool
     @ObservedObject private var model = AgentModel.shared
     @ObservedObject private var generation: CommitMessageGeneration
     @State private var confirmReplace = false
     @State private var pendingPreset: String?
 
-    init(tab: RepoTab, draft: CommitDraft) {
+    init(tab: RepoTab, draft: CommitDraft, hasStagedChanges: Bool) {
         self.tab = tab
         self.draft = draft
+        self.hasStagedChanges = hasStagedChanges
         _generation = ObservedObject(wrappedValue: tab.commitMessageGeneration)
     }
 
-    var body: some View {
-        // A draft already being made keeps its Cancel button even if AI features are turned off.
-        if model.isEnabled || generation.isActive {
-            HStack(spacing: 2) {
-                if generation.isActive {
-                    ProgressView().controlSize(.small)
-                    Button("Cancel") { tab.cancelCommitMessageGeneration() }
-                        .buttonStyle(.link)
-                        .font(.caption)
-                } else {
-                    Button {
-                        start(preset: nil)
-                    } label: {
-                        Image(systemName: "sparkles")
-                    }
-                    .buttonStyle(.plain)
-                    .help("Write a commit message from the staged changes")
-                    .accessibilityIdentifier("generate-commit-message")
+    private var adapter: AgentAdapter {
+        AgentSettings.adapter(forKey: model.settings.commitMessageAdapter)
+    }
 
-                    Menu {
-                        ForEach(commitMessagePresets(), id: \.id) { preset in
-                            Button(preset.title) { start(preset: preset.id) }
-                        }
-                    } label: {
-                        Image(systemName: "chevron.down")
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .help("Choose a style")
-                    .accessibilityIdentifier("commit-message-preset")
+    private var unavailableReason: String? {
+        GenerateAvailability.unavailableReason(
+            enabled: model.isEnabled, hasStagedChanges: hasStagedChanges,
+            probe: model.probe(for: adapter), agent: agentDisplayName(adapter: adapter))
+    }
+
+    var body: some View {
+        HStack(spacing: 2) {
+            // A draft already being made keeps its Cancel button even if AI features are turned off.
+            if generation.isActive {
+                ProgressView().controlSize(.small)
+                Button("Cancel") { tab.cancelCommitMessageGeneration() }
+                    .buttonStyle(.link)
+                    .font(.caption)
+            } else {
+                Button {
+                    start(preset: nil)
+                } label: {
+                    Image(systemName: "sparkles")
                 }
+                .buttonStyle(.plain)
+                .disabled(unavailableReason != nil)
+                .accessibilityLabel("Generate commit message")
+                .accessibilityIdentifier("generate-commit-message")
+
+                Menu {
+                    ForEach(commitMessagePresets(), id: \.id) { preset in
+                        Button(preset.title) { start(preset: preset.id) }
+                    }
+                    if !model.settings.customPrompt.trimmed.isEmpty {
+                        Button("Custom prompt") { start(preset: AgentSettings.customPresetID) }
+                    }
+                } label: {
+                    Image(systemName: "chevron.down")
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .disabled(unavailableReason != nil)
+                .accessibilityLabel("Commit message style")
+                .accessibilityIdentifier("commit-message-preset")
             }
-            .confirmationDialog(
-                "Replace the message you have typed?", isPresented: $confirmReplace
-            ) {
-                Button("Replace", role: .destructive) { tab.generateCommitMessage(presetID: pendingPreset) }
-                Button("Cancel", role: .cancel) {}
-            }
+        }
+        // On the row, since a disabled control shows no tooltip of its own.
+        .contentShape(Rectangle())
+        .help(unavailableReason ?? "Write a commit message from the staged changes")
+        // So the button can say that the agent is missing or signed out before it is pressed.
+        // Only with AI features on: checking runs the program.
+        .task(id: "\(model.isEnabled) \(model.settings.commitMessageAdapter)") {
+            if model.isEnabled { _ = await model.ensureProbe(for: adapter) }
+        }
+        .confirmationDialog(
+            "Replace the message you have typed?", isPresented: $confirmReplace
+        ) {
+            Button("Replace", role: .destructive) { tab.generateCommitMessage(presetID: pendingPreset) }
+            Button("Cancel", role: .cancel) {}
         }
     }
 
