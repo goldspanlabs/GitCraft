@@ -486,8 +486,10 @@ fn parse_name_status(raw: &str) -> Vec<(char, String)> {
 fn parse_log(raw: &str) -> Vec<ContextCommit> {
     let mut pieces: Vec<&str> = raw.split('\0').collect();
     pieces.pop();
-    pieces
-        .chunks_exact(3)
+    // Whole records of three fields. Anything left over is an unfinished record, dropped.
+    let (records, _unfinished) = pieces.as_chunks::<3>();
+    records
+        .iter()
         .filter_map(|record| {
             let oid = record[0].trim_start_matches('\n').trim();
             // Not needed for framing, but the short id is sliced from it, so be sure of it.
