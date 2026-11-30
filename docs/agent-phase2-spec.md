@@ -725,7 +725,7 @@ One run each, so these are a first measure, not an average. The findings were no
 - `supervisor.rs` cuts a result at 256 KiB (`MAX_RESULT_BYTES`). Thirty findings at their maximum lengths can come close to or pass that, so review runs need a higher limit.
 - A line over 64 KiB is not passed to `parse_line` (one tool result here was 81 KB). Activity can miss that line; `finish` still gets all the output, up to the 8 MiB cap. A thorough review of a large branch may need a higher cap.
 - Review timeouts should be minutes, not the 90 seconds of a commit message.
-- **Phase 1:** the Codex commit message command still offers `collaboration.spawn_agent` (tool list checked, no spawn attempted). It needs the two sub-agent settings and its own check.
+- **Phase 1:** the Codex commit message command offered `collaboration.spawn_agent`. Fixed and checked afterwards (phase 1 spec, section 12): `agents.enabled=false` is the setting that removes it. The same check found that a direct call to a user's MCP tool still runs there. Reviews pass `--ignore-user-config`.
 
 ### Not checked
 
