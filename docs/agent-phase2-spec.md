@@ -545,7 +545,7 @@ Small pull requests, each leaving the project building and the tests passing. Ea
 | # | Milestone | Contents | How to verify |
 |---|---|---|---|
 | P0 | Spike (needs a Mac with the real agents) | Section 9's **verify** items for both agents: read-only tool sets, path escape through `..` and symbolic links, no network, permission prompts in `-p` mode, whether `claude` and `codex` accept a worktree as the folder, the review schema accepted by `--json-schema` and `--output-schema` at the size in section 10, the activity event shapes for file reads, the resume commands, and what a review costs on a mid-size diff. Fixtures recorded under `rust-core/tests/fixtures/agents/review/`. The answers and the Codex yes or no go into this document as section 15a. | The answers are written down. No product code. |
-| P1 | Model and store | `review/model.rs`, `store.rs`, `snapshot.rs`, `flate2` dependency, the store API, tests. No UDL yet. | Rust tests for storage, snapshots, corruption, locking. fmt, clippy. |
+| P1 | Model and store | `review/model.rs`, `store.rs`, `snapshot.rs`, the `flate2` and `serde` (derive) dependencies, the store API, tests. No UDL yet. **Done** (see "Built in P1" below). | Rust tests for storage, snapshots, corruption, locking (39 tests). fmt, clippy. |
 | P2 | Context and focus | `context.rs`, `focus.rs`, `prompt.rs`, `parse.rs`, `markdown.rs`, `anchor.rs`, with the diff-row-with-path function in `diff.rs`. | Rust tests for each. |
 | P3 | Worktree and run plumbing | `worktree_run.rs`, `RunRequest.work_dir`, the runner change, the task kinds, `tasks/review.rs`, adapter review commands and `supports`. Uses the P0 results. | Rust tests incl. the tamper cases and end-to-end runs with a stand-in agent. |
 | P4 | UDL and bindings | The interface in section 11. `make bindings`. | `cargo build`, Rust tests, bindings generated. `make test-swift` on a Mac. |
@@ -557,6 +557,19 @@ Small pull requests, each leaving the project building and the tests passing. Ea
 | P10 | Wrap-up | README feature note, `AGENTS.md` note on review state and worktrees (never edit `Sources/Generated/`, never commit `.git/gitcraft/`), the status section of this document, and the open items. | Docs match the code, CI is green. |
 
 P1 and P2 do not need a Mac. P0 and P5 to P10 verification does. The order can change, but P0 comes before P3 and P3 before P7.
+
+### Built in P1, and where it differs from the plan
+
+- `serde` (with derive) is a direct dependency alongside `flate2`. Both were already in `Cargo.lock`, and adding them added no package, only dependency edges.
+- `create_review(new, snapshot)` takes the first snapshot and builds the review in a hidden `.new-<id>` folder that is renamed into place, so a crash never leaves a half review. Hidden `.new-*` and `.deleting-*` folders are ignored by the list. Nothing yet removes leftovers of a crashed create.
+- The Context text lives only in `ReviewSettings.context_text`. No `context` message is written to the conversation. The Review tab shows it as the thread's first message.
+- The store assigns ids, review ids, and times to comments, messages, runs, and proposals, and ignores what the caller put there. A proposal always starts `pending`.
+- `conversation.jsonl` is append-only with four entry kinds (message, proposal, message delivered, proposal resolved), folded when read. A torn last line is counted in `dropped_lines`, and the next append starts on a fresh line.
+- The branch and base ref are not fields of `ReviewSettings` or of any update call, so D16 holds by construction. `base_oid` and `merge_base_oid` on the review follow the latest review run.
+- A **newer-version** review can still be deleted (the user's choice), but no other change is made to it.
+- `ReviewStore` has `delete_human_comment`, `set_intent`, and `add_snapshot` beyond the list in section 5.
+- `derive_phase` returns `to_triage` for a reviewed branch whose comments are all dismissed and that is not marked ready. A review with no findings therefore shows "to triage" until the user marks it ready. Decide in P6 whether that state needs its own name.
+- Not covered yet: the `LOCK` file is advisory, so a Git process or another tool that ignores it can still write. No test runs two GitCraft processes. Every test here runs on Linux. The macOS filesystem behaviour of `flock` and `fsync` on the directory was not exercised.
 
 ## 15a. Spike results
 

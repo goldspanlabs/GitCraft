@@ -1,0 +1,1069 @@
+use std::{process::Command, sync::Arc};
+
+use super::*;
+use crate::review::snapshot::SnapshotFile;
+
+const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const MERGE_BASE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const NEW_HEAD: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
+fn settings() -> ReviewSettings {
+    ReviewSettings {
+        agent: ReviewAgent {
+            adapter: "claude_code".into(),
+            profile_id: None,
+            model: None,
+            effort: None,
+            depth: ReviewDepth::Standard,
+        },
+        focus: FocusToggles::default(),
+        context_text: "Ticket: make login faster".into(),
+    }
+}
+
+fn new_review() -> NewReview {
+    NewReview {
+        branch: "feature-x".into(),
+        branch_kind: BranchKind::Local,
+        base_ref: "main".into(),
+        base_oid: BASE.into(),
+        merge_base_oid: MERGE_BASE.into(),
+        head_oid: HEAD.into(),
+        repo_path_hint: "/Users/me/repo".into(),
+        settings: settings(),
+    }
+}
+
+fn snapshot_for(head: &str) -> NewSnapshot {
+    NewSnapshot {
+        header: SnapshotHeader {
+            head_oid: head.into(),
+            base_oid: BASE.into(),
+            merge_base_oid: MERGE_BASE.into(),
+            files: vec![SnapshotFile {
+                path: "a.rs".into(),
+                additions: 1,
+                deletions: 0,
+                stored: true,
+                patch_bytes: 10,
+            }],
+        },
+        patch: "diff --git a/a.rs b/a.rs\n+x\n".into(),
+    }
+}
+
+fn store() -> (tempfile::TempDir, ReviewStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ReviewStore::open(dir.path());
+    (dir, store)
+}
+
+fn make(store: &ReviewStore) -> Review {
+    store
+        .create_review(new_review(), snapshot_for(HEAD))
+        .unwrap()
+}
+
+fn run(kind: RunKind, state: RunOutcome, head: &str) -> ReviewRun {
+    ReviewRun {
+        id: String::new(),
+        review_id: String::new(),
+        kind,
+        supervisor_run_id: None,
+        head_oid: head.into(),
+        base_oid: BASE.into(),
+        merge_base_oid: MERGE_BASE.into(),
+        state,
+        started_at_ms: Some(1),
+        finished_at_ms: None,
+        model_used: None,
+        input_tokens: None,
+        output_tokens: None,
+        error: None,
+        dropped_items: 0,
+        summary: None,
+        suggested_verdict: None,
+    }
+}
+
+fn comment(origin: CommentOrigin, run_id: Option<&str>) -> Comment {
+    Comment {
+        id: String::new(),
+        review_id: String::new(),
+        run_id: run_id.map(str::to_owned),
+        origin,
+        commit_oid: HEAD.into(),
+        path: "src/auth.rs".into(),
+        line_start: 10,
+        line_end: 12,
+        severity: Severity::High,
+        category: "security".into(),
+        title: "Token compared with ==".into(),
+        rationale: "Use a constant-time comparison.".into(),
+        suggested_patch: None,
+        confidence: Some(0.8),
+        status: CommentStatus::Suggested,
+        edited_body: None,
+        dismissal_reason: None,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+    }
+}
+
+fn message(text: &str) -> Message {
+    Message {
+        id: String::new(),
+        review_id: String::new(),
+        role: MessageRole::User,
+        kind: MessageKind::Text,
+        text: text.into(),
+        pointer: None,
+        state: MessageState::Sent,
+        run_id: None,
+        created_at_ms: 0,
+    }
+}
+
+fn review_dir(dir: &tempfile::TempDir, id: &str) -> PathBuf {
+    dir.path().join("gitcraft").join("reviews").join(id)
+}
+
+// ----- ids and paths -----
+
+#[test]
+fn ids_are_random_hex_and_not_made_from_names() {
+    let (_dir, store) = store();
+    let a = make(&store);
+    let b = make(&store);
+    assert!(is_valid_id(&a.id) && is_valid_id(&b.id));
+    assert_ne!(a.id, b.id);
+    assert!(!a.id.contains("feature"));
+}
+
+#[test]
+fn an_id_that_could_leave_the_folder_is_refused_everywhere() {
+    let (_dir, store) = store();
+    for bad in [
+        "../x",
+        "..",
+        "",
+        "a/b",
+        &"A".repeat(32),
+        &"a".repeat(31),
+        "/etc",
+    ] {
+        assert!(store.read_review(bad).is_err(), "{bad}");
+        assert!(store.delete_review(bad).is_err(), "{bad}");
+        assert!(store.set_ready(bad, true).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_comment_path_must_stay_inside_the_repository() {
+    for bad in ["../x", "/etc/passwd", "a/../../b", "", "a\0b"] {
+        assert!(!is_plain_relative_path(bad), "{bad:?}");
+    }
+    assert!(is_plain_relative_path("src/a.rs"));
+}
+
+// ----- create, read, list -----
+
+#[test]
+fn a_review_can_be_created_read_and_listed() {
+    let (_dir, store) = store();
+    let review = make(&store);
+    assert_eq!(review.state, ReviewState::Active);
+    assert_eq!(review.snapshot_heads, vec![HEAD.to_owned()]);
+    assert!(review.size_bytes > 0);
+
+    let detail = store.read_review(&review.id).unwrap();
+    assert_eq!(detail.review.branch, "feature-x");
+    assert_eq!(detail.phase, ReviewPhase::NeedsReview);
+    assert!(detail.runs.is_empty() && detail.comments.is_empty());
+
+    let list = store.list_reviews().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, review.id);
+    assert_eq!(list[0].problem, None);
+}
+
+#[test]
+fn creating_a_review_with_bad_input_leaves_nothing_behind() {
+    let (dir, store) = store();
+    let mut bad = new_review();
+    bad.head_oid = "not-an-oid".into();
+    assert!(store.create_review(bad, snapshot_for(HEAD)).is_err());
+    assert!(store
+        .create_review(new_review(), snapshot_for(NEW_HEAD))
+        .is_err());
+    let mut empty = new_review();
+    empty.branch = "  ".into();
+    assert!(store.create_review(empty, snapshot_for(HEAD)).is_err());
+    assert!(store.list_reviews().unwrap().is_empty());
+    let reviews = dir.path().join("gitcraft").join("reviews");
+    let leftovers = fs::read_dir(reviews)
+        .map(|d| d.flatten().filter(|e| e.file_name() != "LOCK").count())
+        .unwrap_or(0);
+    assert_eq!(leftovers, 0);
+}
+
+#[test]
+fn a_hidden_work_folder_from_a_crashed_create_is_not_listed() {
+    let (dir, store) = store();
+    make(&store);
+    let ghost = dir
+        .path()
+        .join("gitcraft/reviews")
+        .join(format!(".new-{}", "d".repeat(32)));
+    fs::create_dir_all(ghost.join("snapshots")).unwrap();
+    assert_eq!(store.list_reviews().unwrap().len(), 1);
+}
+
+#[test]
+fn the_list_is_newest_first() {
+    let (_dir, store) = store();
+    let first = make(&store);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let second = make(&store);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    store.set_ready(&first.id, true).unwrap();
+    let ids: Vec<_> = store
+        .list_reviews()
+        .unwrap()
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    assert_eq!(ids, vec![first.id, second.id]);
+}
+
+// ----- the branch and base are fixed (D16) -----
+
+#[test]
+fn settings_changes_never_touch_the_branch_or_base() {
+    let (_dir, store) = store();
+    let review = make(&store);
+    let mut changed = settings();
+    changed.agent.adapter = "codex".into();
+    changed.context_text = "new notes".into();
+    store.update_review_settings(&review.id, changed).unwrap();
+    store
+        .set_review_state(&review.id, ReviewState::Archived)
+        .unwrap();
+    store.set_ready(&review.id, true).unwrap();
+
+    let after = store.read_review(&review.id).unwrap().review;
+    assert_eq!(after.settings.agent.adapter, "codex");
+    assert_eq!(after.branch, "feature-x");
+    assert_eq!(after.branch_kind, BranchKind::Local);
+    assert_eq!(after.base_ref, "main");
+}
+
+#[test]
+fn a_later_run_records_the_moved_base_and_keeps_the_base_ref() {
+    let (_dir, store) = store();
+    let review = make(&store);
+    let first = store
+        .record_run(
+            &review.id,
+            run(RunKind::Review, RunOutcome::Succeeded, HEAD),
+        )
+        .unwrap();
+    let mut second = run(RunKind::Review, RunOutcome::Running, NEW_HEAD);
+    second.base_oid = NEW_HEAD.into();
+    let second = store.record_run(&review.id, second).unwrap();
+
+    let detail = store.read_review(&review.id).unwrap();
+    assert_eq!(detail.review.base_ref, "main");
+    assert_eq!(detail.review.base_oid, NEW_HEAD);
+    assert_eq!(detail.runs[0].id, first.id);
+    assert_eq!(
+        detail.runs[0].base_oid, BASE,
+        "the earlier run keeps its own base"
+    );
+    assert_eq!(detail.runs[1].id, second.id);
+}
+
+#[test]
+fn two_reviews_of_one_branch_against_different_bases_are_independent() {
+    let (_dir, store) = store();
+    let a = make(&store);
+    let mut other = new_review();
+    other.base_ref = "release".into();
+    let b = store.create_review(other, snapshot_for(HEAD)).unwrap();
+    store
+        .set_review_state(&a.id, ReviewState::Archived)
+        .unwrap();
+    assert_eq!(
+        store.read_review(&b.id).unwrap().review.state,
+        ReviewState::Active
+    );
+    assert_eq!(store.read_review(&b.id).unwrap().review.base_ref, "release");
+}
+
+// ----- archive, delete -----
+
+#[test]
+fn archive_reopen_and_delete() {
+    let (dir, store) = store();
+    let review = make(&store);
+    store
+        .set_review_state(&review.id, ReviewState::Archived)
+        .unwrap();
+    assert_eq!(
+        store.list_reviews().unwrap()[0].state,
+        ReviewState::Archived
+    );
+    store
+        .set_review_state(&review.id, ReviewState::Active)
+        .unwrap();
+    assert_eq!(store.list_reviews().unwrap()[0].state, ReviewState::Active);
+
+    store.delete_review(&review.id).unwrap();
+    assert!(store.list_reviews().unwrap().is_empty());
+    assert!(!review_dir(&dir, &review.id).exists());
+    assert!(store.delete_review(&review.id).is_err());
+    assert!(store.read_review(&review.id).is_err());
+}
+
+// ----- atomic writes, versions, damage -----
+
+#[test]
+fn an_atomic_write_replaces_the_whole_file_and_leaves_no_temporary_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("f.json");
+    write_atomic(&path, b"first").unwrap();
+    write_atomic(&path, b"second, longer").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"second, longer");
+    let names: Vec<_> = fs::read_dir(dir.path()).unwrap().flatten().collect();
+    assert_eq!(names.len(), 1);
+}
+
+#[test]
+fn a_failed_atomic_write_changes_nothing_and_leaves_no_temporary_file() {
+    let dir = tempfile::tempdir().unwrap();
+    // The target is a folder, so the final rename cannot succeed.
+    let target = dir.path().join("target");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("keep"), b"x").unwrap();
+    assert!(write_atomic(&target, b"data").is_err());
+    assert!(target.join("keep").exists());
+    let leftovers: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
+        .collect();
+    assert!(leftovers.is_empty());
+}
+
+#[test]
+fn a_review_from_a_newer_version_is_listed_left_alone_and_cannot_be_changed() {
+    let (dir, store) = store();
+    let review = make(&store);
+    let path = review_dir(&dir, &review.id).join("review.json");
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    value["schema_version"] = serde_json::json!(SCHEMA_VERSION + 1);
+    value["something_new"] = serde_json::json!(true);
+    let newer = serde_json::to_vec(&value).unwrap();
+    fs::write(&path, &newer).unwrap();
+
+    let list = store.list_reviews().unwrap();
+    assert_eq!(
+        list[0].problem,
+        Some(ReviewProblem::NewerVersion {
+            found: SCHEMA_VERSION + 1
+        })
+    );
+    assert!(store.read_review(&review.id).is_err());
+    assert!(store.set_ready(&review.id, true).is_err());
+    assert!(
+        store.delete_review(&review.id).is_ok(),
+        "deleting is still the user's choice"
+    );
+
+    // Rebuild to check the bytes were untouched by the refused calls.
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, &newer).unwrap();
+    let _ = store.set_ready(&review.id, true);
+    let _ = store.list_reviews();
+    assert_eq!(fs::read(&path).unwrap(), newer);
+}
+
+#[test]
+fn a_damaged_review_is_set_aside_not_deleted_and_the_others_still_load() {
+    let (dir, store) = store();
+    let bad = make(&store);
+    let good = make(&store);
+    let path = review_dir(&dir, &bad.id).join("review.json");
+    fs::write(&path, b"{ this is not json").unwrap();
+
+    let list = store.list_reviews().unwrap();
+    assert_eq!(list.len(), 2);
+    let bad_row = list.iter().find(|s| s.id == bad.id).unwrap();
+    assert!(matches!(
+        bad_row.problem,
+        Some(ReviewProblem::Damaged { .. })
+    ));
+    assert!(list
+        .iter()
+        .find(|s| s.id == good.id)
+        .unwrap()
+        .problem
+        .is_none());
+
+    let kept: Vec<_> = fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+        .collect();
+    assert_eq!(kept.len(), 1, "the damaged file is kept");
+    assert!(store.read_review(&good.id).is_ok());
+}
+
+#[test]
+fn a_damaged_comments_file_is_set_aside_and_reported() {
+    let (dir, store) = store();
+    let review = make(&store);
+    fs::write(review_dir(&dir, &review.id).join("comments.json"), b"nope").unwrap();
+    assert!(store.read_review(&review.id).is_err());
+    let kept = fs::read_dir(review_dir(&dir, &review.id))
+        .unwrap()
+        .flatten()
+        .any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("comments.json.corrupt-")
+        });
+    assert!(kept);
+}
+
+// ----- locking -----
+
+#[test]
+fn writers_in_the_same_repository_do_not_lose_each_others_comments() {
+    let (_dir, store) = store();
+    let review = make(&store);
+    let run = store
+        .record_run(
+            &review.id,
+            run(RunKind::Review, RunOutcome::Succeeded, HEAD),
+        )
+        .unwrap();
+    let store = Arc::new(store);
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let store = Arc::clone(&store);
+            let (id, run_id) = (review.id.clone(), run.id.clone());
+            std::thread::spawn(move || {
+                for _ in 0..10 {
+                    store
+                        .add_comment(&id, comment(CommentOrigin::Agent, Some(&run_id)))
+                        .unwrap();
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    let detail = store.read_review(&review.id).unwrap();
+    assert_eq!(detail.comments.len(), 40);
+    let mut ids: Vec<_> = detail.comments.iter().map(|c| c.id.clone()).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 40);
+}
+
+// ----- runs -----
+
+#[test]
+fn only_one_run_per_review_may_be_active() {
+    let (_dir, store) = store();
+    let review = make(&store);
+    let first = store
+        .record_run(&review.id, run(RunKind::Review, RunOutcome::Running, HEAD))
+        .unwrap();
+    assert_eq!(
+        store.read_review(&review.id).unwrap().phase,
+        ReviewPhase::Reviewing
+    );
+    assert!(store
+        .record_run(&review.id, run(RunKind::FollowUp, RunOutcome::Queued, HEAD))
+        .is_err());
+
+    let mut done = first.clone();
+    done.state = RunOutcome::Succeeded;
+    done.finished_at_ms = Some(42);
+    store.update_run(&review.id, done.clone()).unwrap();
+    assert_eq!(
+        store
+            .read_review(&review.id)
+            .unwrap()
+            .review
+            .last_reviewed_at_ms,
+        Some(42)
+    );
+    assert!(store
+        .record_run(&review.id, run(RunKind::FollowUp, RunOutcome::Queued, HEAD))
+        .is_ok());
+
+    // A finished run cannot be brought back to life.
+    let mut revived = done;
+    revived.state = RunOutcome::Running;
+    assert!(store.update_run(&review.id, revived).is_err());
+}
+
+#[test]
+fn a_run_with_a_bad_commit_id_is_refused() {
+    let (_dir, store) = store();
+    let review = make(&store);
+    assert!(store
+        .record_run(
+            &review.id,
+            run(RunKind::Review, RunOutcome::Running, "HEAD")
+        )
+        .is_err());
+}
+
+#[test]
+fn a_new_snapshot_for_a_later_head_is_kept_next_to_the_first() {
+    let (_dir, store) = store();
+    let review = make(&store);
+    store
+        .add_snapshot(&review.id, snapshot_for(NEW_HEAD))
+        .unwrap();
+    store
+        .add_snapshot(&review.id, snapshot_for(NEW_HEAD))
+        .unwrap();
+    let after = store.read_review(&review.id).unwrap().review;
+    assert_eq!(
+        after.snapshot_heads,
+        vec![HEAD.to_owned(), NEW_HEAD.to_owned()]
+    );
+    let (header, patch) = store.read_snapshot(&review.id, HEAD).unwrap();
+    assert_eq!(header.head_oid, HEAD);
+    assert!(patch.contains("+x"));
+    assert!(store.read_snapshot(&review.id, "../x").is_err());
+}
+
+// ----- comments and triage -----
+
+fn review_with_agent_comment(store: &ReviewStore) -> (Review, ReviewRun, Comment) {
+    let review = make(store);
+    let run = store
+        .record_run(
+            &review.id,
+            run(RunKind::Review, RunOutcome::Succeeded, HEAD),
+        )
+        .unwrap();
+    let comment = store
+        .add_comment(&review.id, comment(CommentOrigin::Agent, Some(&run.id)))
+        .unwrap();
+    (review, run, comment)
+}
+
+#[test]
+fn the_store_assigns_ids_and_times_to_comments() {
+    let (_dir, store) = store();
+    let (review, _run, comment) = review_with_agent_comment(&store);
+    assert!(is_valid_id(&comment.id));
+    assert_eq!(comment.review_id, review.id);
+    assert!(comment.created_at_ms > 0);
+    assert_eq!(
+        store.read_review(&review.id).unwrap().phase,
+        ReviewPhase::ToTriage
+    );
+}
+
+#[test]
+fn comments_that_point_outside_the_repository_or_make_no_sense_are_refused() {
+    let (_dir, store) = store();
+    let (review, run, _) = review_with_agent_comment(&store);
+    type Change = Box<dyn Fn(&mut Comment)>;
+    let cases: Vec<Change> = vec![
+        Box::new(|c| c.path = "../x".into()),
+        Box::new(|c| c.path = "/etc/passwd".into()),
+        Box::new(|c| c.commit_oid = "HEAD".into()),
+        Box::new(|c| {
+            c.line_start = 9;
+            c.line_end = 3
+        }),
+        Box::new(|c| {
+            c.line_start = 0;
+            c.line_end = 4
+        }),
+        Box::new(|c| c.confidence = Some(1.5)),
+        Box::new(|c| c.title = "t".repeat(MAX_TITLE_BYTES + 1)),
+        Box::new(|c| c.run_id = None),
+        Box::new(|c| c.run_id = Some("e".repeat(32))),
+    ];
+    for (i, change) in cases.iter().enumerate() {
+        let mut c = comment(CommentOrigin::Agent, Some(&run.id));
+        change(&mut c);
+        assert!(store.add_comment(&review.id, c).is_err(), "case {i}");
+    }
+    // A comment you wrote must not claim a run, and a whole-file comment is fine.
+    assert!(store
+        .add_comment(&review.id, comment(CommentOrigin::Human, Some(&run.id)))
+        .is_err());
+    let mut file_level = comment(CommentOrigin::Human, None);
+    file_level.line_start = 0;
+    file_level.line_end = 0;
+    assert!(store.add_comment(&review.id, file_level).is_ok());
+}
+
+#[test]
+fn accept_dismiss_with_a_reason_edit_and_undo_by_returning_to_suggested() {
+    let (_dir, store) = store();
+    let (review, _run, comment) = review_with_agent_comment(&store);
+
+    let accepted = store
+        .set_comment_status(
+            &review.id,
+            &comment.id,
+            CommentStatus::Accepted,
+            Some("ignored".into()),
+        )
+        .unwrap();
+    assert_eq!(
+        accepted.dismissal_reason, None,
+        "a reason is kept only for a dismissal"
+    );
+    assert_eq!(
+        store.read_review(&review.id).unwrap().phase,
+        ReviewPhase::ChangesRequested
+    );
+
+    let dismissed = store
+        .set_comment_status(
+            &review.id,
+            &comment.id,
+            CommentStatus::Dismissed,
+            Some("This endpoint is public on purpose".into()),
+        )
+        .unwrap();
+    assert_eq!(
+        dismissed.dismissal_reason.as_deref(),
+        Some("This endpoint is public on purpose")
+    );
+    let blank = store
+        .set_comment_status(
+            &review.id,
+            &comment.id,
+            CommentStatus::Dismissed,
+            Some("  ".into()),
+        )
+        .unwrap();
+    assert_eq!(blank.dismissal_reason, None);
+
+    let edited = store
+        .update_comment(
+            &review.id,
+            &comment.id,
+            CommentPatch {
+                edited_body: Some(Some("My wording".into())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(edited.edited_body.as_deref(), Some("My wording"));
+    assert_eq!(
+        edited.rationale, comment.rationale,
+        "the agent's original is kept"
+    );
+    let cleared = store
+        .update_comment(
+            &review.id,
+            &comment.id,
+            CommentPatch {
+                edited_body: Some(None),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(cleared.edited_body, None);
+
+    store
+        .set_comment_status(&review.id, &comment.id, CommentStatus::Suggested, None)
+        .unwrap();
+    assert!(store
+        .set_comment_status(&review.id, &"f".repeat(32), CommentStatus::Accepted, None)
+        .is_err());
+}
+
+#[test]
+fn only_a_comment_you_wrote_can_be_removed() {
+    let (_dir, store) = store();
+    let (review, _run, agent) = review_with_agent_comment(&store);
+    let mine = store
+        .add_comment(&review.id, comment(CommentOrigin::Human, None))
+        .unwrap();
+    assert!(store.delete_human_comment(&review.id, &agent.id).is_err());
+    store.delete_human_comment(&review.id, &mine.id).unwrap();
+    let ids: Vec<_> = store
+        .read_review(&review.id)
+        .unwrap()
+        .comments
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(ids, vec![agent.id]);
+}
+
+#[test]
+fn the_ready_mark_only_counts_when_nothing_is_accepted() {
+    let (_dir, store) = store();
+    let (review, _run, comment) = review_with_agent_comment(&store);
+    store
+        .set_comment_status(&review.id, &comment.id, CommentStatus::Dismissed, None)
+        .unwrap();
+    store.set_ready(&review.id, true).unwrap();
+    assert_eq!(
+        store.read_review(&review.id).unwrap().phase,
+        ReviewPhase::Ready
+    );
+    store
+        .set_comment_status(&review.id, &comment.id, CommentStatus::Accepted, None)
+        .unwrap();
+    assert_eq!(
+        store.read_review(&review.id).unwrap().phase,
+        ReviewPhase::ChangesRequested
+    );
+}
+
+#[test]
+fn a_moved_head_sends_the_review_back_to_needs_review() {
+    let (_dir, store) = store();
+    let (review, _run, _) = review_with_agent_comment(&store);
+    let detail = store.read_review(&review.id).unwrap();
+    assert_eq!(
+        derive_phase(&detail.review, &detail.runs, &detail.comments, Some(HEAD)),
+        ReviewPhase::ToTriage
+    );
+    assert_eq!(
+        derive_phase(
+            &detail.review,
+            &detail.runs,
+            &detail.comments,
+            Some(NEW_HEAD)
+        ),
+        ReviewPhase::NeedsReview
+    );
+}
+
+// ----- standing instructions -----
+
+#[test]
+fn standing_instructions_can_be_added_and_removed() {
+    let (_dir, store) = store();
+    let review = make(&store);
+    assert!(store.add_standing_instruction(&review.id, "  ").is_err());
+    let a = store
+        .add_standing_instruction(&review.id, "Do not flag formatting")
+        .unwrap();
+    store
+        .add_standing_instruction(&review.id, "This repo targets Swift 6")
+        .unwrap();
+    store
+        .remove_standing_instruction(&review.id, &a.id)
+        .unwrap();
+    assert!(store
+        .remove_standing_instruction(&review.id, &a.id)
+        .is_err());
+    let left = store.read_review(&review.id).unwrap().instructions;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].text, "This repo targets Swift 6");
+}
+
+// ----- conversation -----
+
+#[test]
+fn messages_are_kept_in_order_and_a_queued_one_can_be_delivered() {
+    let (_dir, store) = store();
+    let review = make(&store);
+    let mut queued = message("Check the migration");
+    queued.state = MessageState::Queued;
+    let queued = store.append_message(&review.id, queued).unwrap();
+    store
+        .append_message(&review.id, message("And the cache"))
+        .unwrap();
+    assert!(store.append_message(&review.id, message("   ")).is_err());
+    store
+        .mark_message_delivered(&review.id, &queued.id)
+        .unwrap();
+    assert!(store
+        .mark_message_delivered(&review.id, &"9".repeat(32))
+        .is_err());
+
+    let conversation = store.read_review(&review.id).unwrap().conversation;
+    let texts: Vec<_> = conversation
+        .messages
+        .iter()
+        .map(|m| m.text.as_str())
+        .collect();
+    assert_eq!(texts, vec!["Check the migration", "And the cache"]);
+    assert_eq!(conversation.messages[0].state, MessageState::Delivered);
+    assert_eq!(conversation.messages[1].state, MessageState::Sent);
+    assert_eq!(conversation.dropped_lines, 0);
+}
+
+#[test]
+fn a_line_cut_short_by_a_crash_is_dropped_and_counted_and_the_next_entry_survives() {
+    let (dir, store) = store();
+    let review = make(&store);
+    store.append_message(&review.id, message("first")).unwrap();
+    let path = review_dir(&dir, &review.id).join("conversation.jsonl");
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(br#"{"entry":"message","id":"ab"#).unwrap(); // no newline: torn
+    drop(file);
+
+    let torn = store.read_review(&review.id).unwrap().conversation;
+    assert_eq!(torn.messages.len(), 1);
+    assert_eq!(torn.dropped_lines, 1);
+
+    store
+        .append_message(&review.id, message("after the crash"))
+        .unwrap();
+    let after = store.read_review(&review.id).unwrap().conversation;
+    let texts: Vec<_> = after.messages.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(texts, vec!["first", "after the crash"]);
+    assert_eq!(after.dropped_lines, 1);
+}
+
+// ----- proposals -----
+
+#[test]
+fn a_proposal_changes_a_comment_only_when_the_user_accepts_it() {
+    let (_dir, store) = store();
+    let (review, run, comment) = review_with_agent_comment(&store);
+    let proposal = store
+        .append_proposal(
+            &review.id,
+            Proposal {
+                id: String::new(),
+                review_id: String::new(),
+                run_id: run.id.clone(),
+                kind: ProposalKind::Revise,
+                target_comment_id: Some(comment.id.clone()),
+                new_title: Some("Revised title".into()),
+                new_rationale: None,
+                new_severity: Some(Severity::Low),
+                new_comment: None,
+                state: ProposalState::Accepted, // ignored: the store always starts it pending
+            },
+        )
+        .unwrap();
+    assert_eq!(proposal.state, ProposalState::Pending);
+    let before = store.read_review(&review.id).unwrap();
+    assert_eq!(
+        before.comments[0].title, comment.title,
+        "nothing changed yet"
+    );
+    assert_eq!(before.conversation.proposals.len(), 1);
+
+    store
+        .resolve_proposal(&review.id, &proposal.id, true)
+        .unwrap();
+    let after = store.read_review(&review.id).unwrap();
+    assert_eq!(after.comments[0].title, "Revised title");
+    assert_eq!(after.comments[0].severity, Severity::Low);
+    assert_eq!(after.comments[0].rationale, comment.rationale);
+    assert_eq!(
+        after.conversation.proposals[0].state,
+        ProposalState::Accepted
+    );
+    assert!(store
+        .resolve_proposal(&review.id, &proposal.id, true)
+        .is_err());
+}
+
+#[test]
+fn a_rejected_proposal_changes_nothing() {
+    let (_dir, store) = store();
+    let (review, run, comment) = review_with_agent_comment(&store);
+    let proposal = store
+        .append_proposal(
+            &review.id,
+            Proposal {
+                id: String::new(),
+                review_id: String::new(),
+                run_id: run.id,
+                kind: ProposalKind::Withdraw,
+                target_comment_id: Some(comment.id.clone()),
+                new_title: None,
+                new_rationale: None,
+                new_severity: None,
+                new_comment: None,
+                state: ProposalState::Pending,
+            },
+        )
+        .unwrap();
+    store
+        .resolve_proposal(&review.id, &proposal.id, false)
+        .unwrap();
+    let after = store.read_review(&review.id).unwrap();
+    assert_eq!(after.comments[0].status, CommentStatus::Suggested);
+    assert_eq!(
+        after.conversation.proposals[0].state,
+        ProposalState::Rejected
+    );
+}
+
+#[test]
+fn accepting_add_and_withdraw_proposals() {
+    let (_dir, store) = store();
+    let (review, run, comment) = review_with_agent_comment(&store);
+    let mut added = comment.clone();
+    added.title = "Missing test".into();
+    added.status = CommentStatus::Accepted; // the store must reset this to suggested
+    let add = store
+        .append_proposal(
+            &review.id,
+            Proposal {
+                id: String::new(),
+                review_id: String::new(),
+                run_id: run.id.clone(),
+                kind: ProposalKind::Add,
+                target_comment_id: None,
+                new_title: None,
+                new_rationale: None,
+                new_severity: None,
+                new_comment: Some(added),
+                state: ProposalState::Pending,
+            },
+        )
+        .unwrap();
+    let withdraw = store
+        .append_proposal(
+            &review.id,
+            Proposal {
+                id: String::new(),
+                review_id: String::new(),
+                run_id: run.id.clone(),
+                kind: ProposalKind::Withdraw,
+                target_comment_id: Some(comment.id.clone()),
+                new_title: None,
+                new_rationale: None,
+                new_severity: None,
+                new_comment: None,
+                state: ProposalState::Pending,
+            },
+        )
+        .unwrap();
+    store.resolve_proposal(&review.id, &add.id, true).unwrap();
+    store
+        .resolve_proposal(&review.id, &withdraw.id, true)
+        .unwrap();
+    let comments = store.read_review(&review.id).unwrap().comments;
+    assert_eq!(comments.len(), 2);
+    let new = comments.iter().find(|c| c.title == "Missing test").unwrap();
+    assert_eq!(new.status, CommentStatus::Suggested);
+    assert_eq!(new.run_id.as_deref(), Some(run.id.as_str()));
+    let old = comments.iter().find(|c| c.id == comment.id).unwrap();
+    assert_eq!(old.status, CommentStatus::Dismissed);
+}
+
+#[test]
+fn the_reviewer_cannot_change_a_comment_the_user_wrote() {
+    let (_dir, store) = store();
+    let (review, run, _) = review_with_agent_comment(&store);
+    let mine = store
+        .add_comment(&review.id, comment(CommentOrigin::Human, None))
+        .unwrap();
+    let result = store.append_proposal(
+        &review.id,
+        Proposal {
+            id: String::new(),
+            review_id: String::new(),
+            run_id: run.id,
+            kind: ProposalKind::Revise,
+            target_comment_id: Some(mine.id),
+            new_title: Some("x".into()),
+            new_rationale: None,
+            new_severity: None,
+            new_comment: None,
+            state: ProposalState::Pending,
+        },
+    );
+    assert!(result.is_err());
+    assert!(store
+        .read_review(&review.id)
+        .unwrap()
+        .conversation
+        .proposals
+        .is_empty());
+}
+
+#[test]
+fn a_proposal_that_names_no_target_or_no_content_is_refused() {
+    let (_dir, store) = store();
+    let (review, run, _) = review_with_agent_comment(&store);
+    for kind in [
+        ProposalKind::Revise,
+        ProposalKind::Withdraw,
+        ProposalKind::Add,
+    ] {
+        let result = store.append_proposal(
+            &review.id,
+            Proposal {
+                id: String::new(),
+                review_id: String::new(),
+                run_id: run.id.clone(),
+                kind,
+                target_comment_id: None,
+                new_title: None,
+                new_rationale: None,
+                new_severity: None,
+                new_comment: None,
+                state: ProposalState::Pending,
+            },
+        );
+        assert!(result.is_err(), "{kind:?}");
+    }
+}
+
+// ----- nothing leaks into the repository or the working tree -----
+
+#[test]
+fn making_a_review_leaves_git_status_clean_and_stores_no_environment() {
+    let repo = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(repo.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "t@example.com"]);
+    git(&["config", "user.name", "T"]);
+    fs::write(repo.path().join("a.txt"), "a").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "one"]);
+
+    let store = ReviewStore::open(&repo.path().join(".git"));
+    let review = make(&store);
+    store
+        .append_message(&review.id, message("a note with no secrets"))
+        .unwrap();
+    assert_eq!(git(&["status", "--porcelain", "--untracked-files=all"]), "");
+
+    // Nothing in what was written looks like an environment dump or a token.
+    let mut all = String::new();
+    fn collect(dir: &Path, out: &mut String) {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect(&path, out);
+            } else if path.extension().is_none_or(|e| e != "gz") {
+                out.push_str(&fs::read_to_string(&path).unwrap_or_default());
+            }
+        }
+    }
+    collect(&repo.path().join(".git/gitcraft"), &mut all);
+    assert!(!all.contains("PATH=") && !all.contains("secret_env") && !all.contains("api_key"));
+}
