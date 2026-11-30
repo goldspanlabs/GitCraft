@@ -182,11 +182,33 @@ final class ShortcutUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["LOCAL BRANCHES"].waitForNonExistence(timeout: 10))
 
         app.typeKey(",", modifierFlags: .command)
+        selectSettingsTab("General")
         let appearance = app.staticTexts["Appearance"].firstMatch
         XCTAssertTrue(appearance.waitForExistence(timeout: 10), "Settings is open")
 
         app.typeKey("w", modifierFlags: .command)
         XCTAssertTrue(appearance.waitForNonExistence(timeout: 10), "⌘W closes Settings")
+    }
+
+    func testSettingsHasGeneralAndGitTabs() throws {
+        try launch(fixture: FixtureRepository.make())
+
+        app.typeKey("w", modifierFlags: .command)
+        XCTAssertTrue(app.staticTexts["LOCAL BRANCHES"].waitForNonExistence(timeout: 10))
+
+        app.typeKey(",", modifierFlags: .command)
+        selectSettingsTab("General")
+        XCTAssertTrue(app.staticTexts["Appearance"].firstMatch.waitForExistence(timeout: 10))
+
+        selectSettingsTab("Git")
+        XCTAssertTrue(app.staticTexts["When pulling"].firstMatch.waitForExistence(timeout: 10))
+    }
+
+    /// macOS reopens Settings on the tab last used, which another test may have chosen.
+    private func selectSettingsTab(_ name: String) {
+        let tab = app.toolbars.buttons[name].firstMatch
+        XCTAssertTrue(tab.waitForExistence(timeout: 10), "Settings has a \(name) tab")
+        tab.click()
     }
 
     func testEscapeClosesTheExpandedDescription() throws {
