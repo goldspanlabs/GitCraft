@@ -5,7 +5,7 @@
 //! have started helpers. Long-running agent runs use the supervisor instead.
 
 use std::{
-    io::{self, Read},
+    io::{self, Read, Write},
     os::{fd::AsRawFd, unix::process::CommandExt},
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::ChildEnv;
+use super::{runner::block_sigpipe_in_this_thread, ChildEnv};
 
 /// How much of each output stream is kept. Anything past this is read and dropped, so a chatty
 /// command cannot block on a full pipe.
@@ -159,8 +159,17 @@ pub(crate) fn drop_leading_partial_line(bytes: &mut Vec<u8>) {
 
 /// Reads `pipe` on its own thread, keeping at most `OUTPUT_CAP` bytes and dropping the rest.
 fn spawn_reader<R: Read + AsRawFd + Send + 'static>(
+    pipe: R,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<Captured> {
+    spawn_watching_reader(pipe, stop, |_| {})
+}
+
+/// [`spawn_reader`], also showing `watch` everything kept so far after each piece of output.
+fn spawn_watching_reader<R: Read + AsRawFd + Send + 'static>(
     mut pipe: R,
     stop: Arc<AtomicBool>,
+    mut watch: impl FnMut(&[u8]) + Send + 'static,
 ) -> JoinHandle<Captured> {
     thread::spawn(move || {
         let mut kept = Captured::default();
@@ -169,6 +178,7 @@ fn spawn_reader<R: Read + AsRawFd + Send + 'static>(
             kept.bytes
                 .extend_from_slice(&chunk[..chunk.len().min(room)]);
             kept.truncated |= chunk.len() > room;
+            watch(&kept.bytes);
         });
         if end == PipeEnd::Stopped {
             drop_unfinished_line(&mut kept.bytes);
@@ -330,7 +340,29 @@ pub fn run_quick(
     cwd: &Path,
     timeout: Duration,
 ) -> Result<QuickOutput, QuickError> {
-    run_quick_in(&REGISTRY, program, args, env, cwd, timeout)
+    run_quick_in(&REGISTRY, program, args, env, cwd, timeout, None)
+}
+
+/// For a program that answers requests and keeps running: writes `input` to its standard input,
+/// leaves that open, and stops the program as soon as `answered` accepts what it has printed.
+/// Everything else is as for [`run_quick`]. `input` must be small enough to fit in a pipe.
+pub fn run_quick_until(
+    program: &Path,
+    args: &[&str],
+    env: &ChildEnv,
+    cwd: &Path,
+    timeout: Duration,
+    input: &[u8],
+    answered: fn(&[u8]) -> bool,
+) -> Result<QuickOutput, QuickError> {
+    let exchange = Some(Exchange { input, answered });
+    run_quick_in(&REGISTRY, program, args, env, cwd, timeout, exchange)
+}
+
+/// What to say to a program, and how to tell that it has answered.
+struct Exchange<'a> {
+    input: &'a [u8],
+    answered: fn(&[u8]) -> bool,
 }
 
 fn run_quick_in(
@@ -340,12 +372,17 @@ fn run_quick_in(
     env: &ChildEnv,
     cwd: &Path,
     timeout: Duration,
+    exchange: Option<Exchange<'_>>,
 ) -> Result<QuickOutput, QuickError> {
     let mut command = Command::new(program);
     command
         .args(args)
         .current_dir(cwd)
-        .stdin(Stdio::null())
+        .stdin(if exchange.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
@@ -366,16 +403,39 @@ fn run_quick_in(
     };
     let _listed = Listed { registry, leader };
     let stop = Arc::new(AtomicBool::new(false));
+    let answered = Arc::new(AtomicBool::new(false));
+    let accepts = exchange.as_ref().map(|exchange| exchange.answered);
+    let seen = Arc::clone(&answered);
     let readers = [
-        child
-            .stdout
-            .take()
-            .map(|pipe| spawn_reader(pipe, Arc::clone(&stop))),
+        child.stdout.take().map(|pipe| {
+            spawn_watching_reader(pipe, Arc::clone(&stop), move |kept| {
+                if accepts.is_some_and(|accepts| accepts(kept)) {
+                    seen.store(true, Ordering::Release);
+                }
+            })
+        }),
         child
             .stderr
             .take()
             .map(|pipe| spawn_reader(pipe, Arc::clone(&stop))),
     ];
+
+    // Held until the command is over: some programs stop answering once their input closes.
+    let _input = match (child.stdin.take(), exchange) {
+        (Some(mut stdin), Some(exchange)) => {
+            let input = exchange.input.to_vec();
+            // On its own thread, which can block the signal a closed pipe would send.
+            thread::spawn(move || {
+                block_sigpipe_in_this_thread();
+                // A program that closed its input early has nothing more to be told.
+                let _ = stdin.write_all(&input);
+                stdin
+            })
+            .join()
+            .ok()
+        }
+        _ => None,
+    };
 
     let started = Instant::now();
     let deadline = started + timeout;
@@ -393,6 +453,14 @@ fn run_quick_in(
             stop_command(&mut child, leader);
             finish_readers(&stop, readers, Duration::from_millis(250));
             return Err(QuickError::Stopped);
+        }
+        if answered.load(Ordering::Acquire) {
+            kill_group(leader);
+            let _ = child.kill();
+            match child.wait() {
+                Ok(status) => break status,
+                Err(err) => return Err(QuickError::Spawn(err.to_string())),
+            }
         }
         if Instant::now() >= deadline {
             stop_command(&mut child, leader);
@@ -861,6 +929,7 @@ mod tests {
                 &env,
                 &cwd,
                 Duration::from_secs(60),
+                None,
             );
             (result, started.elapsed())
         });
@@ -900,6 +969,7 @@ mod tests {
             &env_with(&[]),
             dir.path(),
             Duration::from_secs(5),
+            None,
         );
         assert_eq!(result.unwrap_err(), QuickError::Stopped);
         assert!(!marker.exists(), "a command started after the stop");

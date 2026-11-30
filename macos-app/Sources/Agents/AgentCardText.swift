@@ -1,19 +1,38 @@
 import Foundation
 
+extension AgentModelTier {
+    static let allChoices: [AgentModelTier] = [.efficiency, .balance, .intelligence]
+
+    /// The name in `agents.json`.
+    var savedName: String {
+        switch self {
+        case .efficiency: return "efficiency"
+        case .balance: return "balance"
+        case .intelligence: return "intelligence"
+        }
+    }
+
+    var title: String { savedName.capitalized }
+}
+
 /// Which entry of a card's Model popup is selected.
 enum AgentModelSelection: Hashable {
     /// The agent's own default.
     case standard
-    case preset(String)
+    case tier(AgentModelTier)
+    case family(String)
     /// A name typed by the person.
     case custom
 
     /// `choseCustom` is true once the person picked Custom… or typed in its field, so that a
-    /// name which happens to spell a preset doesn't take the field away mid-word.
-    static func of(model: String?, presets: [String], choseCustom: Bool) -> AgentModelSelection {
+    /// name which happens to spell a family doesn't take the field away mid-word.
+    static func of(
+        tier: AgentModelTier?, model: String?, families: [String], choseCustom: Bool
+    ) -> AgentModelSelection {
+        if let tier { return .tier(tier) }
         if choseCustom { return .custom }
         guard let model, !model.isEmpty else { return .standard }
-        return presets.contains(model) ? .preset(model) : .custom
+        return families.contains(model) ? .family(model) : .custom
     }
 }
 
@@ -41,6 +60,14 @@ enum AgentProgram {
         guard let probe, let path = probe.binaryPath else { return nil }
         let found = probe.foundVia.map { AgentBadge.found(via: $0) }
         return [path, probe.version, found].compactMap { $0 }.joined(separator: "\n")
+    }
+
+    /// Said when a saved tier or family has no model to run.
+    static func unavailableNote(family: String?, agent: String) -> String? {
+        family.map {
+            let article = "aeiou".contains($0.prefix(1)) ? "an" : "a"
+            return "\(agent) didn't list \(article) \($0) model, so its default model is used."
+        }
     }
 
     /// What went wrong, if anything. How a working agent is signed in is not said.

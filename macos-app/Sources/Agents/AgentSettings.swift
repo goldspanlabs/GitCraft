@@ -45,6 +45,14 @@ struct AgentChoice: Codable, Equatable {
     var profileID: String?
     var model: String?
     var effort: String?
+    /// A tier saved by name. It decides the model and effort when a run starts.
+    var tier: String?
+
+    /// The saved tier, or nil when there is none or this version doesn't know it.
+    var modelTier: AgentModelTier? {
+        get { AgentModelTier.allChoices.first { $0.savedName == tier } }
+        set { tier = newValue?.savedName }
+    }
 }
 
 /// The Agents settings. Stored as JSON in Application Support. It holds no secret values.

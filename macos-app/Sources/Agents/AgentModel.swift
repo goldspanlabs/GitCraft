@@ -265,6 +265,14 @@ final class AgentModel: ObservableObject {
 
     // MARK: Runs
 
+    /// The model and effort the saved choice runs, using what the last check listed.
+    func modelSetting(for adapter: AgentAdapter) -> AgentModelSetting {
+        let choice = settings.choice(for: adapter)
+        return resolveAgentModel(
+            adapter: adapter, tier: choice.modelTier, model: choice.model, effort: choice.effort,
+            available: probe(for: adapter)?.models ?? [])
+    }
+
     func startRun(_ request: RunRequest) throws -> String {
         try supervisor.startRun(request: request)
     }

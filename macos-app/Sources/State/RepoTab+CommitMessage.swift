@@ -95,11 +95,11 @@ extension RepoTab {
                 if Task.isCancelled || !isCurrent() { return }
                 // Read now, after the last wait, so the program, model, profile and secrets all
                 // come from the same choice. Nothing is awaited between here and the run.
-                let choice = model.settings.choice(for: adapter)
+                let setting = model.modelSetting(for: adapter)
                 let env = try model.environment(for: adapter)
                 let request = buildCommitMessageRequest(
                     adapter: adapter, binaryPath: probe?.binaryPath, input: input,
-                    instruction: instruction, model: choice.model, effort: choice.effort,
+                    instruction: instruction, model: setting.model, effort: setting.effort,
                     profileEnv: env.profileEnv, secretEnv: env.secretEnv, timeoutSecs: 180)
                 let id = try model.startRun(request)
                 generation.phase = .running(queued: true)

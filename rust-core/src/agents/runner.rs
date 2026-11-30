@@ -136,7 +136,7 @@ const INTERNAL_ERROR: &str = "An internal error stopped the run.";
 
 /// Stops a signal from ending the whole app when this thread writes to a pipe that has been
 /// closed. The write reports an error instead. Only this thread is affected.
-fn block_sigpipe_in_this_thread() {
+pub(super) fn block_sigpipe_in_this_thread() {
     // SAFETY: `set` is initialised by `sigemptyset` before it is used, and the calls only
     // change the signal mask of the calling thread.
     unsafe {

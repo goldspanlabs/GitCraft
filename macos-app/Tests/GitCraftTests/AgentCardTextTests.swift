@@ -7,15 +7,37 @@ final class AgentCardTextTests: XCTestCase {
 
     func testModelSelectionFollowsTheSavedName() {
         func selection(_ model: String?, choseCustom: Bool = false) -> AgentModelSelection {
-            .of(model: model, presets: presets, choseCustom: choseCustom)
+            .of(tier: nil, model: model, families: presets, choseCustom: choseCustom)
         }
         XCTAssertEqual(selection(nil), .standard)
         XCTAssertEqual(selection(""), .standard)
-        XCTAssertEqual(selection("opus"), .preset("opus"))
+        XCTAssertEqual(selection("opus"), .family("opus"))
         XCTAssertEqual(selection("gpt-x"), .custom)
         XCTAssertEqual(selection(nil, choseCustom: true), .custom)
         // Typing a name that spells a preset keeps the field being typed in.
         XCTAssertEqual(selection("opus", choseCustom: true), .custom)
+    }
+
+    func testASavedTierIsSelectedWhateverElseIsSaved() {
+        XCTAssertEqual(
+            AgentModelSelection.of(tier: .balance, model: "gpt-x", families: presets, choseCustom: true),
+            .tier(.balance))
+    }
+
+    func testTierIsSavedByNameAndAnUnknownNameIsIgnored() throws {
+        var choice = AgentChoice()
+        choice.modelTier = .intelligence
+        XCTAssertEqual(choice.tier, "intelligence")
+        let saved = try JSONDecoder().decode(AgentChoice.self, from: Data(#"{"tier":"turbo","model":"opus"}"#.utf8))
+        XCTAssertNil(saved.modelTier)
+        XCTAssertEqual(saved.model, "opus")
+    }
+
+    func testTheCardSaysWhichModelCouldNotBeFound() {
+        XCTAssertNil(AgentProgram.unavailableNote(family: nil, agent: "Codex"))
+        XCTAssertEqual(
+            AgentProgram.unavailableNote(family: "astra", agent: "Codex"),
+            "Codex didn't list an astra model, so its default model is used.")
     }
 
     func testProgramRowIsHiddenWhileTheFoundProgramWorks() {
@@ -65,6 +87,6 @@ final class AgentCardTextTests: XCTestCase {
         AgentProbe(
             adapter: .claudeCode, binaryPath: path, foundVia: path == nil ? nil : .path,
             version: path == nil ? nil : "2.1.0 (Claude Code)", auth: auth,
-            authDetail: authDetail, problem: problem)
+            authDetail: authDetail, problem: problem, models: [])
     }
 }

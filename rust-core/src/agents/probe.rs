@@ -1,10 +1,13 @@
 //! Looks at one agent: is it installed, what version, can it be used without signing in.
 
+use std::path::Path;
+
 use super::{
     discovery::{find_binary, read_version, DiscoveryEnv, FindOutcome},
+    models::list_codex_models,
     quick::run_quick,
     status::{configured_markers, maybe_markers, parse_status, set_among, status_args},
-    AgentAdapter, AgentAuthState, AgentProbe, EnvVar, Redactor,
+    AgentAdapter, AgentAuthState, AgentListedModel, AgentProbe, ChildEnv, EnvVar, Redactor,
 };
 
 /// Probes `adapter` on this machine.
@@ -29,6 +32,7 @@ pub fn probe_agent(
         auth: None,
         auth_detail: None,
         problem: None,
+        models: Vec::new(),
     };
 
     let found = match find_binary(adapter, custom_path, env) {
@@ -79,6 +83,7 @@ pub fn probe_agent(
     if !markers.is_empty() {
         probe.auth = Some(AgentAuthState::ConfiguredByProfile);
         probe.auth_detail = Some(markers.join(", "));
+        probe.models = models_of(adapter, &found.path, &child_env, cwd.path(), env);
         return probe;
     }
 
@@ -119,7 +124,24 @@ pub fn probe_agent(
             probe.problem = Some(redactor.redact(&format!("Checking the sign-in status {err}.")));
         }
     }
+    if probe.auth != Some(AgentAuthState::SignedOut) {
+        probe.models = models_of(adapter, &found.path, &child_env, cwd.path(), env);
+    }
     probe
+}
+
+/// The models to offer, asked of the programs that have to be asked.
+fn models_of(
+    adapter: AgentAdapter,
+    program: &Path,
+    child_env: &ChildEnv,
+    cwd: &Path,
+    env: &DiscoveryEnv,
+) -> Vec<AgentListedModel> {
+    match adapter {
+        AgentAdapter::ClaudeCode => Vec::new(),
+        AgentAdapter::Codex => list_codex_models(program, child_env, cwd, env.status_timeout),
+    }
 }
 
 #[cfg(test)]
@@ -127,7 +149,7 @@ mod tests {
     use super::super::quick::test_support::write_script;
     use super::*;
     use crate::agents::AgentFoundVia;
-    use std::{ffi::OsString, fs, path::Path, time::Duration};
+    use std::{ffi::OsString, fs, time::Duration};
 
     fn var(name: &str, value: &str) -> EnvVar {
         EnvVar {
@@ -200,6 +222,7 @@ mod tests {
                 auth: Some(AgentAuthState::Ready),
                 auth_detail: Some("claude.ai".into()),
                 problem: None,
+                models: vec![],
             }
         );
     }
@@ -234,6 +257,7 @@ mod tests {
                 auth: None,
                 auth_detail: None,
                 problem: None,
+                models: vec![],
             }
         );
     }
@@ -611,5 +635,57 @@ mod tests {
         let keyed = probe_agent(AgentAdapter::Codex, None, &[], &secret, &env);
         assert_eq!(keyed.auth, Some(AgentAuthState::CannotTell));
         assert_eq!(keyed.auth_detail.as_deref(), Some("OPENAI_API_KEY"));
+    }
+
+    /// A fake `codex` that is signed in, and whose app server runs `app_server`.
+    fn fake_codex(root: &Path, app_server: &str) {
+        write_script(
+            &root.join("bin"),
+            "codex",
+            &format!(
+                "case \"$1\" in\n  --version) echo 'codex-cli 1.0.0' ;;\n  login) echo 'Logged in' ;;\n  app-server) {app_server} ;;\nesac"
+            ),
+        );
+    }
+
+    fn probe_codex(root: &Path) -> AgentProbe {
+        probe_agent(AgentAdapter::Codex, None, &[], &[], &machine(root))
+    }
+
+    #[test]
+    fn a_codex_probe_lists_models_from_a_server_that_keeps_running() {
+        let root = tempfile::tempdir().unwrap();
+        // Answers only while its input stays open, then waits, as the real server does.
+        fake_codex(
+            root.path(),
+            r#"while read -r line; do case "$line" in *model/list*) break ;; esac; done
+               echo '{"id":2,"result":{"data":[{"model":"gpt-6-luna"}]}}'; sleep 60"#,
+        );
+        let started = std::time::Instant::now();
+        let probe = probe_codex(root.path());
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert_eq!(probe.auth, Some(AgentAuthState::Ready));
+        assert_eq!(probe.problem, None);
+        assert_eq!(
+            probe.models,
+            [AgentListedModel {
+                family: "luna".into(),
+                model: "gpt-6-luna".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_listing_that_fails_or_hangs_leaves_the_agent_ready_with_no_models() {
+        for app_server in ["exit 1", "sleep 60"] {
+            let root = tempfile::tempdir().unwrap();
+            fake_codex(root.path(), app_server);
+            let mut machine = machine(root.path());
+            machine.status_timeout = Duration::from_secs(1);
+            let probe = probe_agent(AgentAdapter::Codex, None, &[], &[], &machine);
+            assert_eq!(probe.auth, Some(AgentAuthState::Ready), "{app_server}");
+            assert_eq!(probe.problem, None, "{app_server}");
+            assert!(probe.models.is_empty(), "{app_server}");
+        }
     }
 }
