@@ -223,6 +223,112 @@ final class CommitMessageGenerationTests: XCTestCase {
         XCTAssertEqual(tab.commitSummary, "")
     }
 
+    func testAReplacedMessageCanBeRestored() async throws {
+        let model = try model()
+        let tab = try await openTab()
+        defer { tab.stopWatcher() }
+        tab.commitSummary = "My own words"
+        tab.commitBody = "And why."
+
+        tab.generateCommitMessage(model: model)
+        try letTheAgentAnswer()
+        try await finished(tab)
+        XCTAssertEqual(tab.commitSummary, "Add notes")
+        let restore = try XCTUnwrap(tab.toasts.first { $0.action?.title == "Restore" }?.action)
+        restore.perform()
+
+        XCTAssertEqual(tab.commitSummary, "My own words")
+        XCTAssertEqual(tab.commitBody, "And why.")
+    }
+
+    func testRestoreDoesNotOverwriteEditsMadeToTheDraft() async throws {
+        let model = try model()
+        let tab = try await openTab()
+        defer { tab.stopWatcher() }
+        tab.commitSummary = "My own words"
+
+        tab.generateCommitMessage(model: model)
+        try letTheAgentAnswer()
+        try await finished(tab)
+        let restore = try XCTUnwrap(tab.toasts.first { $0.action?.title == "Restore" }?.action)
+        tab.commitSummary = "Add notes, edited"
+        restore.perform()
+
+        XCTAssertEqual(tab.commitSummary, "Add notes, edited")
+    }
+
+    func testALongSummaryIsPointedOut() async throws {
+        let long = String(repeating: "a", count: 101)
+        let model = try model(
+            answer: #"printf '%s' '{"is_error":false,"structured_output":{"summary":"\#(long)","description":""}}'"#)
+        let tab = try await openTab()
+        defer { tab.stopWatcher() }
+
+        tab.generateCommitMessage(model: model)
+        try letTheAgentAnswer()
+        try await finished(tab)
+
+        XCTAssertEqual(
+            tab.toasts.last?.message,
+            "The summary is 101 characters long. Consider shortening it.")
+    }
+
+    func testACustomPromptIsWhatTheAgentIsAsked() async throws {
+        let model = try model()
+        model.update {
+            $0.customPrompt = "Write it as a haiku."
+            $0.commitMessagePresetID = AgentSettings.customPresetID
+        }
+        XCTAssertEqual(model.settings.instruction(presetID: nil), "Write it as a haiku.")
+        XCTAssertEqual(
+            model.settings.instruction(presetID: "conventional"),
+            commitMessagePresets().first { $0.id == "conventional" }?.instruction)
+        // An empty custom prompt means the default style, not an empty request.
+        model.update { $0.customPrompt = "  " }
+        XCTAssertEqual(model.settings.instruction(presetID: nil), commitMessagePresets().first?.instruction)
+    }
+
+    func testSettingsSavedBeforeCustomPromptsStillLoad() throws {
+        let url = root.appendingPathComponent("old.json")
+        try Data(
+            #"{"version":1,"enabled":true,"privacyNoticeAcknowledged":true,"choices":{},"profiles":[],"commitMessageAdapter":"codex","commitMessagePresetID":"detailed"}"#.utf8
+        ).write(to: url)
+        let loaded = AgentSettingsStore(url: url).load()
+        XCTAssertTrue(loaded.enabled)
+        XCTAssertEqual(loaded.commitMessageAdapter, "codex")
+        XCTAssertEqual(loaded.customPrompt, "")
+    }
+
+    func testWhyGenerateIsUnavailable() {
+        func reason(
+            enabled: Bool = true, staged: Bool = true, path: String? = "/x",
+            auth: AgentAuthState? = .ready, probed: Bool = true
+        ) -> String? {
+            let probe = AgentProbe(
+                adapter: .codex, binaryPath: path, foundVia: nil, version: nil, auth: auth,
+                authDetail: nil, problem: nil)
+            return GenerateAvailability.unavailableReason(
+                enabled: enabled, hasStagedChanges: staged, probe: probed ? probe : nil, agent: "Codex")
+        }
+        XCTAssertNil(reason())
+        // Not checked yet, or only the Test button can tell: it may be tried.
+        XCTAssertNil(reason(probed: false))
+        XCTAssertNil(reason(auth: .cannotTell))
+        XCTAssertNil(reason(auth: .configuredByProfile))
+        XCTAssertEqual(reason(enabled: false), "Turn on AI features in Settings ▸ Agents to write commit messages.")
+        XCTAssertEqual(reason(staged: false), "Stage some changes first. The message is written from what is staged.")
+        XCTAssertEqual(reason(path: nil, auth: nil), "Codex was not found. Set it up in Settings ▸ Agents.")
+        XCTAssertEqual(
+            reason(auth: .signedOut), "Codex is signed out. Sign in, then press Re-check in Settings ▸ Agents.")
+    }
+
+    func testEachWayOfFindingAnAgentIsNamed() {
+        XCTAssertEqual(AgentBadge.found(via: .customPath), "At your custom path")
+        XCTAssertEqual(AgentBadge.found(via: .path), "On your PATH")
+        XCTAssertEqual(AgentBadge.found(via: .knownLocation), "In a usual install folder")
+        XCTAssertEqual(AgentBadge.found(via: .loginShell), "Through your login shell")
+    }
+
     func testAFailedRunShowsTheAgentsMessage() async throws {
         let model = try model(
             answer: #"printf '%s' '{"is_error":true,"result":"The gateway refused the key."}'; exit 1"#)

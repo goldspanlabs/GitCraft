@@ -43,6 +43,17 @@ struct AgentsSettingsView: View {
                     ForEach(commitMessagePresets(), id: \.id) { preset in
                         Text(preset.title).tag(preset.id)
                     }
+                    Text("Custom prompt").tag(AgentSettings.customPresetID)
+                }
+                if model.settings.commitMessagePresetID == AgentSettings.customPresetID {
+                    TextEditor(text: customPromptBinding)
+                        .font(.system(size: 12))
+                        .frame(height: 72)
+                        .accessibilityIdentifier("commit-message-custom-prompt")
+                    Text(
+                        "This replaces the built-in instruction. GitCraft still asks for a summary and a description. While it is empty, the default style is used."
+                    )
+                    .font(.caption).foregroundStyle(.secondary)
                 }
             } header: {
                 Text("Commit messages")
@@ -101,6 +112,12 @@ struct AgentsSettingsView: View {
             set: { value in model.update { $0.commitMessageAdapter = value } })
     }
 
+    private var customPromptBinding: Binding<String> {
+        Binding(
+            get: { model.settings.customPrompt },
+            set: { value in model.update { $0.customPrompt = value } })
+    }
+
     private var presetBinding: Binding<String> {
         Binding(
             get: { model.settings.commitMessagePresetID },
@@ -157,8 +174,38 @@ enum AgentTest {
     }
 }
 
+/// Why a commit message can't be generated right now, or nil when it can be tried.
+enum GenerateAvailability {
+    /// `probe` is nil when the agent has not been checked, which does not stop an attempt.
+    static func unavailableReason(
+        enabled: Bool, hasStagedChanges: Bool, probe: AgentProbe?, agent: String
+    ) -> String? {
+        guard enabled else { return "Turn on AI features in Settings ▸ Agents to write commit messages." }
+        if let probe {
+            if probe.binaryPath == nil { return "\(agent) was not found. Set it up in Settings ▸ Agents." }
+            if probe.auth == .signedOut {
+                return "\(agent) is signed out. Sign in, then press Re-check in Settings ▸ Agents."
+            }
+        }
+        guard hasStagedChanges else {
+            return "Stage some changes first. The message is written from what is staged."
+        }
+        return nil
+    }
+}
+
 /// The words on an agent's state badge.
 enum AgentBadge {
+    /// How the program was found.
+    static func found(via: AgentFoundVia) -> String {
+        switch via {
+        case .customPath: return "At your custom path"
+        case .path: return "On your PATH"
+        case .knownLocation: return "In a usual install folder"
+        case .loginShell: return "Through your login shell"
+        }
+    }
+
     static func text(probe: AgentProbe?, isChecking: Bool) -> String {
         // A changed path or profile drops the old result, and nothing is checked until asked.
         guard let probe else { return isChecking ? "Checking…" : "Not checked" }
@@ -198,6 +245,9 @@ private struct AgentRow: View {
             if let path = probe?.binaryPath {
                 LabeledContent("Found", value: path + (probe?.version.map { " (\($0))" } ?? ""))
                     .font(.caption)
+                if let via = probe?.foundVia {
+                    Text(AgentBadge.found(via: via)).font(.caption).foregroundStyle(.secondary)
+                }
             }
             if let detail = probe?.authDetail ?? probe?.problem {
                 Text(detail).font(.caption).foregroundStyle(.secondary)
@@ -209,9 +259,17 @@ private struct AgentRow: View {
             if probe?.auth == .signedOut {
                 commandRow("Sign in", agentSignInCommand(adapter: adapter))
             }
-            TextField("Custom path", text: customPathBinding, prompt: Text("Use the one found"))
-                // The program is looked for again when the person is done typing, not on each key.
-                .onSubmit { Task { await model.recheck(adapter) } }
+            HStack {
+                TextField("Custom path", text: customPathBinding, prompt: Text("Use the one found"))
+                    // The program is looked for again when the person is done typing, not on each key.
+                    .onSubmit { Task { await model.recheck(adapter) } }
+                Button("Browse…") {
+                    guard let url = pickProgram(startingIn: probe?.binaryPath) else { return }
+                    customPathBinding.wrappedValue = url.path
+                    Task { await model.recheck(adapter) }
+                }
+                .accessibilityIdentifier("agent-browse")
+            }
             // Any model name can be typed. The presets are shortcuts, and empty is the agent's own default.
             HStack {
                 TextField("Model", text: modelBinding, prompt: Text("Default"))

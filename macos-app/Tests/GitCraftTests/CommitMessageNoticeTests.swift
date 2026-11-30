@@ -14,8 +14,8 @@ final class CommitMessageNoticeTests: XCTestCase {
                 excluded: [".env (looks like a secret)", "a.png (binary file)", "b.lock (lockfile)", "c", "d"],
                 truncated: true))
         XCTAssertTrue(notice.contains(".env (looks like a secret)"))
-        XCTAssertTrue(notice.contains("and 2 more"))
+        // Every file is named, so nothing is left out of the list of what was left out.
+        XCTAssertTrue(notice.contains("c; d."), notice)
         XCTAssertTrue(notice.contains("size limit"))
-        XCTAssertFalse(notice.contains("; c"))
     }
 }
