@@ -619,3 +619,56 @@ fn long_commit_messages_do_not_hide_the_newest_commits() {
     assert!(subjects.windows(2).all(|w| w[0] < w[1]));
     assert_eq!(context.commits.len() as u32 + context.commits_omitted, 31);
 }
+
+#[test]
+fn a_newest_commit_with_an_enormous_message_is_kept_and_does_not_have_to_be_read_whole() {
+    let repo = Repo::new();
+    repo.git(&["checkout", "-q", "-b", "novel"]);
+    repo.write("x.txt", "x\n");
+    repo.commit_all("Step 001");
+    // The newest commit's message is 3 MiB, far over what one read takes.
+    let huge: String = format!("Step 002\n\n{}\n", "z".repeat(3 * 1024 * 1024));
+    repo.write("message.txt", &huge);
+    repo.write("y.txt", "y\n");
+    repo.git(&["add", "x.txt", "y.txt"]);
+    repo.git(&["commit", "-q", "-F", "message.txt"]);
+    repo.git(&["checkout", "-q", "main"]);
+    let context = repo
+        .session()
+        .build_review_context(&request("novel", "main"))
+        .unwrap();
+    let subjects: Vec<&str> = context.commits.iter().map(|c| c.subject.as_str()).collect();
+    assert_eq!(subjects, vec!["Step 001", "Step 002"]);
+    let newest = context.commits.last().unwrap();
+    assert!(newest.body.len() <= MAX_COMMIT_BODY_CHARS);
+    assert!(newest.body.starts_with("zzz"));
+}
+
+#[test]
+fn many_long_commit_messages_are_read_within_a_bound_and_keep_both_ends() {
+    let repo = Repo::new();
+    repo.git(&["checkout", "-q", "-b", "chatty"]);
+    let body = "c".repeat(60 * 1024);
+    for n in 1..=60 {
+        repo.git(&[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            &format!("Step {n:03}"),
+            "-m",
+            &body,
+        ]);
+    }
+    repo.write("x.txt", "x\n");
+    repo.commit_all("Step 061");
+    repo.git(&["checkout", "-q", "main"]);
+    let context = repo
+        .session()
+        .build_review_context(&request("chatty", "main"))
+        .unwrap();
+    let subjects: Vec<&str> = context.commits.iter().map(|c| c.subject.as_str()).collect();
+    assert_eq!(subjects.first(), Some(&"Step 001"));
+    assert_eq!(subjects.last(), Some(&"Step 061"));
+    assert_eq!(context.commits.len() as u32 + context.commits_omitted, 61);
+}

@@ -26,6 +26,8 @@ use crate::GitCraftError;
 /// what the prompts ever send.
 const MAX_TEXT_BYTES: usize = 256 * 1024;
 const MAX_TITLE_BYTES: usize = 1024;
+/// The key of the header line that starts a conversation file.
+const CONVERSATION_VERSION_KEY: &str = "conversation_schema_version";
 
 pub struct ReviewStore {
     /// `<git-dir>/gitcraft`
@@ -170,9 +172,22 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, FileProblem> {
 /// Moves a file that cannot be read out of the way, without deleting it. The caller holds the
 /// store lock, so a writer cannot be replacing the file at the same moment.
 fn set_aside(path: &Path) {
-    let mut name = path.as_os_str().to_owned();
-    name.push(format!(".corrupt-{}", now_ms()));
-    let _ = fs::rename(path, PathBuf::from(name));
+    let stamp = now_ms();
+    // Two damaged copies of one file can be set aside within a millisecond. A rename replaces
+    // its target, so the name must not already be taken, or the first copy would be lost.
+    for attempt in 0u32.. {
+        let mut name = path.as_os_str().to_owned();
+        if attempt == 0 {
+            name.push(format!(".corrupt-{stamp}"));
+        } else {
+            name.push(format!(".corrupt-{stamp}-{attempt}"));
+        }
+        let target = PathBuf::from(name);
+        if fs::symlink_metadata(&target).is_err() {
+            let _ = fs::rename(path, &target);
+            return;
+        }
+    }
 }
 
 fn dir_size(dir: &Path) -> u64 {
@@ -516,6 +531,16 @@ impl ReviewStore {
         let instructions: Vec<StandingInstruction> =
             self.read_list_with(&dir, "instructions.json", false)?;
         let conversation = self.read_conversation(&dir)?;
+        // A run and the review's own file are two writes. If the app stopped between them, the
+        // run is on disk and the review still names the previous head. The newest review run
+        // is the truth, so the review follows it, and a success at an older head cannot make
+        // the current one look reviewed.
+        let mut review = review;
+        if let Some(latest) = runs.iter().rev().find(|r| r.kind == RunKind::Review) {
+            review.head_oid = latest.head_oid.clone();
+            review.base_oid = latest.base_oid.clone();
+            review.merge_base_oid = latest.merge_base_oid.clone();
+        }
         let phase = derive_phase(&review, &runs, &comments, None);
         Ok(ReviewDetail {
             review,
@@ -818,6 +843,21 @@ impl ReviewStore {
 
     // ----- conversation -----
 
+    /// The version a conversation file declares on its first line. A file with no header line
+    /// is from before there was one, and is version 1.
+    fn conversation_version(first_line: &str) -> u32 {
+        serde_json::from_str::<serde_json::Value>(first_line)
+            .ok()
+            .and_then(|v| v.get(CONVERSATION_VERSION_KEY)?.as_u64())
+            .map_or(SCHEMA_VERSION, |v| u32::try_from(v).unwrap_or(u32::MAX))
+    }
+
+    fn conversation_newer_error() -> GitCraftError {
+        GitCraftError::message(
+            "This conversation was made by a newer version of GitCraft, so it was left unchanged.",
+        )
+    }
+
     fn read_conversation(&self, dir: &Path) -> Result<Conversation, GitCraftError> {
         let path = dir.join("conversation.jsonl");
         let text = match fs::read(&path) {
@@ -828,7 +868,18 @@ impl ReviewStore {
             Err(err) => return Err(GitCraftError::from_display(err)),
         };
         let mut conversation = Conversation::default();
-        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let mut lines = text.lines().filter(|l| !l.trim().is_empty()).peekable();
+        // The header line is not an entry. A newer one means the entries below may mean more
+        // than this version can read, so none of them is read as if it were complete.
+        if let Some(first) = lines.peek() {
+            if first.contains(CONVERSATION_VERSION_KEY) {
+                if Self::conversation_version(first) > SCHEMA_VERSION {
+                    return Err(Self::conversation_newer_error());
+                }
+                lines.next();
+            }
+        }
+        for line in lines {
             match serde_json::from_str::<ConversationEntry>(line) {
                 Ok(ConversationEntry::Message(m)) => conversation.messages.push(m),
                 Ok(ConversationEntry::Proposal(p)) => conversation.proposals.push(*p),
@@ -880,7 +931,27 @@ impl ReviewStore {
             .open(&path)
             .map_err(GitCraftError::from_display)?;
         let length = file.metadata().map_err(GitCraftError::from_display)?.len();
-        if length > 0 {
+        if length == 0 {
+            // A new file starts with its version, so a later GitCraft knows what it holds.
+            line.insert_str(
+                0,
+                &format!("{{\"{CONVERSATION_VERSION_KEY}\":{SCHEMA_VERSION}}}\n"),
+            );
+        } else {
+            // Refuse to add to a conversation a newer version wrote. Only its first line is
+            // read.
+            let mut start = vec![0u8; 4096];
+            let count = file
+                .seek(SeekFrom::Start(0))
+                .and_then(|_| file.read(&mut start))
+                .map_err(GitCraftError::from_display)?;
+            let first = String::from_utf8_lossy(&start[..count]);
+            let first = first.lines().next().unwrap_or("");
+            if first.contains(CONVERSATION_VERSION_KEY)
+                && Self::conversation_version(first) > SCHEMA_VERSION
+            {
+                return Err(Self::conversation_newer_error());
+            }
             let mut last = [0u8; 1];
             let read = file
                 .seek(SeekFrom::End(-1))

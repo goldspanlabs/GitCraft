@@ -237,9 +237,9 @@ fn parse_finding(item: &Value, files: &ReviewedFiles) -> Option<ParsedFinding> {
     let severity = severity_from(string_field(item, "severity")?)?;
     let category = clean(string_field(item, "category")?).trim().to_owned();
     let title = clean(string_field(item, "title")?).trim().to_owned();
-    let rationale = clean(string_field(item, "rationale").unwrap_or(""))
-        .trim()
-        .to_owned();
+    // The schema requires a string here, empty or not. A missing or wrongly typed one is an
+    // invalid finding, the same as a bad title.
+    let rationale = clean(string_field(item, "rationale")?).trim().to_owned();
     if title.is_empty() || category.is_empty() {
         return None;
     }
@@ -294,25 +294,34 @@ fn same_title(a: &str, b: &str) -> bool {
     norm(a) == norm(b)
 }
 
-/// Keeps one of each group of findings that name the same file, overlapping lines, and title.
-/// The higher severity wins, then the higher confidence, then the earlier one.
-fn drop_duplicates(findings: Vec<ParsedFinding>) -> (Vec<ParsedFinding>, u32) {
+/// Orders findings best first: higher severity, then higher confidence. The sort is stable, so
+/// equal findings stay in the order the agent gave them.
+fn rank_best_first(findings: &mut [ParsedFinding]) {
+    findings.sort_by(|a, b| {
+        b.severity.cmp(&a.severity).then_with(|| {
+            b.confidence
+                .unwrap_or(0.0)
+                .partial_cmp(&a.confidence.unwrap_or(0.0))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+}
+
+/// Drops every finding that repeats a better one: the same file, overlapping lines, and the
+/// same title. The findings must already be ranked best first, so each one is checked against
+/// all of the winners before it. Dropping against only the first match could leave two
+/// findings that both overlap a better third.
+fn drop_duplicates(ranked: Vec<ParsedFinding>) -> (Vec<ParsedFinding>, u32) {
     let mut kept: Vec<ParsedFinding> = Vec::new();
     let mut dropped = 0;
-    for finding in findings {
-        let same = kept.iter().position(|k| {
+    for finding in ranked {
+        let repeats = kept.iter().any(|k| {
             k.path == finding.path && overlaps(k, &finding) && same_title(&k.title, &finding.title)
         });
-        match same {
-            None => kept.push(finding),
-            Some(index) => {
-                dropped += 1;
-                let rank =
-                    |f: &ParsedFinding| (f.severity, (f.confidence.unwrap_or(0.0) * 1000.0) as i64);
-                if rank(&finding) > rank(&kept[index]) {
-                    kept[index] = finding;
-                }
-            }
+        if repeats {
+            dropped += 1;
+        } else {
+            kept.push(finding);
         }
     }
     (kept, dropped)
@@ -351,17 +360,10 @@ pub fn parse_review_result(text: &str, files: &ReviewedFiles, context_given: boo
             None => dropped_items += 1,
         }
     }
+    // Rank first, so the best of a group of repeats is the one that stays, then keep the cap.
+    rank_best_first(&mut valid);
     let (mut findings, duplicates) = drop_duplicates(valid);
     dropped_items += duplicates;
-    // Best first, then keep the cap. The sort is stable, so equal findings stay in order.
-    findings.sort_by(|a, b| {
-        b.severity.cmp(&a.severity).then_with(|| {
-            b.confidence
-                .unwrap_or(0.0)
-                .partial_cmp(&a.confidence.unwrap_or(0.0))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-    });
     let dropped_for_cap = findings.len().saturating_sub(MAX_FINDINGS) as u32;
     findings.truncate(MAX_FINDINGS);
 

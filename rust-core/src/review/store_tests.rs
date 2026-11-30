@@ -38,6 +38,7 @@ fn new_review() -> NewReview {
 fn snapshot_for(head: &str) -> NewSnapshot {
     NewSnapshot {
         header: SnapshotHeader {
+            schema_version: SCHEMA_VERSION,
             head_oid: head.into(),
             base_oid: BASE.into(),
             merge_base_oid: MERGE_BASE.into(),
@@ -1462,11 +1463,191 @@ fn appending_to_a_long_conversation_does_not_misplace_the_line_break() {
             .unwrap();
     }
     let text = fs::read_to_string(review_dir(&dir, &review.id).join("conversation.jsonl")).unwrap();
-    assert_eq!(text.lines().count(), 200);
+    // A header line with the version, then one line for each message.
+    assert_eq!(text.lines().count(), 201);
+    assert_eq!(
+        text.lines().next().unwrap(),
+        format!("{{\"conversation_schema_version\":{SCHEMA_VERSION}}}")
+    );
     assert!(text.ends_with('\n') && !text.contains("\n\n"));
     let conversation = store.read_review(&review.id).unwrap().conversation;
     assert_eq!(
         (conversation.messages.len(), conversation.dropped_lines),
         (200, 0)
     );
+}
+
+// ----- backups of damaged files never replace each other -----
+
+#[test]
+fn damaged_copies_set_aside_in_quick_succession_all_survive() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("comments.json");
+    for n in 0..25 {
+        fs::write(&path, format!("damaged copy {n}")).unwrap();
+        set_aside(&path);
+        assert!(!path.exists());
+    }
+    let mut kept: Vec<String> = fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("comments.json.corrupt-")
+        })
+        .map(|e| fs::read_to_string(e.path()).unwrap())
+        .collect();
+    kept.sort();
+    let mut expected: Vec<String> = (0..25).map(|n| format!("damaged copy {n}")).collect();
+    expected.sort();
+    assert_eq!(kept, expected, "a backup was overwritten");
+}
+
+// ----- the review follows the newest run that is on disk -----
+
+#[test]
+fn a_run_saved_before_the_review_file_still_moves_the_review_to_its_head() {
+    let (dir, store) = store();
+    let review = make(&store);
+    let first = store
+        .record_run(
+            &review.id,
+            run(RunKind::Review, RunOutcome::Succeeded, HEAD),
+        )
+        .unwrap();
+    assert_eq!(
+        store.read_review(&review.id).unwrap().phase,
+        ReviewPhase::ToTriage
+    );
+
+    // Record a run at a new head, then put the review file back as it was before, which is
+    // what the folder holds if the app stops between the two writes.
+    let review_file = review_dir(&dir, &review.id).join("review.json");
+    let before = fs::read(&review_file).unwrap();
+    let second = store
+        .record_run(
+            &review.id,
+            run(RunKind::Review, RunOutcome::Failed, NEW_HEAD),
+        )
+        .unwrap();
+    fs::write(&review_file, before).unwrap();
+
+    let detail = store.read_review(&review.id).unwrap();
+    assert_eq!(
+        detail.review.head_oid, NEW_HEAD,
+        "the review still names the old head"
+    );
+    assert_eq!(
+        detail.phase,
+        ReviewPhase::NeedsReview,
+        "the old success was taken for a review of the new head"
+    );
+    assert_eq!(detail.runs.len(), 2);
+    assert_eq!(
+        (first.head_oid.as_str(), second.head_oid.as_str()),
+        (HEAD, NEW_HEAD)
+    );
+}
+
+#[test]
+fn a_follow_up_run_does_not_move_the_review() {
+    let (_dir, store) = store();
+    let review = make(&store);
+    store
+        .record_run(
+            &review.id,
+            run(RunKind::Review, RunOutcome::Succeeded, HEAD),
+        )
+        .unwrap();
+    store
+        .record_run(
+            &review.id,
+            run(RunKind::FollowUp, RunOutcome::Succeeded, NEW_HEAD),
+        )
+        .unwrap();
+    assert_eq!(store.read_review(&review.id).unwrap().review.head_oid, HEAD);
+}
+
+// ----- the conversation file is versioned -----
+
+fn conversation_path(dir: &tempfile::TempDir, id: &str) -> PathBuf {
+    review_dir(dir, id).join("conversation.jsonl")
+}
+
+#[test]
+fn a_new_conversation_starts_with_its_version_and_reads_back_without_it_as_an_entry() {
+    let (dir, store) = store();
+    let review = make(&store);
+    store.append_message(&review.id, message("hello")).unwrap();
+    let text = fs::read_to_string(conversation_path(&dir, &review.id)).unwrap();
+    let first = text.lines().next().unwrap();
+    assert_eq!(
+        first,
+        format!("{{\"conversation_schema_version\":{SCHEMA_VERSION}}}")
+    );
+    let conversation = store.read_review(&review.id).unwrap().conversation;
+    assert_eq!(conversation.messages.len(), 1);
+    assert_eq!(
+        conversation.dropped_lines, 0,
+        "the header was counted as a dropped line"
+    );
+}
+
+#[test]
+fn a_conversation_from_a_newer_version_is_not_read_and_not_added_to() {
+    let (dir, store) = store();
+    let review = make(&store);
+    store.append_message(&review.id, message("before")).unwrap();
+    let path = conversation_path(&dir, &review.id);
+    let newer = format!(
+        "{{\"conversation_schema_version\":{}}}\n{{\"entry\":\"a_kind_of_entry_this_version_does_not_know\"}}\n",
+        SCHEMA_VERSION + 1
+    );
+    fs::write(&path, &newer).unwrap();
+
+    assert!(store.read_review(&review.id).is_err());
+    assert!(store.append_message(&review.id, message("after")).is_err());
+    assert!(store
+        .mark_message_delivered(&review.id, &"a".repeat(32))
+        .is_err());
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        newer,
+        "the file was changed"
+    );
+}
+
+#[test]
+fn a_conversation_from_before_there_was_a_header_still_reads_and_can_be_added_to() {
+    let (dir, store) = store();
+    let review = make(&store);
+    // The file an earlier build wrote: entries only, no header line.
+    let entry = ConversationEntry::Message(Message {
+        id: "d".repeat(32),
+        review_id: review.id.clone(),
+        ..message("an old message")
+    });
+    let path = conversation_path(&dir, &review.id);
+    fs::write(
+        &path,
+        format!("{}\n", serde_json::to_string(&entry).unwrap()),
+    )
+    .unwrap();
+
+    assert_eq!(
+        store
+            .read_review(&review.id)
+            .unwrap()
+            .conversation
+            .messages
+            .len(),
+        1
+    );
+    store
+        .append_message(&review.id, message("a new one"))
+        .unwrap();
+    let conversation = store.read_review(&review.id).unwrap().conversation;
+    assert_eq!(conversation.messages.len(), 2);
+    assert_eq!(conversation.dropped_lines, 0);
 }

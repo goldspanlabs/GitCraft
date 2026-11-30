@@ -409,3 +409,54 @@ fn follow_up_proposals_are_capped_like_findings() {
     assert_eq!(parsed.proposals.len(), MAX_PROPOSALS);
     assert_eq!(parsed.dropped_items, 12);
 }
+
+#[test]
+fn a_finding_must_carry_a_string_rationale() {
+    let mut missing = finding("src/a.rs", 1, 1, "low", "no rationale");
+    missing.as_object_mut().unwrap().remove("rationale");
+    let mut number = finding("src/a.rs", 2, 2, "low", "numeric rationale");
+    number["rationale"] = json!(42);
+    let mut null = finding("src/a.rs", 3, 3, "low", "null rationale");
+    null["rationale"] = json!(null);
+    let mut empty = finding("src/a.rs", 4, 4, "low", "empty rationale is fine");
+    empty["rationale"] = json!("");
+    let parsed = review(vec![missing, number, null, empty]);
+    assert_eq!(parsed.findings.len(), 1);
+    assert_eq!(parsed.findings[0].title, "empty rationale is fine");
+    assert_eq!(parsed.dropped_items, 3);
+
+    // An added comment in a follow-up is held to the same rule.
+    let mut bad = finding("src/a.rs", 1, 1, "low", "x");
+    bad["rationale"] = json!(7);
+    let parsed = follow_up(vec![json!({"kind": "add", "new_comment": bad})]);
+    assert!(parsed.proposals.is_empty());
+    assert_eq!(parsed.dropped_items, 1);
+}
+
+#[test]
+fn a_better_finding_replaces_every_repeat_it_overlaps_not_only_the_first() {
+    // Low 1-3 and low 5-7 do not overlap each other, but high 2-6 overlaps both. Same file and
+    // title, so the high one is the only one left.
+    let parsed = review(vec![
+        finding("src/a.rs", 1, 3, "low", "Missing check"),
+        finding("src/a.rs", 5, 7, "low", "Missing check"),
+        finding("src/a.rs", 2, 6, "high", "missing  CHECK"),
+    ]);
+    assert_eq!(parsed.findings.len(), 1);
+    assert_eq!(parsed.findings[0].severity, Severity::High);
+    assert_eq!(
+        (parsed.findings[0].line_start, parsed.findings[0].line_end),
+        (2, 6)
+    );
+    assert_eq!(parsed.dropped_items, 2);
+}
+
+#[test]
+fn repeats_of_equal_rank_keep_the_one_given_first() {
+    let parsed = review(vec![
+        finding("src/a.rs", 1, 4, "medium", "Same point"),
+        finding("src/a.rs", 3, 6, "medium", "Same point"),
+    ]);
+    assert_eq!(parsed.findings.len(), 1);
+    assert_eq!(parsed.findings[0].line_start, 1);
+}

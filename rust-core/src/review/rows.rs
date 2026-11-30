@@ -241,4 +241,42 @@ mod tests {
     fn an_empty_diff_has_no_rows() {
         assert!(review_rows("").unwrap().is_empty());
     }
+
+    #[test]
+    fn a_file_with_a_quoted_name_after_another_file_keeps_its_own_lines_and_path() {
+        let patch = concat!(
+            "diff --git a/a.rs b/a.rs\n",
+            "--- a/a.rs\n",
+            "+++ b/a.rs\n",
+            "@@ -1 +1,2 @@\n",
+            " one\n",
+            "+two\n",
+            "diff --git \"a/caf\\303\\251.rs\" \"b/caf\\303\\251.rs\"\n",
+            "--- \"a/caf\\303\\251.rs\"\n",
+            "+++ \"b/caf\\303\\251.rs\"\n",
+            "@@ -1 +1,2 @@\n",
+            " first\n",
+            "+second\n",
+        );
+        let rows = review_rows(patch).unwrap();
+        let header = rows
+            .iter()
+            .find(|r| r.text.starts_with("+++ \"b/"))
+            .unwrap();
+        assert_eq!((header.kind.as_str(), header.new_line), ("header", None));
+        let second = rows.iter().find(|r| r.text == "+second").unwrap();
+        assert_eq!(second.path.as_deref(), Some("café.rs"));
+        assert_eq!(second.new_line, Some(2));
+        // The quoted file's lines do not collide with the first file's.
+        let lines = lines_in_diff(&rows);
+        assert_eq!(
+            lines["a.rs"].iter().copied().collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            lines["café.rs"].iter().copied().collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(files_in_diff(&rows), vec!["a.rs", "café.rs"]);
+    }
 }

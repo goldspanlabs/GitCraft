@@ -621,6 +621,17 @@ P1 and P2 do not need a Mac. P0 and P5 to P10 verification does. The order can c
 - **A follow-up keeps the review's focus settings.** The security, tests, API, and scope lines are in its instruction, as in the first prompt.
 - **A conversation append reads only the last byte** of the file, not the whole file, so a long conversation does not cost a full read for each entry while the store lock is held.
 
+**Third round (Copilot's second re-review, 8 more findings).** Checked first, and each was real.
+
+- **The newest commits are read with the same bound as the oldest.** The fallback used an unbounded `git log`, so a huge commit message could exhaust memory before the bundle was trimmed. Both reads stop at 512 KiB. A read cut inside a message body keeps that commit with the part of its body that was read (a body is cut to about a thousand characters anyway), so a newest commit with an enormous message is kept and not lost.
+- **A snapshot header carries `schema_version`.** A snapshot from a newer GitCraft is not read as current and is not replaced by an older writer. A header written before there was a version counts as the current one.
+- **The conversation file starts with a version line** (`{"conversation_schema_version":1}`). A conversation a newer GitCraft wrote is not read, and no message, delivery, or proposal answer is added to it. A file from before there was a header still reads and can be added to.
+- **The review follows its newest review run.** A run and the review's own file are two writes. If the app stops between them, `read_review` still reports the head, base, and merge base of the newest review run on disk, so the old success cannot make the new head look reviewed.
+- **A finding must carry a string `rationale`**, as the schema says. A missing or wrongly typed one is dropped and counted, for an added comment too. An empty string is fine.
+- **Findings are ranked before duplicates are dropped**, so a finding that overlaps several repeats of lower rank replaces all of them, not only the first.
+- **Every `+++ ` file header outside a hunk is a header** in the shared diff parser, quoted or not, and the quoted form still sets the highlighter by file type. A quoted name such as `+++ "b/caf\303\251.rs"` used to be shown as an added line, taking the next line number of the previous file. This is a change to code the app's own diff view uses, and it only affects lines starting with `+++ ` outside a hunk, which the hunk's line counts already tell apart from code.
+- **Two damaged copies of a file set aside in the same millisecond keep separate names**, so the first is not replaced by the second.
+
 **A bug the tests found in this milestone.** `detect_references` sliced text at byte offsets and would have panicked on a Context containing a character like "é" at the wrong place. It is fixed, and a test with accented and emoji text covers it.
 
 **Not checked.** Everything ran on Linux with a recent git. The 2.39 behaviour of the generated-file rule follows from reading git's behaviour and the guarded test, and the `rust-oldest-git` CI job is what will exercise it.

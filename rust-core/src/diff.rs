@@ -633,7 +633,15 @@ fn parse_with_ext(input: &str, default_ext: Option<&str>) -> io::Result<Vec<Diff
             ));
             break;
         }
-        if let Some(file_path) = line.strip_prefix("+++ b/").filter(|_| !in_hunk) {
+        // Git writes a name with unusual characters in quotes: `+++ "b/caf\303\251.rs"`.
+        let new_path = line
+            .strip_prefix("+++ b/")
+            .or_else(|| {
+                line.strip_prefix("+++ \"b/")
+                    .map(|quoted| quoted.trim_end_matches('"'))
+            })
+            .filter(|_| !in_hunk);
+        if let Some(file_path) = new_path {
             highlighter = file_ext(file_path).map(highlight::LineHighlighter::new);
             rows.push(DiffRow::meta("header", line));
             continue;
@@ -643,7 +651,7 @@ fn parse_with_ext(input: &str, default_ext: Option<&str>) -> io::Result<Vec<Diff
             || (!in_hunk
                 && (line.starts_with("index ")
                     || line.starts_with("--- ")
-                    || line == "+++ /dev/null"
+                    || line.starts_with("+++ ")
                     || line.starts_with("new file mode")
                     || line.starts_with("deleted file mode")))
         {
@@ -762,6 +770,78 @@ fn parse_hunk_start(line: &str) -> Option<HunkHeader> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quoted_file_header_is_a_header_and_not_an_added_line() {
+        let patch = concat!(
+            "diff --git a/a.rs b/a.rs\n",
+            "--- a/a.rs\n",
+            "+++ b/a.rs\n",
+            "@@ -1 +1,2 @@\n",
+            " one\n",
+            "+two\n",
+            "diff --git \"a/caf\\303\\251.rs\" \"b/caf\\303\\251.rs\"\n",
+            "--- \"a/caf\\303\\251.rs\"\n",
+            "+++ \"b/caf\\303\\251.rs\"\n",
+            "@@ -1 +1,2 @@\n",
+            " first\n",
+            "+second\n",
+        );
+        let rows = parse(patch).unwrap();
+        let header = rows
+            .iter()
+            .find(|r| r.text.starts_with("+++ \"b/"))
+            .unwrap();
+        assert_eq!(header.kind, "header");
+        assert_eq!(header.new_line, None, "the header took a line number");
+        let added: Vec<_> = rows
+            .iter()
+            .filter(|r| r.kind == "addition")
+            .map(|r| (r.text.as_str(), r.new_line))
+            .collect();
+        assert_eq!(added, vec![("+two", Some(2)), ("+second", Some(2))]);
+    }
+
+    #[test]
+    fn a_new_file_header_without_the_usual_prefix_is_still_a_header() {
+        // `diff.mnemonicPrefix` writes `w/` and `i/`, and `diff.noprefix` writes no prefix.
+        for header in [
+            "+++ w/a.rs",
+            "+++ i/a.rs",
+            "+++ a.rs",
+            "+++ \"w/caf\\303\\251.rs\"",
+        ] {
+            let patch = format!(
+                "diff --git a/a.rs b/a.rs\n--- a/a.rs\n{header}\n@@ -1 +1,2 @@\n one\n+two\n"
+            );
+            let rows = parse(&patch).unwrap();
+            let row = rows.iter().find(|r| r.text == header).unwrap();
+            assert_eq!(
+                (row.kind.as_str(), row.new_line),
+                ("header", None),
+                "{header}"
+            );
+            let added: Vec<_> = rows
+                .iter()
+                .filter(|r| r.kind == "addition")
+                .map(|r| r.new_line)
+                .collect();
+            assert_eq!(added, vec![Some(2)], "{header}");
+        }
+    }
+
+    #[test]
+    fn a_line_that_looks_like_a_header_inside_a_hunk_is_still_a_line() {
+        // `++ b/x` added to a file is the line `+++ b/x`, and the hunk's counts say so.
+        let patch = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -0,0 +1,2 @@\n+first\n++++ not a header\n";
+        let rows = parse(patch).unwrap();
+        let added: Vec<_> = rows
+            .iter()
+            .filter(|r| r.kind == "addition")
+            .map(|r| r.new_line)
+            .collect();
+        assert_eq!(added, vec![Some(1), Some(2)]);
+    }
 
     #[test]
     fn long_lines_of_untracked_files_are_not_highlighted() {
