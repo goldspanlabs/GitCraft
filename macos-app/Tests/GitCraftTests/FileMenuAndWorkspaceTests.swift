@@ -56,6 +56,35 @@ final class FileMenuAndWorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testSwitchingToAnotherRepositoryTabRestoresAMaximizedBottomPanel() throws {
+        let defaults = UserDefaults.standard
+        let key = BottomPanelDefaults.maximizedKey
+        let saved = defaults.object(forKey: key)
+        defer { defaults.set(saved, forKey: key) }
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = try RepoTab(url: makeRepo(at: root.appendingPathComponent("repo-a", isDirectory: true)))
+        let second = try RepoTab(url: makeRepo(at: root.appendingPathComponent("repo-b", isDirectory: true)))
+        let workspace = WorkspaceState()
+
+        workspace.activate(first)
+        defaults.set(true, forKey: key)
+        // Another app, a sheet or Settings taking the keyboard is not a tab switch.
+        workspace.activate(nil)
+        workspace.activate(first)
+        XCTAssertTrue(defaults.bool(forKey: key))
+
+        workspace.activate(second)
+        XCTAssertFalse(defaults.bool(forKey: key))
+
+        // Passing through no repository on the way still counts as switching.
+        defaults.set(true, forKey: key)
+        workspace.activate(nil)
+        workspace.activate(first)
+        XCTAssertFalse(defaults.bool(forKey: key))
+    }
+
+    @MainActor
     func testClosedTabHistoryRecordsSkipsMissingAndRestores() throws {
         _ = NSApplication.shared
         let root = try makeTempDir()

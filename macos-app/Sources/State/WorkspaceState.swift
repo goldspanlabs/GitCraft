@@ -31,6 +31,10 @@ final class WorkspaceState: ObservableObject {
     /// The repository shown in the frontmost GitCraft window.
     @Published private(set) var activeTab: RepoTab?
 
+    /// The last repository tab to be active, kept while `activeTab` is nil.
+    private weak var lastActiveRepoTab: RepoTab?
+    private var isRestoringTabs = false
+
     private let gitAvailabilityProvider: @Sendable () -> GitAvailability
     private var hasDeferredTabRestore = false
 
@@ -78,8 +82,21 @@ final class WorkspaceState: ObservableObject {
 
     private func refreshActiveTab() {
         let current = (NSApp?.keyWindow?.windowController as? RepoWindowController)?.tab
-        if activeTab !== current {
-            activeTab = current
+        activate(current)
+    }
+
+    /// Records the repository in the frontmost window. A maximized bottom panel belongs to
+    /// what the person was looking at, so switching to another repository restores its size.
+    func activate(_ tab: RepoTab?) {
+        if let tab, tab !== lastActiveRepoTab {
+            // Not for the first tab, or while reopening tabs: a relaunch keeps the panel as it was.
+            if lastActiveRepoTab != nil, !isRestoringTabs {
+                UserDefaults.standard.set(false, forKey: BottomPanelDefaults.maximizedKey)
+            }
+            lastActiveRepoTab = tab
+        }
+        if activeTab !== tab {
+            activeTab = tab
         }
     }
 
@@ -128,6 +145,8 @@ final class WorkspaceState: ObservableObject {
     func restoreTabs() -> Bool {
         let saved = UserDefaults.standard.stringArray(forKey: Self.openTabsKey) ?? []
         var opened = false
+        isRestoringTabs = true
+        defer { isRestoringTabs = false }
         for path in saved where FileManager.default.fileExists(atPath: path) {
             if openRepository(at: URL(fileURLWithPath: path), validateGit: false) { opened = true }
         }
