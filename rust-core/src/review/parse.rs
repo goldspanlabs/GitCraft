@@ -18,6 +18,8 @@ use super::{
 };
 
 pub const MAX_FINDINGS: usize = 30;
+/// The follow-up schema allows this many proposals, and the parser holds to it too.
+pub const MAX_PROPOSALS: usize = 30;
 const MAX_ITEMS_CONSIDERED: usize = 500;
 const MAX_SUMMARY_CHARS: usize = 2000;
 const MAX_TITLE_CHARS: usize = 120;
@@ -427,8 +429,11 @@ pub fn parse_follow_up_result(
                 dropped_items += items.len().saturating_sub(MAX_ITEMS_CONSIDERED) as u32;
                 for item in items.iter().take(MAX_ITEMS_CONSIDERED) {
                     match parse_proposal(item, files, comments) {
-                        Some(proposal) => proposals.push(proposal),
-                        None => dropped_items += 1,
+                        Some(proposal) if proposals.len() < MAX_PROPOSALS => {
+                            proposals.push(proposal)
+                        }
+                        // Valid, but beyond the cap an answer is allowed to carry.
+                        Some(_) | None => dropped_items += 1,
                     }
                 }
             }

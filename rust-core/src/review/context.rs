@@ -17,7 +17,9 @@ use crate::{
         exclusion_reason, first_chars, generated_by_attribute, parse_numstat, DiffSource,
         StagedFile,
     },
-    compare, git_cli, GitCraftError, RepoSession,
+    compare, git_cli,
+    review::snapshot::is_oid,
+    GitCraftError, RepoSession,
 };
 
 // The limits in section 6 of the spec.
@@ -484,7 +486,9 @@ fn parse_log(raw: &str) -> Vec<ContextCommit> {
             let oid = parts.next()?.trim();
             let subject = parts.next()?.trim();
             let body = parts.next().unwrap_or("").trim();
-            if oid.len() < 7 {
+            // A commit body can hold the record and field separators, so a piece of one can
+            // look like a record. Only a full object id starts a real one.
+            if !is_oid(oid) {
                 return None;
             }
             Some(ContextCommit {
@@ -497,17 +501,33 @@ fn parse_log(raw: &str) -> Vec<ContextCommit> {
 }
 
 /// Shortens a long branch's commit list to the size limits, keeping the oldest and the newest.
-fn fit_commits(mut commits: Vec<ContextCommit>, total: u32) -> (Vec<ContextCommit>, u32) {
-    let mut bytes = 0;
-    let mut kept = Vec::new();
-    for commit in commits.drain(..) {
-        let size = commit.subject.len() + commit.body.len() + 16;
-        if bytes + size > MAX_COMMIT_TEXT_BYTES {
-            break;
+fn fit_commits(commits: Vec<ContextCommit>, total: u32) -> (Vec<ContextCommit>, u32) {
+    let size = |c: &ContextCommit| c.subject.len() + c.body.len() + 16;
+    // Take one from the oldest end, then one from the newest, so the middle goes first.
+    let (mut low, mut high) = (0, commits.len());
+    let (mut bytes, mut take_low) = (0, true);
+    let (mut head, mut tail): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+    let mut stuck = 0;
+    while low < high && stuck < 2 {
+        let index = if take_low { low } else { high - 1 };
+        if bytes + size(&commits[index]) <= MAX_COMMIT_TEXT_BYTES {
+            bytes += size(&commits[index]);
+            if take_low {
+                head.push(index);
+                low += 1;
+            } else {
+                tail.push(index);
+                high -= 1;
+            }
+            stuck = 0;
+        } else {
+            stuck += 1;
         }
-        bytes += size;
-        kept.push(commit);
+        take_low = !take_low;
     }
+    tail.reverse();
+    let keep: Vec<usize> = head.into_iter().chain(tail).collect();
+    let kept: Vec<ContextCommit> = keep.iter().map(|&i| commits[i].clone()).collect();
     let omitted = total.saturating_sub(kept.len() as u32);
     (kept, omitted)
 }
@@ -594,10 +614,13 @@ impl RepoSession {
                 &["for-each-ref", "--format=%(upstream)", &branch.full()],
             )?;
             if let Some(choice) = RefChoice::from_full(upstream.trim()) {
-                let own_copy = choice
-                    .name
-                    .split_once('/')
-                    .is_some_and(|(_, rest)| rest == branch.name);
+                // Only a remote-tracking upstream can be the branch's own copy. A local
+                // branch that tracks another local branch, such as `team/topic`, is a base.
+                let own_copy = choice.kind == RefKind::Remote
+                    && choice
+                        .name
+                        .split_once('/')
+                        .is_some_and(|(_, rest)| rest == branch.name);
                 if !own_copy {
                     candidates.push(choice);
                 }
@@ -1098,6 +1121,68 @@ mod tests {
         let (kept, omitted) = fit_commits(many, 400);
         assert!(kept.len() < 400 && !kept.is_empty());
         assert_eq!(kept.len() as u32 + omitted, 400);
+    }
+
+    #[test]
+    fn a_commit_body_that_imitates_the_log_format_cannot_make_a_fake_commit_or_panic() {
+        let real = "a".repeat(40);
+        let raw = format!(
+            "{real}\u{1f}Real commit\u{1f}Body\n\u{1e}éééé\u{1f}fake subject\u{1f}fake body\u{1e}\n\
+             \u{1e}{}\u{1f}uppercase hex is not an id\u{1f}\u{1e}",
+            "A".repeat(40)
+        );
+        let commits = parse_log(&raw);
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].subject, "Real commit");
+        assert_eq!(commits[0].short_oid, "aaaaaaa");
+    }
+
+    fn commit(n: usize, body_len: usize) -> ContextCommit {
+        ContextCommit {
+            short_oid: "abcdef0".into(),
+            subject: format!("Commit {n:03}"),
+            body: "x".repeat(body_len),
+        }
+    }
+
+    #[test]
+    fn when_commit_text_is_too_long_the_middle_goes_first_and_both_ends_stay() {
+        // 100 commits with 1,000-character bodies: far more than the limit.
+        let commits: Vec<_> = (0..100).map(|n| commit(n, 1000)).collect();
+        let (kept, omitted) = fit_commits(commits, 100);
+        assert!(kept.len() < 100 && kept.len() >= 10);
+        assert_eq!(kept.len() as u32 + omitted, 100);
+        assert_eq!(kept.first().unwrap().subject, "Commit 000");
+        assert_eq!(kept.last().unwrap().subject, "Commit 099");
+        // The newest commits are kept as well as the oldest, in order, with a gap between.
+        let numbers: Vec<usize> = kept
+            .iter()
+            .map(|c| c.subject[7..].parse().unwrap())
+            .collect();
+        assert!(numbers.windows(2).all(|w| w[0] < w[1]));
+        let gap = numbers.windows(2).filter(|w| w[1] != w[0] + 1).count();
+        assert_eq!(gap, 1);
+        let size: usize = kept
+            .iter()
+            .map(|c| c.subject.len() + c.body.len() + 16)
+            .sum();
+        assert!(size <= MAX_COMMIT_TEXT_BYTES);
+    }
+
+    #[test]
+    fn short_commit_lists_are_kept_whole_and_one_huge_commit_does_not_stop_the_rest() {
+        let few: Vec<_> = (0..5).map(|n| commit(n, 10)).collect();
+        let (kept, omitted) = fit_commits(few, 5);
+        assert_eq!((kept.len(), omitted), (5, 0));
+
+        let mut mixed: Vec<_> = (0..4).map(|n| commit(n, 10)).collect();
+        mixed.insert(2, commit(99, 5000)); // never fits in the limit with its neighbours
+        mixed[2].subject = "Huge".into();
+        mixed[2].body = "y".repeat(MAX_COMMIT_TEXT_BYTES);
+        let (kept, omitted) = fit_commits(mixed, 5);
+        assert_eq!(kept.len(), 4);
+        assert_eq!(omitted, 1);
+        assert!(kept.iter().all(|c| c.subject != "Huge"));
     }
 
     #[test]

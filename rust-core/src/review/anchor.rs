@@ -34,6 +34,16 @@ pub fn row_for_line(rows: &[ReviewDiffRow], path: &str, line: u32) -> Option<usi
         .position(|row| row.path.as_deref() == Some(path) && row.new_line == Some(line))
 }
 
+/// The first row of `path` whose new-side line is within `start..=end`.
+fn first_row_in_range(rows: &[ReviewDiffRow], path: &str, start: u32, end: u32) -> Option<usize> {
+    rows.iter().position(|row| {
+        row.path.as_deref() == Some(path)
+            && row
+                .new_line
+                .is_some_and(|line| (start..=end).contains(&line))
+    })
+}
+
 /// The first row of a file, its `diff --git` header.
 fn header_row(rows: &[ReviewDiffRow], path: &str) -> Option<usize> {
     rows.iter().position(|row| {
@@ -58,8 +68,10 @@ pub fn place_comments(rows: &[ReviewDiffRow], comments: &[Comment], head_oid: &s
         let row = if comment.line_start == 0 {
             header_row(rows, &comment.path)
         } else {
-            (comment.line_start..=comment.line_end)
-                .find_map(|line| row_for_line(rows, &comment.path, line))
+            // One pass over the rows. A range can be as long as a u32, so it must not be
+            // walked line by line. Rows of a file run in ascending new-side order, so the
+            // first one inside the range is the lowest.
+            first_row_in_range(rows, &comment.path, comment.line_start, comment.line_end)
         };
         match row {
             Some(index) => by_row.entry(index).or_default().push(comment),
@@ -179,5 +191,18 @@ mod tests {
         assert_eq!(rows[row_for_line(&rows, "a.rs", 10).unwrap()].text, " ctx");
         assert_eq!(row_for_line(&rows, "a.rs", 13), None);
         assert_eq!(row_for_line(&rows, "other.rs", 10), None);
+    }
+
+    #[test]
+    fn a_huge_line_range_is_placed_in_one_pass() {
+        let rows = review_rows(PATCH).unwrap();
+        let started = std::time::Instant::now();
+        let huge = comment("big", "a.rs", 1, u32::MAX, Severity::Info);
+        let far = comment("far", "a.rs", 500_000, u32::MAX, Severity::Info);
+        let placed = place_comments(&rows, &[huge, far], HEAD);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(placed.markers.len(), 1);
+        assert_eq!(rows[placed.markers[0].row_index].text, " ctx");
+        assert_eq!(placed.outside_diff, vec!["far"]);
     }
 }

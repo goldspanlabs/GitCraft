@@ -174,7 +174,13 @@ fn a_review_can_be_created_read_and_listed() {
     let (_dir, store) = store();
     let review = make(&store);
     assert_eq!(review.state, ReviewState::Active);
-    assert_eq!(review.snapshot_heads, vec![HEAD.to_owned()]);
+    assert_eq!(
+        review.snapshots,
+        vec![SnapshotKey {
+            merge_base_oid: MERGE_BASE.to_owned(),
+            head_oid: HEAD.to_owned()
+        }]
+    );
     assert!(review.size_bytes > 0);
 
     let detail = store.read_review(&review.id).unwrap();
@@ -536,14 +542,279 @@ fn a_new_snapshot_for_a_later_head_is_kept_next_to_the_first() {
         .add_snapshot(&review.id, snapshot_for(NEW_HEAD))
         .unwrap();
     let after = store.read_review(&review.id).unwrap().review;
-    assert_eq!(
-        after.snapshot_heads,
-        vec![HEAD.to_owned(), NEW_HEAD.to_owned()]
-    );
-    let (header, patch) = store.read_snapshot(&review.id, HEAD).unwrap();
+    let key = |head: &str| SnapshotKey {
+        merge_base_oid: MERGE_BASE.to_owned(),
+        head_oid: head.to_owned(),
+    };
+    assert_eq!(after.snapshots, vec![key(HEAD), key(NEW_HEAD)]);
+    let (header, patch) = store.read_snapshot(&review.id, MERGE_BASE, HEAD).unwrap();
     assert_eq!(header.head_oid, HEAD);
     assert!(patch.contains("+x"));
-    assert!(store.read_snapshot(&review.id, "../x").is_err());
+    assert!(store.read_snapshot(&review.id, MERGE_BASE, "../x").is_err());
+    assert!(store.read_snapshot(&review.id, "../x", HEAD).is_err());
+}
+
+#[test]
+fn the_same_head_against_a_moved_base_gets_its_own_snapshot_and_keeps_the_old_one() {
+    let (_dir, store) = store();
+    let review = make(&store);
+    let moved_base = "dddddddddddddddddddddddddddddddddddddddd";
+    let mut later = snapshot_for(HEAD);
+    later.header.merge_base_oid = moved_base.into();
+    later.patch = "diff --git a/a.rs b/a.rs\n+a different diff\n".into();
+    store.add_snapshot(&review.id, later).unwrap();
+
+    let (_, first) = store.read_snapshot(&review.id, MERGE_BASE, HEAD).unwrap();
+    let (_, second) = store.read_snapshot(&review.id, moved_base, HEAD).unwrap();
+    assert!(first.contains("+x") && !first.contains("different"));
+    assert!(second.contains("+a different diff"));
+    assert_eq!(
+        store
+            .read_review(&review.id)
+            .unwrap()
+            .review
+            .snapshots
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn a_review_cannot_be_made_with_a_snapshot_of_another_diff() {
+    let (_dir, store) = store();
+    let mut other_base = snapshot_for(HEAD);
+    other_base.header.merge_base_oid = NEW_HEAD.into();
+    assert!(store.create_review(new_review(), other_base).is_err());
+    assert!(store.list_reviews().unwrap().is_empty());
+}
+
+// ----- damaged files are only moved aside under the lock, and only if still damaged -----
+
+#[test]
+fn a_file_that_was_replaced_before_the_lock_was_taken_is_not_moved_aside() {
+    let (dir, store) = store();
+    let review = make(&store);
+    let path = review_dir(&dir, &review.id).join("comments.json");
+
+    // The reader saw a damaged file, but by the time it quarantines, a writer has put a good
+    // one there. The good one must stay.
+    fs::write(&path, b"{ valid json now, replaced }").unwrap_or_default();
+    fs::write(&path, br#"{"schema_version":1,"items":[]}"#).unwrap();
+    store.quarantine(&path, false);
+    assert!(path.exists(), "a good file was moved aside");
+
+    // A file that is still damaged is moved, and kept.
+    fs::write(&path, b"{ not json").unwrap();
+    store.quarantine(&path, false);
+    assert!(!path.exists());
+    let kept = fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("comments.json.corrupt-")
+        });
+    assert!(kept);
+}
+
+#[test]
+fn quarantining_without_the_lock_waits_for_a_writer_and_does_not_deadlock_one_that_holds_it() {
+    let (dir, store) = store();
+    let review = make(&store);
+    let store = Arc::new(store);
+    let path = review_dir(&dir, &review.id).join("comments.json");
+    fs::write(&path, b"{ not json").unwrap();
+    // `mutate` holds the lock and reads the damaged file with `locked: true`. It must report
+    // the damage without trying to take the lock again.
+    let id = review.id.clone();
+    let writer = {
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || store.set_ready(&id, true))
+    };
+    writer.join().unwrap().unwrap();
+    let reader = {
+        let store = Arc::clone(&store);
+        let id = review.id.clone();
+        std::thread::spawn(move || store.read_review(&id))
+    };
+    assert!(reader.join().unwrap().is_err());
+    assert!(!path.exists(), "the damaged file was set aside");
+    assert!(
+        store.read_review(&review.id).is_ok(),
+        "and the review reads again"
+    );
+}
+
+// ----- a run that has ended cannot be rewritten -----
+
+#[test]
+fn a_finished_run_cannot_be_changed_even_to_the_same_outcome() {
+    let (_dir, store) = store();
+    let review = make(&store);
+    let mut done = run(RunKind::Review, RunOutcome::Succeeded, HEAD);
+    done.finished_at_ms = Some(10);
+    done.summary = Some("original".into());
+    let done = store.record_run(&review.id, done).unwrap();
+
+    // The very same record again is harmless.
+    store.update_run(&review.id, done.clone()).unwrap();
+
+    // Anything else is refused, whether or not the outcome is the same.
+    for change in [
+        |r: &mut ReviewRun| r.summary = Some("rewritten".into()),
+        |r: &mut ReviewRun| r.head_oid = NEW_HEAD.into(),
+        |r: &mut ReviewRun| r.kind = RunKind::FollowUp,
+        |r: &mut ReviewRun| r.finished_at_ms = Some(99),
+        |r: &mut ReviewRun| r.state = RunOutcome::Failed,
+    ] {
+        let mut changed = done.clone();
+        change(&mut changed);
+        assert!(store.update_run(&review.id, changed).is_err());
+    }
+    let after = store.read_review(&review.id).unwrap();
+    assert_eq!(after.runs[0], done);
+    assert_eq!(after.review.head_oid, HEAD);
+}
+
+// ----- accepting a proposal can be retried after a crash -----
+
+fn proposal(run_id: &str, kind: ProposalKind, target: Option<&str>, title: &str) -> Proposal {
+    Proposal {
+        id: String::new(),
+        review_id: String::new(),
+        run_id: run_id.into(),
+        kind,
+        target_comment_id: target.map(str::to_owned),
+        new_title: (kind == ProposalKind::Revise).then(|| title.to_owned()),
+        new_rationale: None,
+        new_severity: None,
+        new_comment: None,
+        state: ProposalState::Pending,
+    }
+}
+
+/// Throws away the last line of the conversation, as if the app had stopped just before it
+/// was saved.
+fn lose_last_conversation_line(dir: &tempfile::TempDir, review_id: &str) {
+    let path = review_dir(dir, review_id).join("conversation.jsonl");
+    let text = fs::read_to_string(&path).unwrap();
+    let mut lines: Vec<&str> = text.lines().collect();
+    lines.pop();
+    fs::write(&path, lines.join("\n") + "\n").unwrap();
+}
+
+#[test]
+fn an_added_comment_is_not_made_twice_when_acceptance_is_retried_after_a_crash() {
+    let (dir, store) = store();
+    let (review, run, comment) = review_with_agent_comment(&store);
+    let mut add = proposal(&run.id, ProposalKind::Add, None, "");
+    add.new_comment = Some(Comment {
+        title: "A new point".into(),
+        ..comment.clone()
+    });
+    let add = store.append_proposal(&review.id, add).unwrap();
+
+    store.resolve_proposal(&review.id, &add.id, true).unwrap();
+    lose_last_conversation_line(&dir, &review.id);
+    let detail = store.read_review(&review.id).unwrap();
+    assert_eq!(detail.comments.len(), 2, "the change was saved");
+    assert_eq!(
+        detail.conversation.proposals[0].state,
+        ProposalState::Pending
+    );
+
+    // Rejecting now would leave the change behind, so it is refused.
+    assert!(store.resolve_proposal(&review.id, &add.id, false).is_err());
+    // Accepting again finishes the job and adds nothing.
+    store.resolve_proposal(&review.id, &add.id, true).unwrap();
+    let detail = store.read_review(&review.id).unwrap();
+    assert_eq!(detail.comments.len(), 2);
+    assert_eq!(
+        detail.conversation.proposals[0].state,
+        ProposalState::Accepted
+    );
+    assert!(detail.comments.iter().any(|c| c.id == add.id));
+}
+
+#[test]
+fn a_revision_is_not_applied_again_over_the_users_later_edit() {
+    let (dir, store) = store();
+    let (review, run, comment) = review_with_agent_comment(&store);
+    let revise = store
+        .append_proposal(
+            &review.id,
+            proposal(
+                &run.id,
+                ProposalKind::Revise,
+                Some(&comment.id),
+                "Reviewer's title",
+            ),
+        )
+        .unwrap();
+    store
+        .resolve_proposal(&review.id, &revise.id, true)
+        .unwrap();
+    lose_last_conversation_line(&dir, &review.id);
+    // The user then edits the title, and later accepts again to clear the pending proposal.
+    store
+        .update_comment(
+            &review.id,
+            &comment.id,
+            CommentPatch {
+                title: Some("My own title".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .resolve_proposal(&review.id, &revise.id, true)
+        .unwrap();
+    let detail = store.read_review(&review.id).unwrap();
+    assert_eq!(detail.comments[0].title, "My own title");
+    assert_eq!(
+        detail.conversation.proposals[0].state,
+        ProposalState::Accepted
+    );
+}
+
+#[test]
+fn the_record_of_applied_proposals_survives_other_comment_changes() {
+    let (dir, store) = store();
+    let (review, run, comment) = review_with_agent_comment(&store);
+    let withdraw = store
+        .append_proposal(
+            &review.id,
+            proposal(&run.id, ProposalKind::Withdraw, Some(&comment.id), ""),
+        )
+        .unwrap();
+    store
+        .resolve_proposal(&review.id, &withdraw.id, true)
+        .unwrap();
+    // Ordinary writes to the same file must keep the record.
+    store.add_comment(&review.id, comment_for(&run.id)).unwrap();
+    store
+        .set_comment_status(&review.id, &comment.id, CommentStatus::Accepted, None)
+        .unwrap();
+    lose_last_conversation_line(&dir, &review.id);
+    // Still marked as applied: rejecting is refused, and accepting does not withdraw it again.
+    assert!(store
+        .resolve_proposal(&review.id, &withdraw.id, false)
+        .is_err());
+    store
+        .resolve_proposal(&review.id, &withdraw.id, true)
+        .unwrap();
+    let detail = store.read_review(&review.id).unwrap();
+    let kept = detail.comments.iter().find(|c| c.id == comment.id).unwrap();
+    assert_eq!(
+        kept.status,
+        CommentStatus::Accepted,
+        "not withdrawn a second time"
+    );
+}
+
+fn comment_for(run_id: &str) -> Comment {
+    comment(CommentOrigin::Agent, Some(run_id))
 }
 
 // ----- comments and triage -----

@@ -40,20 +40,21 @@ pub(crate) fn is_oid(text: &str) -> bool {
     matches!(text.len(), 40 | 64) && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn path_for(dir: &Path, head_oid: &str) -> Result<PathBuf, GitCraftError> {
-    if !is_oid(head_oid) {
+fn path_for(dir: &Path, merge_base_oid: &str, head_oid: &str) -> Result<PathBuf, GitCraftError> {
+    if !is_oid(head_oid) || !is_oid(merge_base_oid) {
         return Err(GitCraftError::message("The commit id is not valid."));
     }
-    Ok(dir.join(format!("{head_oid}.patch.gz")))
+    Ok(dir.join(format!("{merge_base_oid}_{head_oid}.patch.gz")))
 }
 
-/// Writes the snapshot for `header.head_oid` into `dir` (the review's `snapshots` folder).
+/// Writes the snapshot of the diff from `header.merge_base_oid` to `header.head_oid` into
+/// `dir` (the review's `snapshots` folder).
 pub(crate) fn write_snapshot(
     dir: &Path,
     header: &SnapshotHeader,
     patch: &str,
 ) -> Result<(), GitCraftError> {
-    let path = path_for(dir, &header.head_oid)?;
+    let path = path_for(dir, &header.merge_base_oid, &header.head_oid)?;
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     let header_line = serde_json::to_string(header).map_err(GitCraftError::from_display)?;
     encoder
@@ -68,9 +69,10 @@ pub(crate) fn write_snapshot(
 /// Reads a snapshot back: its header and the diff text.
 pub(crate) fn read_snapshot(
     dir: &Path,
+    merge_base_oid: &str,
     head_oid: &str,
 ) -> Result<(SnapshotHeader, String), GitCraftError> {
-    let path = path_for(dir, head_oid)?;
+    let path = path_for(dir, merge_base_oid, head_oid)?;
     let file = std::fs::File::open(&path)
         .map_err(|_| GitCraftError::message("This review has no saved diff for that commit."))?;
     let mut text = String::new();
@@ -96,12 +98,13 @@ mod tests {
     use super::*;
 
     const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+    const MB: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
     fn header() -> SnapshotHeader {
         SnapshotHeader {
             head_oid: HEAD.to_owned(),
             base_oid: "a".repeat(40),
-            merge_base_oid: "b".repeat(40),
+            merge_base_oid: MB.to_owned(),
             files: vec![
                 SnapshotFile {
                     path: "src/a.rs".into(),
@@ -126,7 +129,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let patch = "diff --git a/src/a.rs b/src/a.rs\n+let s = \"héllo ✓\";\n";
         write_snapshot(dir.path(), &header(), patch).unwrap();
-        let (read_header, read_patch) = read_snapshot(dir.path(), HEAD).unwrap();
+        let (read_header, read_patch) = read_snapshot(dir.path(), MB, HEAD).unwrap();
         assert_eq!(read_header, header());
         assert_eq!(read_patch, patch);
         assert!(!read_header.files[1].stored);
@@ -136,17 +139,22 @@ mod tests {
     fn a_head_that_is_not_an_object_id_never_becomes_a_path() {
         let dir = tempfile::tempdir().unwrap();
         for bad in ["../x", "HEAD", "ABCDEF", "", "/etc/passwd", &"g".repeat(40)] {
-            assert!(path_for(dir.path(), bad).is_err(), "{bad}");
-            assert!(read_snapshot(dir.path(), bad).is_err(), "{bad}");
+            assert!(path_for(dir.path(), MB, bad).is_err(), "{bad}");
+            assert!(path_for(dir.path(), bad, HEAD).is_err(), "{bad}");
+            assert!(read_snapshot(dir.path(), MB, bad).is_err(), "{bad}");
         }
     }
 
     #[test]
     fn a_missing_or_damaged_snapshot_is_an_error_and_not_a_panic() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(read_snapshot(dir.path(), HEAD).is_err());
-        std::fs::write(dir.path().join(format!("{HEAD}.patch.gz")), b"not gzip").unwrap();
-        assert!(read_snapshot(dir.path(), HEAD).is_err());
+        assert!(read_snapshot(dir.path(), MB, HEAD).is_err());
+        std::fs::write(
+            dir.path().join(format!("{MB}_{HEAD}.patch.gz")),
+            b"not gzip",
+        )
+        .unwrap();
+        assert!(read_snapshot(dir.path(), MB, HEAD).is_err());
     }
 
     #[test]
@@ -155,10 +163,10 @@ mod tests {
         let big = "x".repeat(MAX_SNAPSHOT_BYTES as usize + 10);
         write_snapshot(dir.path(), &header(), &big).unwrap();
         // The compressed file is tiny, but it must not be read whole.
-        let compressed = std::fs::metadata(dir.path().join(format!("{HEAD}.patch.gz")))
+        let compressed = std::fs::metadata(dir.path().join(format!("{MB}_{HEAD}.patch.gz")))
             .unwrap()
             .len();
         assert!(compressed < 1024 * 1024);
-        assert!(read_snapshot(dir.path(), HEAD).is_err());
+        assert!(read_snapshot(dir.path(), MB, HEAD).is_err());
     }
 }

@@ -115,9 +115,17 @@ pub struct Review {
     pub marked_ready: bool,
     pub settings: ReviewSettings,
     pub intent: Option<Intent>,
-    /// Heads that have a stored snapshot.
-    pub snapshot_heads: Vec<String>,
+    /// The diffs that have a stored snapshot, each by its merge base and head. The base
+    /// branch can advance while the head stays put, which is a different diff.
+    pub snapshots: Vec<SnapshotKey>,
     pub size_bytes: u64,
+}
+
+/// Which diff a snapshot holds: the changes from `merge_base_oid` to `head_oid`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotKey {
+    pub merge_base_oid: String,
+    pub head_oid: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -395,9 +403,16 @@ pub fn derive_phase(
     if runs.iter().any(|run| run.state.is_active()) {
         return ReviewPhase::Reviewing;
     }
-    let reviewed = runs
-        .iter()
-        .any(|run| run.kind == RunKind::Review && run.state == RunOutcome::Succeeded);
+    // A success at an earlier head, or against an earlier base, does not make the current
+    // one reviewed. `record_run` moves the review's head, base, and merge base to the newest
+    // review run, so a later run that failed or was cancelled leaves it needing a review.
+    let reviewed = runs.iter().any(|run| {
+        run.kind == RunKind::Review
+            && run.state == RunOutcome::Succeeded
+            && run.head_oid == review.head_oid
+            && run.base_oid == review.base_oid
+            && run.merge_base_oid == review.merge_base_oid
+    });
     let head_moved = current_head.is_some_and(|head| head != review.head_oid);
     if !reviewed || head_moved {
         return ReviewPhase::NeedsReview;
@@ -418,5 +433,113 @@ pub fn derive_phase(
         ReviewPhase::Ready
     } else {
         ReviewPhase::ToTriage
+    }
+}
+
+#[cfg(test)]
+mod phase_tests {
+    use super::*;
+
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const MB: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const MB2: &str = "dddddddddddddddddddddddddddddddddddddddd";
+
+    fn review(head: &str, merge_base: &str, ready: bool) -> Review {
+        Review {
+            schema_version: SCHEMA_VERSION,
+            id: "r".repeat(32),
+            repo_path_hint: String::new(),
+            branch: "b".into(),
+            branch_kind: BranchKind::Local,
+            base_ref: "refs/heads/main".into(),
+            base_oid: MB.into(),
+            merge_base_oid: merge_base.into(),
+            head_oid: head.into(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            last_reviewed_at_ms: None,
+            state: ReviewState::Active,
+            marked_ready: ready,
+            settings: ReviewSettings {
+                agent: ReviewAgent {
+                    adapter: "claude_code".into(),
+                    profile_id: None,
+                    model: None,
+                    effort: None,
+                    depth: ReviewDepth::Standard,
+                },
+                focus: FocusToggles::default(),
+                context_text: String::new(),
+            },
+            intent: None,
+            snapshots: vec![],
+            size_bytes: 0,
+        }
+    }
+
+    fn run(state: RunOutcome, head: &str, merge_base: &str) -> ReviewRun {
+        ReviewRun {
+            id: "x".into(),
+            review_id: "r".into(),
+            kind: RunKind::Review,
+            supervisor_run_id: None,
+            head_oid: head.into(),
+            base_oid: MB.into(),
+            merge_base_oid: merge_base.into(),
+            state,
+            started_at_ms: None,
+            finished_at_ms: None,
+            model_used: None,
+            input_tokens: None,
+            output_tokens: None,
+            error: None,
+            dropped_items: 0,
+            summary: None,
+            suggested_verdict: None,
+        }
+    }
+
+    #[test]
+    fn a_success_at_an_earlier_head_does_not_make_a_later_failed_run_reviewed() {
+        // Reviewed at A, then a run at B that failed. The review's head moved to B when that
+        // run was recorded, so B has never been reviewed.
+        let review = review(B, MB, true);
+        let runs = [
+            run(RunOutcome::Succeeded, A, MB),
+            run(RunOutcome::Failed, B, MB),
+        ];
+        assert_eq!(
+            derive_phase(&review, &runs, &[], None),
+            ReviewPhase::NeedsReview
+        );
+        let cancelled = [
+            run(RunOutcome::Succeeded, A, MB),
+            run(RunOutcome::Cancelled, B, MB),
+        ];
+        assert_eq!(
+            derive_phase(&review, &cancelled, &[], None),
+            ReviewPhase::NeedsReview
+        );
+    }
+
+    #[test]
+    fn a_success_against_an_earlier_merge_base_does_not_count_for_the_current_diff() {
+        let review = review(A, MB2, true);
+        let runs = [run(RunOutcome::Succeeded, A, MB)];
+        assert_eq!(
+            derive_phase(&review, &runs, &[], None),
+            ReviewPhase::NeedsReview
+        );
+    }
+
+    #[test]
+    fn a_success_at_the_current_head_and_diff_is_reviewed() {
+        let review = review(B, MB, true);
+        let runs = [
+            run(RunOutcome::Failed, A, MB),
+            run(RunOutcome::Succeeded, B, MB),
+        ];
+        assert_eq!(derive_phase(&review, &runs, &[], None), ReviewPhase::Ready);
     }
 }

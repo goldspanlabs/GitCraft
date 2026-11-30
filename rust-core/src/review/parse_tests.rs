@@ -397,3 +397,15 @@ fn a_proposal_becomes_a_pending_store_proposal_and_an_added_comment_belongs_to_t
     assert_eq!(added.origin, CommentOrigin::Agent);
     assert_eq!(added.status, CommentStatus::Suggested);
 }
+
+#[test]
+fn follow_up_proposals_are_capped_like_findings() {
+    let many: Vec<_> = (0..(MAX_PROPOSALS + 12))
+        .map(|n| {
+            json!({"kind": "add", "new_comment": finding("src/a.rs", 1 + n as u64 % 40, 1 + n as u64 % 40, "low", &format!("Point {n}"))})
+        })
+        .collect();
+    let parsed = follow_up(many);
+    assert_eq!(parsed.proposals.len(), MAX_PROPOSALS);
+    assert_eq!(parsed.dropped_items, 12);
+}

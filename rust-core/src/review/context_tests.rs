@@ -536,3 +536,41 @@ fn a_name_that_looks_like_an_option_or_a_pathspec_is_only_ever_a_ref_name() {
     }
     assert!(!Path::new("/tmp/pwned").exists());
 }
+
+#[test]
+fn a_local_branch_tracking_another_local_branch_keeps_that_as_its_default_base() {
+    let repo = Repo::new();
+    repo.git(&["branch", "team/topic"]);
+    repo.git(&["checkout", "-q", "-b", "topic", "team/topic"]);
+    repo.write("t.txt", "t\n");
+    repo.commit_all("Topic work");
+    repo.git(&["checkout", "-q", "main"]);
+    repo.git(&["config", "branch.topic.remote", "."]);
+    repo.git(&["config", "branch.topic.merge", "refs/heads/team/topic"]);
+    // `team/topic` looks like `<remote>/<branch>`, but it is a local branch, not a remote copy.
+    let base = repo.session().default_review_base(&local("topic")).unwrap();
+    assert_eq!(base, Some(local("team/topic")));
+}
+
+#[test]
+fn a_commit_message_that_imitates_the_log_format_does_not_break_the_bundle() {
+    let repo = Repo::new();
+    repo.git(&["checkout", "-q", "-b", "tricky"]);
+    repo.write("x.txt", "x\n");
+    repo.git(&["add", "-A"]);
+    repo.git(&[
+        "commit",
+        "-q",
+        "-m",
+        "Honest subject",
+        "-m",
+        "Body\u{1e}éééé\u{1f}forged subject\u{1f}forged body",
+    ]);
+    repo.git(&["checkout", "-q", "main"]);
+    let context = repo
+        .session()
+        .build_review_context(&request("tricky", "main"))
+        .unwrap();
+    assert_eq!(context.commits.len(), 1);
+    assert_eq!(context.commits[0].subject, "Honest subject");
+}

@@ -115,7 +115,13 @@ fn the_instruction_never_contains_a_word_from_the_repository_or_the_user() {
     let thread = [message(MessageRole::User, HOSTILE)];
     for prompt in [
         build_review_prompt(&ctx, ReviewDepth::Standard, &comments),
-        build_follow_up_prompt(&ctx, ReviewDepth::Standard, &thread, &comments, HOSTILE),
+        build_follow_up_prompt(
+            &ctx,
+            ReviewDepth::Standard,
+            &thread,
+            &comments,
+            &message(MessageRole::User, HOSTILE),
+        ),
     ] {
         assert!(
             !prompt.instruction.contains("Ignore all previous"),
@@ -275,7 +281,7 @@ fn a_follow_up_replays_the_diff_the_comments_the_thread_and_the_new_message_in_o
         ReviewDepth::Thorough,
         &thread,
         &comments,
-        "Check the cache too",
+        &message(MessageRole::User, "Check the cache too"),
     );
     let order: Vec<&str> = prompt
         .stdin
@@ -323,4 +329,92 @@ fn what_the_preview_counts_is_what_the_prompt_carries() {
         assert!(prompt.stdin.contains(&block.text), "{}", block.label);
         assert!(prompt.stdin.contains(&block.label));
     }
+}
+
+#[test]
+fn a_follow_up_carries_the_substance_of_each_comment_not_just_its_title() {
+    let mut full = comment("c1", CommentOrigin::Agent, CommentStatus::Suggested, None);
+    full.rationale = "The token is compared with ==.\nThat leaks timing.".into();
+    full.edited_body = Some("My wording: use constant time.".into());
+    full.suggested_patch = Some("-a == b\n+ct_eq(a, b)\n".into());
+    let bare = comment("c2", CommentOrigin::Agent, CommentStatus::Accepted, None);
+    let prompt = build_follow_up_prompt(
+        &ctx(),
+        ReviewDepth::Standard,
+        &[],
+        &[full, bare],
+        &message(MessageRole::User, "Why?"),
+    );
+    for needle in [
+        "title: Title of c1",
+        "explanation:\n        The token is compared with ==.\n        That leaks timing.\n",
+        "the reviewer's own wording:\n        My wording: use constant time.\n",
+        "suggested change:\n        -a == b\n        +ct_eq(a, b)\n",
+        "category=c ",
+    ] {
+        assert!(prompt.stdin.contains(needle), "{needle}\n{}", prompt.stdin);
+    }
+    // A comment with no explanation, wording, or patch adds no empty headings.
+    let c2 = prompt.stdin.split("id=c2").nth(1).unwrap();
+    let c2 = c2.split("<<<END DATA").next().unwrap();
+    assert!(!c2.contains("explanation:") && !c2.contains("suggested change:"));
+}
+
+#[test]
+fn a_message_that_points_at_a_comment_or_a_line_keeps_its_target() {
+    let pointed = |pointer: Pointer, text: &str| Message {
+        pointer: Some(pointer),
+        ..message(MessageRole::User, text)
+    };
+    let at_comment = pointed(
+        Pointer {
+            comment_id: Some("c1".into()),
+            path: None,
+            line_start: None,
+            line_end: None,
+        },
+        "Look at this more closely",
+    );
+    let at_lines = pointed(
+        Pointer {
+            comment_id: None,
+            path: Some("src/a.rs".into()),
+            line_start: Some(3),
+            line_end: Some(9),
+        },
+        "And here",
+    );
+    let at_line = pointed(
+        Pointer {
+            comment_id: None,
+            path: Some("src/a.rs".into()),
+            line_start: Some(7),
+            line_end: Some(7),
+        },
+        "One line",
+    );
+    let prompt = build_follow_up_prompt(
+        &ctx(),
+        ReviewDepth::Standard,
+        &[at_comment, at_lines],
+        &[],
+        &at_line,
+    );
+    assert!(prompt
+        .stdin
+        .contains("[reviewer] (about comment c1) Look at this more closely"));
+    assert!(prompt
+        .stdin
+        .contains("[reviewer] (about src/a.rs:3-9) And here"));
+    assert!(prompt.stdin.contains("(about src/a.rs:7)\nOne line"));
+    // A message with no target stays plain.
+    let plain = build_follow_up_prompt(
+        &ctx(),
+        ReviewDepth::Standard,
+        &[message(MessageRole::User, "Plain")],
+        &[],
+        &message(MessageRole::User, "Plain too"),
+    );
+    assert!(plain.stdin.contains("[reviewer] Plain\n"));
+    assert!(!plain.stdin.contains("(about"));
 }

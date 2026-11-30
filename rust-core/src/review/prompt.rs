@@ -190,17 +190,64 @@ fn comments_block(comments: &[Comment]) -> DataBlock {
             format!("{}:{}-{}", c.path, c.line_start, c.line_end)
         };
         text.push_str(&format!(
-            "id={} status={status} severity={:?} author={author} at {place}\n    {}\n",
+            "id={} status={status} severity={:?} category={} author={author} at {place}\n    title: {}\n",
             c.id,
             c.severity,
+            c.category.replace('\n', " "),
             c.title.replace('\n', " ")
         ));
+        // The substance of the comment, so a question about it can be answered. A follow-up
+        // is a fresh session, and none of this can be worked out from the diff.
+        if !c.rationale.trim().is_empty() {
+            text.push_str(&format!("    explanation:\n{}", indented(&c.rationale)));
+        }
+        if let Some(wording) = c.edited_body.as_deref().filter(|w| !w.trim().is_empty()) {
+            text.push_str(&format!(
+                "    the reviewer's own wording:\n{}",
+                indented(wording)
+            ));
+        }
+        if let Some(patch) = c
+            .suggested_patch
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+        {
+            text.push_str(&format!("    suggested change:\n{}", indented(patch)));
+        }
     }
     DataBlock {
         kind: "comments",
         label: "The current comments".into(),
         text,
     }
+}
+
+/// Every line indented by eight spaces, so it reads as part of its comment.
+fn indented(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.trim_end().lines() {
+        out.push_str("        ");
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Where a message points, if it points anywhere: a comment, or a file and lines.
+fn pointer_text(message: &Message) -> Option<String> {
+    let pointer = message.pointer.as_ref()?;
+    let mut parts = Vec::new();
+    if let Some(id) = &pointer.comment_id {
+        parts.push(format!("comment {id}"));
+    }
+    if let Some(path) = &pointer.path {
+        parts.push(match (pointer.line_start, pointer.line_end) {
+            (Some(a), Some(b)) if a != b => format!("{path}:{a}-{b}"),
+            (Some(a), _) => format!("{path}:{a}"),
+            _ => path.clone(),
+        });
+    }
+    (!parts.is_empty()).then(|| format!("(about {})", parts.join(", ")))
 }
 
 fn thread_block(thread: &[Message]) -> DataBlock {
@@ -211,7 +258,10 @@ fn thread_block(thread: &[Message]) -> DataBlock {
             MessageRole::Agent => "you",
             MessageRole::System => "note",
         };
-        text.push_str(&format!("[{who}] {}\n\n", message.text));
+        match pointer_text(message) {
+            Some(about) => text.push_str(&format!("[{who}] {about} {}\n\n", message.text)),
+            None => text.push_str(&format!("[{who}] {}\n\n", message.text)),
+        }
     }
     DataBlock {
         kind: "thread",
@@ -227,7 +277,7 @@ pub fn build_follow_up_prompt(
     depth: ReviewDepth,
     thread: &[Message],
     comments: &[Comment],
-    new_message: &str,
+    new_message: &Message,
 ) -> ReviewPrompt {
     let instruction = format!(
         "{RULES}\n\n{}\n\nThe reviewer has sent a new message, in the last data block. Answer it. You may also propose changes to your own comments: \"revise\" (a new title, explanation, or severity), \"add\" (a new comment), or \"withdraw\". The reviewer accepts or rejects each proposal. You cannot change a comment the person wrote. Do not repeat points the reviewer dismissed.\n\nReply with only a JSON object that follows this schema, and nothing else:\n{FOLLOW_UP_SCHEMA}\n",
@@ -240,7 +290,10 @@ pub fn build_follow_up_prompt(
     blocks.push(DataBlock {
         kind: "message",
         label: "The reviewer's new message".into(),
-        text: new_message.to_owned(),
+        text: match pointer_text(new_message) {
+            Some(about) => format!("{about}\n{}", new_message.text),
+            None => new_message.text.clone(),
+        },
     });
     let (stdin, delimiter) = render_data(&blocks);
     ReviewPrompt {

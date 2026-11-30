@@ -31,7 +31,7 @@ fn review() -> Review {
             context_text: "TICKET: secret plan".into(),
         },
         intent: None,
-        snapshot_heads: vec![],
+        snapshots: vec![],
         size_bytes: 0,
     }
 }

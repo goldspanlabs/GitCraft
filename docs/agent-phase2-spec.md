@@ -35,7 +35,7 @@ This is the build spec for phase 2 of [`agent-review-design.md`](agent-review-de
 | D1 | **Run events stay polled.** The supervisor's numbered event log and `poll_events` are reused. Swift polls only the runs of the review that is open, at about 250 ms, and the reviews list reads `list_runs` at about 1 s. A batched `poll_events_many(cursors)` call is added in P4 if the per-run calls show up in profiling. | A review is one run, or one run plus a follow-up, so phase 2 has no fan-out. The callback question matters from phase 3, when several reviews run at once. Revisit it at the start of phase 3 and again for the Conductor. |
 | D2 | **Review state is stored as JSON files**, one folder per review, under `<git-dir>/gitcraft/reviews/<review_id>/`. No SQLite. | No new dependency, easy to inspect and repair, and a review is read whole. The summary list reads one small `review.json` per review. If phase 3's list queries get slow, an index file is added then. |
 | D3 | **Every file write is atomic** (write a temporary file in the same folder, `fsync`, `rename`), and every file carries a `schema_version`. A file with a newer version than the app understands is left alone and the review is shown as *Made by a newer GitCraft*. | A crash must not corrupt a review, and a downgrade must not destroy one. |
-| D4 | **Diff snapshots are compressed with `flate2`** (gzip), stored as `snapshots/<head_oid>.patch.gz`. `flate2` is already in `Cargo.lock` through other dependencies, so adding it directly adds no package to the license bundle (the same reasoning as `serde_json` in phase 1 D4). Hidden refs under `refs/gitcraft/` are not used. | A snapshot is invisible in the repository, a ref is a change inside it (design open question 14). |
+| D4 | **Diff snapshots are compressed with `flate2`** (gzip), stored as `snapshots/<merge_base_oid>_<head_oid>.patch.gz`. `flate2` is already in `Cargo.lock` through other dependencies, so adding it directly adds no package to the license bundle (the same reasoning as `serde_json` in phase 1 D4). Hidden refs under `refs/gitcraft/` are not used. | A snapshot is invisible in the repository, a ref is a change inside it (design open question 14). |
 | D5 | **The core owns review state and Swift reads it.** The core has a `ReviewStore` (opened per `RepoSession`), and Swift calls it through the UDL. Swift keeps only view state. | Keeps the files, anchoring, and focus logic testable on Linux, and gives phase 4 one place to read. |
 | D6 | **A review run is a normal supervisor run** with a new `AgentTaskKind::Review` and a new `AgentTaskKind::ReviewFollowUp`. The supervisor gains one request field, `work_dir: Option<String>`, for a caller-supplied working folder. The review code, not the supervisor, creates and removes worktrees. | Phase 1's runner always makes its own empty temporary folder (`runner.rs`). The change is small, and the supervisor stays unaware of worktrees. When `work_dir` is set the runner uses it and does not delete it. |
 | D7 | **The agent writes findings as one JSON document**, in a fixed schema passed to the CLI's structured-output option (Claude `--json-schema`, Codex `--output-schema`), and the core validates every item. Invalid items are dropped and counted, never repaired. | These are the two mechanisms phase 1 already verified. Live streaming of findings needs the MCP server and waits for phase 7. |
@@ -99,7 +99,7 @@ Review {
   focus: { security, tests, api, scope: bool },
   agent: { adapter, profile_id?, model?, effort?, depth: quick|standard|thorough },
   intent: { text, source: user | inferred, summary? },
-  snapshot_heads: [oid],           // heads with a stored snapshot
+  snapshots: [{ merge_base_oid, head_oid }],   // diffs with a stored snapshot
   size_bytes,
 }
 
@@ -164,7 +164,7 @@ Rules:
       comments.json          Comments
       conversation.jsonl     Messages and Proposals, one JSON object per line, append-only
       instructions.json      StandingInstructions
-      snapshots/<head_oid>.patch.gz
+      snapshots/<merge_base_oid>_<head_oid>.patch.gz
       events/<run_id>.log    the run's activity events, redacted, capped at 1 MiB
   worktrees/
     <run_id>/                review worktrees (section 7), not inside reviews/
@@ -202,7 +202,7 @@ set_comment_status(id, comment_id, status, reason?)
 append_message(id, message) / mark_message_delivered(id, message_id)
 resolve_proposal(id, proposal_id, accept)
 add_standing_instruction(id, text) / remove_standing_instruction(id, instruction_id)
-review_snapshot_rows(id, head_oid, path?) -> [ReviewDiffRow]
+review_snapshot_rows(id, merge_base_oid, head_oid, path?) -> [ReviewDiffRow]
 ```
 
 ## 6. Context bundle (`review/context.rs`)
@@ -405,7 +405,7 @@ interface RepoSession {
   [Throws=GitCraftError] ReviewRunOutcome finish_review_run(string review_id, string run_id, RunSnapshot snapshot);
   [Throws=GitCraftError] void discard_review_run(string review_id, string run_id);
   // reading
-  [Throws=GitCraftError] sequence<ReviewDiffRow> review_diff(string review_id, string head_oid, string? path);
+  [Throws=GitCraftError] sequence<ReviewDiffRow> review_diff(string review_id, string merge_base_oid, string head_oid, string? path);
   sequence<FocusEntry> review_focus_map(string review_id);
   // endings
   [Throws=GitCraftError] string review_as_markdown(string review_id, sequence<string>? comment_ids);
@@ -595,6 +595,21 @@ P1 and P2 do not need a Mac. P0 and P5 to P10 verification does. The order can c
 - **`anchor.rs`** only places comments inside one diff, as planned. A comment on a line the diff does not show is returned as `outside_diff`.
 - **Reviewed-file line counts** (`line_counts_at`) read up to 300 files of up to 2 MiB each, from the commit. A larger or binary file has no known length, and a comment on it is not checked against one.
 - **Not built, as planned:** callers, callees, and co-change counts. The agent reads the surrounding code itself.
+
+**Changes made after review of the pull request (Copilot, 12 comments).** All were checked against the code first, and each is real.
+
+- **A snapshot is keyed by the diff, not the head.** The base branch can advance while the head stays put (D16), which is a different diff. Snapshots are `<merge_base>_<head>.patch.gz`, and `Review.snapshots` lists `{ merge_base_oid, head_oid }` pairs. A later run no longer overwrites an earlier run's diff. A comment is still placed by its head alone, because its lines are new-side lines of the head's own file, whatever the merge base.
+- **A damaged file is moved aside only while the lock is held, and only if it is still damaged.** A reader that saw a bad file used to rename it without the lock, so it could move a good file a writer had just put there. Callers inside `mutate` already hold the lock and do not take it again.
+- **A run that has finished cannot be rewritten.** Sending exactly the same record again is allowed, so a retry after a lost reply works. Anything else is refused, whatever its outcome says.
+- **Accepting a proposal can be retried after a crash.** The change and a note that the proposal was applied are written in one file write (`applied` in `comments.json`), before the answer is appended to the conversation. If the app stops between the two, the proposal is still pending, and accepting it again finishes the job without making the change twice or overwriting a later edit by the user. Rejecting it is refused once the change is in, since that would leave the change behind. An added comment takes the proposal's own id.
+- **The phase needs a review of the current diff.** `derive_phase` counts a review run only if it succeeded at the review's current head, base, and merge base. A success at an earlier head no longer makes a later failed or cancelled run look reviewed.
+- **Commit text over the limit drops the middle first**, keeping the oldest and the newest commits.
+- **A commit body that imitates the log format cannot make a fake commit.** A record counts only if it starts with a full object id. A fragment with a multi-byte character used to panic.
+- **The "own remote copy" rule applies only to a remote upstream.** A local branch that tracks another local branch such as `team/topic` keeps it as its default base.
+- **A huge line range is placed in one pass.** A comment may name any `u32` range for a file of unknown length, and placement used to walk it line by line.
+- **Follow-up proposals are capped at 30**, as the schema says, and the excess is counted as dropped.
+- **A follow-up replays the substance of each comment** (explanation, the user's wording, suggested change, category), not just its title and place.
+- **A message keeps what it points at.** `build_follow_up_prompt` takes the new message as a `Message`, and a pointer to a comment or a file and lines is shown in the thread and on the new message.
 
 **A bug the tests found in this milestone.** `detect_references` sliced text at byte offsets and would have panicked on a Context containing a character like "é" at the wrong place. It is fixed, and a test with accented and emoji text covers it.
 

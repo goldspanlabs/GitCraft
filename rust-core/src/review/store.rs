@@ -38,6 +38,10 @@ struct ListFile<T> {
     #[serde(default = "current_version")]
     schema_version: u32,
     items: Vec<T>,
+    /// Proposals whose change is already in `items`. It is written in the same file write as
+    /// the change, so a crash cannot leave one without the other (see `resolve_proposal`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    applied: Vec<String>,
 }
 
 fn current_version() -> u32 {
@@ -163,7 +167,8 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, FileProblem> {
     serde_json::from_value(value).map_err(|e| FileProblem::Damaged(e.to_string()))
 }
 
-/// Moves a file that cannot be read out of the way, without deleting it.
+/// Moves a file that cannot be read out of the way, without deleting it. The caller holds the
+/// store lock, so a writer cannot be replacing the file at the same moment.
 fn set_aside(path: &Path) {
     let mut name = path.as_os_str().to_owned();
     name.push(format!(".corrupt-{}", now_ms()));
@@ -242,52 +247,105 @@ impl ReviewStore {
         Ok(LockGuard { file })
     }
 
+    /// Moves a damaged file aside, but only if it is still damaged once the lock is held. A
+    /// writer may have replaced it with a good file between the failed read and now, and that
+    /// file must not be moved. `locked` says the caller already holds the lock, which cannot
+    /// be taken twice.
+    fn quarantine(&self, path: &Path, locked: bool) {
+        let _guard = if locked {
+            None
+        } else {
+            match self.lock() {
+                Ok(guard) => Some(guard),
+                Err(_) => return,
+            }
+        };
+        if let Err(FileProblem::Damaged(_)) = read_json::<serde_json::Value>(path) {
+            set_aside(path);
+        }
+    }
+
     /// Loads a review's own file for reading or changing. A damaged file is set aside.
-    fn load_review(&self, id: &str) -> Result<Review, GitCraftError> {
+    /// Callers inside `mutate` hold the lock and pass `locked: true`.
+    fn load_review_with(&self, id: &str, locked: bool) -> Result<Review, GitCraftError> {
         let dir = self.review_dir(id)?;
         let path = dir.join("review.json");
         match read_json::<Review>(&path) {
             Ok(review) if review.id == id => Ok(review),
+            // A good file that names another review is left where it is.
             Ok(_) => {
-                set_aside(&path);
                 Err(FileProblem::Damaged("the id does not match".into()).into_error("main file"))
             }
             Err(FileProblem::Damaged(reason)) => {
-                set_aside(&path);
+                self.quarantine(&path, locked);
                 Err(FileProblem::Damaged(reason).into_error("main file"))
             }
             Err(other) => Err(other.into_error("main file")),
         }
     }
 
-    fn read_list<T: DeserializeOwned>(
+    fn load_review(&self, id: &str) -> Result<Review, GitCraftError> {
+        self.load_review_with(id, true)
+    }
+
+    fn read_list_with<T: DeserializeOwned>(
         &self,
         dir: &Path,
         file: &str,
+        locked: bool,
     ) -> Result<Vec<T>, GitCraftError> {
         let path = dir.join(file);
         match read_json::<ListFile<T>>(&path) {
             Ok(list) => Ok(list.items),
             Err(FileProblem::Missing) => Ok(Vec::new()),
             Err(FileProblem::Damaged(reason)) => {
-                set_aside(&path);
+                self.quarantine(&path, locked);
                 Err(FileProblem::Damaged(reason).into_error(file))
             }
             Err(other) => Err(other.into_error(file)),
         }
     }
 
+    /// For callers that hold the lock (everything inside `mutate`).
+    fn read_list<T: DeserializeOwned>(
+        &self,
+        dir: &Path,
+        file: &str,
+    ) -> Result<Vec<T>, GitCraftError> {
+        self.read_list_with(dir, file, true)
+    }
+
+    /// The proposals already applied, kept in `file` next to the items they changed.
+    fn read_applied(&self, dir: &Path, file: &str) -> Vec<String> {
+        read_json::<ListFile<serde_json::Value>>(&dir.join(file))
+            .map(|list| list.applied)
+            .unwrap_or_default()
+    }
+
+    /// Writes the items and keeps the record of applied proposals as it was.
     fn write_list<T: Serialize>(
         &self,
         dir: &Path,
         file: &str,
         items: Vec<T>,
     ) -> Result<(), GitCraftError> {
+        let applied = self.read_applied(dir, file);
+        self.write_list_applied(dir, file, items, applied)
+    }
+
+    fn write_list_applied<T: Serialize>(
+        &self,
+        dir: &Path,
+        file: &str,
+        items: Vec<T>,
+        applied: Vec<String>,
+    ) -> Result<(), GitCraftError> {
         write_json(
             &dir.join(file),
             &ListFile {
                 schema_version: SCHEMA_VERSION,
                 items,
+                applied,
             },
         )
     }
@@ -334,7 +392,9 @@ impl ReviewStore {
             ));
         }
         check_text("context", &new.settings.context_text, MAX_TEXT_BYTES)?;
-        if snapshot.header.head_oid != new.head_oid {
+        if snapshot.header.head_oid != new.head_oid
+            || snapshot.header.merge_base_oid != new.merge_base_oid
+        {
             return Err(GitCraftError::message(
                 "The saved diff is for a different commit.",
             ));
@@ -350,7 +410,7 @@ impl ReviewStore {
             branch_kind: new.branch_kind,
             base_ref: new.base_ref,
             base_oid: new.base_oid,
-            merge_base_oid: new.merge_base_oid,
+            merge_base_oid: new.merge_base_oid.clone(),
             head_oid: new.head_oid.clone(),
             created_at_ms: now,
             updated_at_ms: now,
@@ -359,7 +419,10 @@ impl ReviewStore {
             marked_ready: false,
             settings: new.settings,
             intent: None,
-            snapshot_heads: vec![new.head_oid],
+            snapshots: vec![SnapshotKey {
+                merge_base_oid: new.merge_base_oid.clone(),
+                head_oid: new.head_oid.clone(),
+            }],
             size_bytes: 0,
         };
 
@@ -417,9 +480,7 @@ impl ReviewStore {
                             reason: "the main file is missing".into(),
                         },
                         Err(FileProblem::Damaged(reason)) => {
-                            if let Ok(_guard) = self.lock() {
-                                set_aside(&path);
-                            }
+                            self.quarantine(&path, false);
                             ReviewProblem::Damaged { reason }
                         }
                     };
@@ -448,10 +509,11 @@ impl ReviewStore {
 
     pub fn read_review(&self, id: &str) -> Result<ReviewDetail, GitCraftError> {
         let dir = self.review_dir(id)?;
-        let review = self.load_review(id)?;
-        let runs: Vec<ReviewRun> = self.read_list(&dir, "runs.json")?;
-        let comments: Vec<Comment> = self.read_list(&dir, "comments.json")?;
-        let instructions: Vec<StandingInstruction> = self.read_list(&dir, "instructions.json")?;
+        let review = self.load_review_with(id, false)?;
+        let runs: Vec<ReviewRun> = self.read_list_with(&dir, "runs.json", false)?;
+        let comments: Vec<Comment> = self.read_list_with(&dir, "comments.json", false)?;
+        let instructions: Vec<StandingInstruction> =
+            self.read_list_with(&dir, "instructions.json", false)?;
         let conversation = self.read_conversation(&dir)?;
         let phase = derive_phase(&review, &runs, &comments, None);
         Ok(ReviewDetail {
@@ -518,13 +580,17 @@ impl ReviewStore {
 
     // ----- snapshots -----
 
-    /// Saves the diff for another head (a new run at a new commit).
+    /// Saves the diff of another run: a new head, or the same head against a base that moved.
+    /// Each is kept in its own file, so an earlier run's diff is never replaced.
     pub fn add_snapshot(&self, id: &str, snapshot: NewSnapshot) -> Result<(), GitCraftError> {
         self.mutate(id, |_, dir, review| {
             snapshot::write_snapshot(&dir.join("snapshots"), &snapshot.header, &snapshot.patch)?;
-            let head = snapshot.header.head_oid;
-            if !review.snapshot_heads.contains(&head) {
-                review.snapshot_heads.push(head);
+            let key = SnapshotKey {
+                merge_base_oid: snapshot.header.merge_base_oid,
+                head_oid: snapshot.header.head_oid,
+            };
+            if !review.snapshots.contains(&key) {
+                review.snapshots.push(key);
             }
             Ok(())
         })
@@ -533,10 +599,11 @@ impl ReviewStore {
     pub fn read_snapshot(
         &self,
         id: &str,
+        merge_base_oid: &str,
         head_oid: &str,
     ) -> Result<(SnapshotHeader, String), GitCraftError> {
         let dir = self.review_dir(id)?;
-        snapshot::read_snapshot(&dir.join("snapshots"), head_oid)
+        snapshot::read_snapshot(&dir.join("snapshots"), merge_base_oid, head_oid)
     }
 
     // ----- runs -----
@@ -576,8 +643,19 @@ impl ReviewStore {
                 .iter_mut()
                 .find(|r| r.id == run.id)
                 .ok_or_else(|| GitCraftError::message("That run is not part of this review."))?;
-            if !slot.state.is_active() && slot.state != run.state {
-                return Err(GitCraftError::message("That run has already finished."));
+            let incoming = ReviewRun {
+                review_id: id.to_owned(),
+                ..run.clone()
+            };
+            if !slot.state.is_active() {
+                // A run that has ended is a record of what happened. Sending exactly the same
+                // record again is harmless, such as a retry after a lost reply. Anything else
+                // is refused, whatever its outcome says.
+                return if *slot == incoming {
+                    Ok(())
+                } else {
+                    Err(GitCraftError::message("That run has already finished."))
+                };
             }
             if run.kind == RunKind::Review
                 && run.state == RunOutcome::Succeeded
@@ -917,7 +995,17 @@ impl ReviewStore {
                     "That proposal was already answered.",
                 ));
             }
-            if accept {
+            // The change and the note that it was made go into one file write. If the app
+            // stops before the answer below is saved, the proposal is still pending, and
+            // answering it again finishes the job without making the change twice.
+            let mut applied = store.read_applied(dir, "comments.json");
+            let already_applied = applied.contains(&proposal.id);
+            if !accept && already_applied {
+                return Err(GitCraftError::message(
+                    "That proposal was already applied. Accept it to finish.",
+                ));
+            }
+            if accept && !already_applied {
                 let mut comments: Vec<Comment> = store.read_list(dir, "comments.json")?;
                 let now = now_ms();
                 match proposal.kind {
@@ -925,14 +1013,17 @@ impl ReviewStore {
                         let mut comment = proposal.new_comment.clone().ok_or_else(|| {
                             GitCraftError::message("An added comment needs its content.")
                         })?;
-                        comment.id = new_id()?;
+                        // The new comment takes the proposal's own id, so it can only exist once.
+                        comment.id = proposal.id.clone();
                         comment.review_id = id.to_owned();
                         comment.run_id = Some(proposal.run_id.clone());
                         comment.origin = CommentOrigin::Agent;
                         comment.status = CommentStatus::Suggested;
                         comment.created_at_ms = now;
                         comment.updated_at_ms = now;
-                        comments.push(comment);
+                        if !comments.iter().any(|c| c.id == comment.id) {
+                            comments.push(comment);
+                        }
                     }
                     ProposalKind::Revise | ProposalKind::Withdraw => {
                         let target = proposal.target_comment_id.as_deref().unwrap_or_default();
@@ -959,7 +1050,8 @@ impl ReviewStore {
                         comment.updated_at_ms = now;
                     }
                 }
-                store.write_list(dir, "comments.json", comments)?;
+                applied.push(proposal.id.clone());
+                store.write_list_applied(dir, "comments.json", comments, applied)?;
             }
             store.append_entry(
                 dir,
