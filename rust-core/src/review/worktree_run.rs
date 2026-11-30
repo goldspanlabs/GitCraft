@@ -382,7 +382,17 @@ fn head_of(worktree: &Path) -> Result<Vec<u8>, GitCraftError> {
 
 fn index_of(worktree: &Path) -> Result<Vec<u8>, GitCraftError> {
     // `-v` marks entries Git was told to assume unchanged or to skip.
-    quiet_git(worktree, &["ls-files", "--stage", "-v", "-z"])
+    let mut index = quiet_git(worktree, &["ls-files", "--stage", "-v", "-z"])?;
+    // An intention to add a file shows only in the entry's flags. The rest of this listing is
+    // file times and numbers, which Git may rewrite in an index that has not changed.
+    let detail = quiet_git(worktree, &["ls-files", "--debug", "-z"])?;
+    const FLAGS: &[u8] = b"\tflags: ";
+    for line in detail.split(|&b| b == b'\n') {
+        if let Some(at) = line.windows(FLAGS.len()).position(|part| part == FLAGS) {
+            index.extend_from_slice(&line[at..]);
+        }
+    }
+    Ok(index)
 }
 
 impl RepoSession {

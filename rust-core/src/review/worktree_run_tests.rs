@@ -366,6 +366,16 @@ fn a_sparse_checkout_still_gives_the_review_every_file() {
 }
 
 #[test]
+fn turning_a_staged_file_into_an_intention_to_add_it_is_tampering() {
+    // For an empty file the entry lists the same, though its removal is now what is staged.
+    let f = fixture_with(&[("empty.txt", "")]);
+    let tree = f.create();
+    f.as_agent(&tree, &["rm", "-q", "--cached", "empty.txt"]);
+    f.as_agent(&tree, &["add", "--intent-to-add", "empty.txt"]);
+    assert!(f.failures(&tree).contains(&TamperCheck::Index));
+}
+
+#[test]
 fn no_filter_program_runs_when_the_worktree_is_made() {
     // The reviewed branch chooses which files a filter of the user's applies to.
     let f = fixture_with(&[(
