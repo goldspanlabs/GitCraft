@@ -18,7 +18,7 @@ fn review() -> Review {
         updated_at_ms: 1_700_000_000_000,
         last_reviewed_at_ms: Some(1_700_000_000_000),
         state: ReviewState::Active,
-        marked_ready: false,
+        finished: vec![],
         settings: ReviewSettings {
             agent: ReviewAgent {
                 adapter: "claude_code".into(),

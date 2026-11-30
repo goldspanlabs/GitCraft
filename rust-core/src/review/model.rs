@@ -111,14 +111,51 @@ pub struct Review {
     pub updated_at_ms: u64,
     pub last_reviewed_at_ms: Option<u64>,
     pub state: ReviewState,
-    /// Set by the user, and only meaningful while no comment is accepted.
-    pub marked_ready: bool,
+    /// Each time the user finished the review, oldest first.
+    #[serde(default)]
+    pub finished: Vec<FinishedReview>,
     pub settings: ReviewSettings,
     pub intent: Option<Intent>,
     /// The diffs that have a stored snapshot, each by its merge base and head. The base
     /// branch can advance while the head stays put, which is a different diff.
     pub snapshots: Vec<SnapshotKey>,
     pub size_bytes: u64,
+}
+
+/// The user's verdict when finishing a review. Nothing is posted anywhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    Comment,
+    Approve,
+    RequestChanges,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinishedReview {
+    /// The latest successful review run when it was finished.
+    pub run_id: String,
+    pub decision: Decision,
+    pub summary: String,
+    pub finished_at_ms: u64,
+}
+
+impl Review {
+    /// The user's decision on the latest review, if they have finished it. A newer successful
+    /// review run makes an earlier decision stop counting.
+    pub fn current_decision<'a>(&'a self, runs: &[ReviewRun]) -> Option<&'a FinishedReview> {
+        let latest = latest_review(runs)?;
+        self.finished
+            .last()
+            .filter(|finished| finished.run_id == latest.id)
+    }
+}
+
+/// The newest review run that succeeded.
+pub fn latest_review(runs: &[ReviewRun]) -> Option<&ReviewRun> {
+    runs.iter()
+        .rev()
+        .find(|r| r.kind == RunKind::Review && r.state == RunOutcome::Succeeded)
 }
 
 /// Which diff a snapshot holds: the changes from `merge_base_oid` to `head_oid`.
@@ -485,7 +522,11 @@ pub fn derive_phase(
     if !reviewed || head_moved {
         return ReviewPhase::NeedsReview;
     }
-    ReviewPhase::ToTriage
+    match review.current_decision(runs).map(|f| f.decision) {
+        Some(Decision::Approve) => ReviewPhase::Ready,
+        Some(Decision::RequestChanges) => ReviewPhase::ChangesRequested,
+        Some(Decision::Comment) | None => ReviewPhase::ToTriage,
+    }
 }
 
 #[cfg(test)]
@@ -497,7 +538,7 @@ mod phase_tests {
     const MB: &str = "cccccccccccccccccccccccccccccccccccccccc";
     const MB2: &str = "dddddddddddddddddddddddddddddddddddddddd";
 
-    fn review(head: &str, merge_base: &str, ready: bool) -> Review {
+    fn review(head: &str, merge_base: &str) -> Review {
         Review {
             schema_version: SCHEMA_VERSION,
             id: "r".repeat(32),
@@ -512,7 +553,7 @@ mod phase_tests {
             updated_at_ms: 0,
             last_reviewed_at_ms: None,
             state: ReviewState::Active,
-            marked_ready: ready,
+            finished: vec![],
             settings: ReviewSettings {
                 agent: ReviewAgent {
                     adapter: "claude_code".into(),
@@ -557,7 +598,7 @@ mod phase_tests {
     fn a_success_at_an_earlier_head_does_not_make_a_later_failed_run_reviewed() {
         // Reviewed at A, then a run at B that failed. The review's head moved to B when that
         // run was recorded, so B has never been reviewed.
-        let review = review(B, MB, true);
+        let review = review(B, MB);
         let runs = [
             run(RunOutcome::Succeeded, A, MB),
             run(RunOutcome::Failed, B, MB),
@@ -578,7 +619,7 @@ mod phase_tests {
 
     #[test]
     fn a_success_against_an_earlier_merge_base_does_not_count_for_the_current_diff() {
-        let review = review(A, MB2, true);
+        let review = review(A, MB2);
         let runs = [run(RunOutcome::Succeeded, A, MB)];
         assert_eq!(
             derive_phase(&review, &runs, &[], None),
@@ -588,7 +629,7 @@ mod phase_tests {
 
     #[test]
     fn a_success_at_the_current_head_and_diff_is_reviewed() {
-        let review = review(B, MB, true);
+        let review = review(B, MB);
         let runs = [
             run(RunOutcome::Failed, A, MB),
             run(RunOutcome::Succeeded, B, MB),

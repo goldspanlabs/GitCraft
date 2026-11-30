@@ -158,7 +158,10 @@ fn an_id_that_could_leave_the_folder_is_refused_everywhere() {
     ] {
         assert!(store.read_review(bad).is_err(), "{bad}");
         assert!(store.delete_review(bad).is_err(), "{bad}");
-        assert!(store.set_ready(bad, true).is_err(), "{bad}");
+        assert!(
+            store.set_review_state(bad, ReviewState::Active).is_err(),
+            "{bad}"
+        );
     }
 }
 
@@ -236,7 +239,9 @@ fn the_list_is_newest_first() {
     std::thread::sleep(std::time::Duration::from_millis(5));
     let second = make(&store);
     std::thread::sleep(std::time::Duration::from_millis(5));
-    store.set_ready(&first.id, true).unwrap();
+    store
+        .set_review_state(&first.id, ReviewState::Active)
+        .unwrap();
     let ids: Vec<_> = store
         .list_reviews()
         .unwrap()
@@ -259,7 +264,9 @@ fn settings_changes_never_touch_the_branch_or_base() {
     store
         .set_review_state(&review.id, ReviewState::Archived)
         .unwrap();
-    store.set_ready(&review.id, true).unwrap();
+    store
+        .set_review_state(&review.id, ReviewState::Active)
+        .unwrap();
 
     let after = store.read_review(&review.id).unwrap().review;
     assert_eq!(after.settings.agent.adapter, "codex");
@@ -384,7 +391,9 @@ fn a_review_from_a_newer_version_is_listed_left_alone_and_cannot_be_changed() {
         })
     );
     assert!(store.read_review(&review.id).is_err());
-    assert!(store.set_ready(&review.id, true).is_err());
+    assert!(store
+        .set_review_state(&review.id, ReviewState::Active)
+        .is_err());
     assert!(
         store.delete_review(&review.id).is_ok(),
         "deleting is still the user's choice"
@@ -393,7 +402,7 @@ fn a_review_from_a_newer_version_is_listed_left_alone_and_cannot_be_changed() {
     // Rebuild to check the bytes were untouched by the refused calls.
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, &newer).unwrap();
-    let _ = store.set_ready(&review.id, true);
+    let _ = store.set_review_state(&review.id, ReviewState::Active);
     let _ = store.list_reviews();
     assert_eq!(fs::read(&path).unwrap(), newer);
 }
@@ -633,7 +642,7 @@ fn quarantining_without_the_lock_waits_for_a_writer_and_does_not_deadlock_one_th
     let id = review.id.clone();
     let writer = {
         let store = Arc::clone(&store);
-        std::thread::spawn(move || store.set_ready(&id, true))
+        std::thread::spawn(move || store.set_review_state(&id, ReviewState::Active))
     };
     writer.join().unwrap().unwrap();
     let reader = {
@@ -1880,4 +1889,44 @@ fn a_follow_up_run_cannot_be_applied_as_a_review() {
         .apply_review_result(&review.id, finished(run), parsed(vec![], 1), &[])
         .is_err());
     assert!(store.read_review(&review.id).unwrap().comments.is_empty());
+}
+
+// ----- finishing a review -----
+
+#[test]
+fn the_decision_sets_the_phase_until_the_next_review() {
+    let (_d, store) = store();
+    let review = make(&store);
+    assert!(store
+        .finish_review(&review.id, Decision::Approve, "")
+        .is_err());
+    store
+        .record_run(
+            &review.id,
+            run(RunKind::Review, RunOutcome::Succeeded, HEAD),
+        )
+        .unwrap();
+    mine(&store, &review);
+    let phase = || store.read_review(&review.id).unwrap().phase;
+    let finish =
+        |decision, summary: &str| store.finish_review(&review.id, decision, summary).unwrap();
+    assert_eq!(phase(), ReviewPhase::ToTriage);
+    finish(Decision::Approve, "ok"); // open comments are allowed
+    assert_eq!(phase(), ReviewPhase::Ready);
+    finish(Decision::RequestChanges, "");
+    assert_eq!(phase(), ReviewPhase::ChangesRequested);
+    finish(Decision::Comment, "");
+    assert_eq!(phase(), ReviewPhase::ToTriage);
+    finish(Decision::Approve, "");
+    store
+        .record_run(
+            &review.id,
+            run(RunKind::Review, RunOutcome::Succeeded, NEW_HEAD),
+        )
+        .unwrap();
+    assert_eq!(phase(), ReviewPhase::ToTriage);
+    assert_eq!(
+        store.read_review(&review.id).unwrap().review.finished.len(),
+        4
+    );
 }

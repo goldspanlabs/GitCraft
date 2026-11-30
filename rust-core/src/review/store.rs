@@ -433,7 +433,7 @@ impl ReviewStore {
             updated_at_ms: now,
             last_reviewed_at_ms: None,
             state: ReviewState::Active,
-            marked_ready: false,
+            finished: Vec::new(),
             settings: new.settings,
             intent: None,
             snapshots: vec![SnapshotKey {
@@ -573,10 +573,27 @@ impl ReviewStore {
         })
     }
 
-    pub fn set_ready(&self, id: &str, ready: bool) -> Result<(), GitCraftError> {
-        self.mutate(id, |_, _, review| {
-            review.marked_ready = ready;
-            Ok(())
+    /// Finishes the current review with the user's decision. Open comments do not prevent
+    /// approving.
+    pub fn finish_review(
+        &self,
+        id: &str,
+        decision: Decision,
+        summary: &str,
+    ) -> Result<FinishedReview, GitCraftError> {
+        check_text("summary", summary, MAX_TEXT_BYTES)?;
+        self.mutate(id, |store, dir, review| {
+            let runs: Vec<ReviewRun> = store.read_list(dir, "runs.json")?;
+            let latest = latest_review(&runs)
+                .ok_or_else(|| GitCraftError::message("There is no review to finish yet."))?;
+            let finished = FinishedReview {
+                run_id: latest.id.clone(),
+                decision,
+                summary: summary.trim().to_owned(),
+                finished_at_ms: now_ms(),
+            };
+            review.finished.push(finished.clone());
+            Ok(finished)
         })
     }
 
