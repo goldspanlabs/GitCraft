@@ -549,7 +549,7 @@ fn fit_commits(commits: Vec<ContextCommit>, total: u32) -> (Vec<ContextCommit>, 
 // Reading the repository
 
 impl RepoSession {
-    fn resolve_choice(&self, choice: &RefChoice) -> Result<String, GitCraftError> {
+    pub(crate) fn resolve_choice(&self, choice: &RefChoice) -> Result<String, GitCraftError> {
         compare::resolve(&self.path, &choice.full())
     }
 
@@ -670,6 +670,17 @@ impl RepoSession {
         }
         let head_oid = self.resolve_choice(branch)?;
         let base_oid = self.resolve_choice(base)?;
+        self.plan_commits(&head_oid, &base_oid)
+    }
+
+    /// `plan_review` for commits already resolved, so that everything about one run can be
+    /// worked out from the same two, whatever the branch does meanwhile.
+    pub fn plan_commits(
+        &self,
+        head_oid: &str,
+        base_oid: &str,
+    ) -> Result<ReviewPlan, GitCraftError> {
+        let (head_oid, base_oid) = (head_oid.to_owned(), base_oid.to_owned());
         let mut plan = ReviewPlan {
             head_oid: head_oid.clone(),
             base_oid: base_oid.clone(),
@@ -788,6 +799,15 @@ impl RepoSession {
         request: &ContextRequest,
     ) -> Result<ReviewContext, GitCraftError> {
         let plan = self.plan_review(&request.branch, &request.base)?;
+        self.build_review_context_for(request, &plan)
+    }
+
+    /// The bundle for the commits of `plan`.
+    pub fn build_review_context_for(
+        &self,
+        request: &ContextRequest,
+        plan: &ReviewPlan,
+    ) -> Result<ReviewContext, GitCraftError> {
         match plan.problem {
             Some(PlanProblem::UnrelatedHistory) => {
                 return Err(GitCraftError::message(
@@ -1009,9 +1029,9 @@ impl RepoSession {
         Ok(ReviewContext {
             branch: request.branch.clone(),
             base: request.base.clone(),
-            head_oid: plan.head_oid,
-            base_oid: plan.base_oid,
-            merge_base_oid: plan.merge_base_oid,
+            head_oid: plan.head_oid.clone(),
+            base_oid: plan.base_oid.clone(),
+            merge_base_oid: plan.merge_base_oid.clone(),
             commit_count: plan.commit_count,
             additions: plan.additions,
             deletions: plan.deletions,

@@ -8,7 +8,9 @@
 
 pub mod anchor;
 pub mod context;
+mod diff_snapshot;
 pub mod focus;
+pub mod lifecycle;
 pub mod markdown;
 pub mod model;
 pub mod parse;
