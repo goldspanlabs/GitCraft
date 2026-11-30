@@ -118,9 +118,9 @@ mod tests {
             rationale: String::new(),
             suggested_patch: None,
             confidence: None,
-            status: CommentStatus::Suggested,
-            edited_body: None,
-            dismissal_reason: None,
+            status: CommentStatus::Open,
+            resolved_by: None,
+            reopened_at_ms: None,
             created_at_ms: 0,
             updated_at_ms: 0,
         }

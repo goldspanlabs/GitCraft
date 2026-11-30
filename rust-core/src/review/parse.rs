@@ -85,9 +85,9 @@ impl ParsedFinding {
             rationale: self.rationale,
             suggested_patch: self.suggested_patch,
             confidence: self.confidence,
-            status: CommentStatus::Suggested,
-            edited_body: None,
-            dismissal_reason: None,
+            status: CommentStatus::Open,
+            resolved_by: None,
+            reopened_at_ms: None,
             created_at_ms: 0,
             updated_at_ms: 0,
         }
@@ -116,11 +116,10 @@ pub struct ParsedProposal {
     pub new_title: Option<String>,
     pub new_rationale: Option<String>,
     pub new_severity: Option<Severity>,
-    pub new_comment: Option<ParsedFinding>,
 }
 
 impl ParsedProposal {
-    pub fn into_proposal(self, run_id: &str, commit_oid: &str) -> Proposal {
+    pub fn into_proposal(self, run_id: &str) -> Proposal {
         Proposal {
             id: String::new(),
             review_id: String::new(),
@@ -130,7 +129,6 @@ impl ParsedProposal {
             new_title: self.new_title,
             new_rationale: self.new_rationale,
             new_severity: self.new_severity,
-            new_comment: self.new_comment.map(|f| f.into_comment(run_id, commit_oid)),
             state: ProposalState::Pending,
         }
     }
@@ -406,11 +404,7 @@ pub fn parse_review_result(text: &str, files: &ReviewedFiles, context_given: boo
 
 /// Reads the answer of a follow-up turn. `comments` are the review's current comments: a
 /// proposal may only name one of the agent's own, never one the user wrote.
-pub fn parse_follow_up_result(
-    text: &str,
-    files: &ReviewedFiles,
-    comments: &[Comment],
-) -> ParsedFollowUp {
+pub fn parse_follow_up_result(text: &str, comments: &[Comment]) -> ParsedFollowUp {
     let Some(object) = extract_object(text) else {
         // An agent that answers in plain words has still answered.
         return ParsedFollowUp {
@@ -430,7 +424,7 @@ pub fn parse_follow_up_result(
             Some(items) => {
                 dropped_items += items.len().saturating_sub(MAX_ITEMS_CONSIDERED) as u32;
                 for item in items.iter().take(MAX_ITEMS_CONSIDERED) {
-                    match parse_proposal(item, files, comments) {
+                    match parse_proposal(item, comments) {
                         Some(proposal) if proposals.len() < MAX_PROPOSALS => {
                             proposals.push(proposal)
                         }
@@ -449,11 +443,7 @@ pub fn parse_follow_up_result(
     }
 }
 
-fn parse_proposal(
-    item: &Value,
-    files: &ReviewedFiles,
-    comments: &[Comment],
-) -> Option<ParsedProposal> {
+fn parse_proposal(item: &Value, comments: &[Comment]) -> Option<ParsedProposal> {
     let item = item.as_object()?;
     let kind = match string_field(item, "kind")?
         .trim()
@@ -461,21 +451,9 @@ fn parse_proposal(
         .as_str()
     {
         "revise" => ProposalKind::Revise,
-        "add" => ProposalKind::Add,
         "withdraw" => ProposalKind::Withdraw,
         _ => return None,
     };
-    if kind == ProposalKind::Add {
-        let new_comment = parse_finding(item.get("new_comment")?, files)?;
-        return Some(ParsedProposal {
-            kind,
-            target_comment_id: None,
-            new_title: None,
-            new_rationale: None,
-            new_severity: None,
-            new_comment: Some(new_comment),
-        });
-    }
     let target = string_field(item, "target_comment_id")?;
     let comment = comments.iter().find(|c| c.id == target)?;
     if comment.origin == CommentOrigin::Human {
@@ -488,7 +466,6 @@ fn parse_proposal(
             new_title: None,
             new_rationale: None,
             new_severity: None,
-            new_comment: None,
         });
     }
     let new_title = match string_field(item, "new_title") {
@@ -524,7 +501,6 @@ fn parse_proposal(
         new_title,
         new_rationale,
         new_severity,
-        new_comment: None,
     })
 }
 

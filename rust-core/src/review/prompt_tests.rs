@@ -60,12 +60,7 @@ fn ctx() -> ReviewContext {
     }
 }
 
-fn comment(
-    id: &str,
-    origin: CommentOrigin,
-    status: CommentStatus,
-    reason: Option<&str>,
-) -> Comment {
+fn comment(id: &str, origin: CommentOrigin, status: CommentStatus) -> Comment {
     Comment {
         id: id.into(),
         review_id: "r".into(),
@@ -82,8 +77,8 @@ fn comment(
         suggested_patch: None,
         confidence: None,
         status,
-        edited_body: None,
-        dismissal_reason: reason.map(str::to_owned),
+        resolved_by: None,
+        reopened_at_ms: None,
         created_at_ms: 0,
         updated_at_ms: 0,
     }
@@ -106,12 +101,9 @@ fn message(role: MessageRole, text: &str) -> Message {
 #[test]
 fn the_instruction_never_contains_a_word_from_the_repository_or_the_user() {
     let ctx = ctx();
-    let comments = [comment(
-        "c1",
-        CommentOrigin::Agent,
-        CommentStatus::Dismissed,
-        Some(HOSTILE),
-    )];
+    let mut hostile = comment("c1", CommentOrigin::Agent, CommentStatus::Resolved);
+    hostile.rationale = HOSTILE.into();
+    let comments = [hostile];
     let thread = [message(MessageRole::User, HOSTILE)];
     for prompt in [
         build_review_prompt(&ctx, ReviewDepth::Standard, &comments),
@@ -241,36 +233,29 @@ fn both_schemas_are_valid_json_and_say_what_the_parser_expects() {
 }
 
 #[test]
-fn dismissed_points_and_their_reasons_are_sent_so_they_are_not_raised_again() {
+fn resolved_points_are_sent_so_they_are_not_raised_again() {
     let comments = [
-        comment(
-            "c1",
-            CommentOrigin::Agent,
-            CommentStatus::Dismissed,
-            Some("This endpoint is public on purpose"),
-        ),
-        comment("c2", CommentOrigin::Agent, CommentStatus::Dismissed, None),
-        comment("c3", CommentOrigin::Agent, CommentStatus::Accepted, None),
+        comment("c1", CommentOrigin::Agent, CommentStatus::Resolved),
+        comment("c3", CommentOrigin::Agent, CommentStatus::Open),
     ];
     let prompt = build_review_prompt(&ctx(), ReviewDepth::Standard, &comments);
-    assert!(prompt.stdin.contains("kind=dismissed"));
-    assert!(prompt.stdin.contains(
-        "src/a.rs:3-4: Title of c1 (dismissed because: This endpoint is public on purpose)"
-    ));
-    assert!(prompt.stdin.contains("Title of c2 (dismissed)"));
+    assert!(prompt.stdin.contains("kind=resolved"));
+    assert!(prompt
+        .stdin
+        .contains("src/a.rs:3-4: Title of c1 (resolved)"));
     assert!(
         !prompt.stdin.contains("Title of c3"),
-        "an accepted comment is not a dismissal"
+        "an open comment is not resolved"
     );
     let none = build_review_prompt(&ctx(), ReviewDepth::Standard, &[]);
-    assert!(!none.stdin.contains("kind=dismissed"));
+    assert!(!none.stdin.contains("kind=resolved"));
 }
 
 #[test]
 fn a_follow_up_replays_the_diff_the_comments_the_thread_and_the_new_message_in_order() {
     let comments = [
-        comment("c1", CommentOrigin::Agent, CommentStatus::Suggested, None),
-        comment("mine", CommentOrigin::Human, CommentStatus::Accepted, None),
+        comment("c1", CommentOrigin::Agent, CommentStatus::Open),
+        comment("mine", CommentOrigin::Human, CommentStatus::Open),
     ];
     let thread = [
         message(MessageRole::User, "Is this intentional?"),
@@ -304,7 +289,7 @@ fn a_follow_up_replays_the_diff_the_comments_the_thread_and_the_new_message_in_o
             "message"
         ]
     );
-    assert!(prompt.stdin.contains("id=c1 status=suggested"));
+    assert!(prompt.stdin.contains("id=c1 status=open"));
     assert!(prompt
         .stdin
         .contains("author=written by the person, cannot be changed"));
@@ -333,11 +318,10 @@ fn what_the_preview_counts_is_what_the_prompt_carries() {
 
 #[test]
 fn a_follow_up_carries_the_substance_of_each_comment_not_just_its_title() {
-    let mut full = comment("c1", CommentOrigin::Agent, CommentStatus::Suggested, None);
+    let mut full = comment("c1", CommentOrigin::Agent, CommentStatus::Open);
     full.rationale = "The token is compared with ==.\nThat leaks timing.".into();
-    full.edited_body = Some("My wording: use constant time.".into());
     full.suggested_patch = Some("-a == b\n+ct_eq(a, b)\n".into());
-    let bare = comment("c2", CommentOrigin::Agent, CommentStatus::Accepted, None);
+    let bare = comment("c2", CommentOrigin::Agent, CommentStatus::Open);
     let prompt = build_follow_up_prompt(
         &ctx(),
         ReviewDepth::Standard,
@@ -348,7 +332,6 @@ fn a_follow_up_carries_the_substance_of_each_comment_not_just_its_title() {
     for needle in [
         "title: Title of c1",
         "explanation:\n        The token is compared with ==.\n        That leaks timing.\n",
-        "the reviewer's own wording:\n        My wording: use constant time.\n",
         "suggested change:\n        -a == b\n        +ct_eq(a, b)\n",
         "category=c ",
     ] {

@@ -202,13 +202,20 @@ pub enum Severity {
     High,
 }
 
-/// Phase 2 uses these three. Phase 5 adds posted, resolved, fixed and stale.
+/// A comment is open until someone resolves it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CommentStatus {
-    Suggested,
-    Accepted,
-    Dismissed,
+    Open,
+    Resolved,
+}
+
+/// Who resolved a comment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Resolver {
+    User,
+    Agent,
 }
 
 /// A finding, or a comment the user wrote.
@@ -232,22 +239,21 @@ pub struct Comment {
     pub suggested_patch: Option<String>,
     pub confidence: Option<f32>,
     pub status: CommentStatus,
-    /// The user's wording, kept next to the agent's original.
-    pub edited_body: Option<String>,
-    /// Sent back to the agent as steering.
-    pub dismissal_reason: Option<String>,
+    /// Set only while the comment is resolved.
+    pub resolved_by: Option<Resolver>,
+    /// When the user last reopened it. A review run that started before this must not resolve
+    /// it.
+    pub reopened_at_ms: Option<u64>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
 
-/// What the user can change on a comment. `None` leaves a field alone.
+/// What the user can change on a comment they wrote. `None` leaves a field alone.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CommentPatch {
     pub title: Option<String>,
     pub rationale: Option<String>,
     pub severity: Option<Severity>,
-    /// `Some(None)` clears the edited wording.
-    pub edited_body: Option<Option<String>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -304,7 +310,6 @@ pub struct Message {
 #[serde(rename_all = "snake_case")]
 pub enum ProposalKind {
     Revise,
-    Add,
     Withdraw,
 }
 
@@ -327,7 +332,6 @@ pub struct Proposal {
     pub new_title: Option<String>,
     pub new_rationale: Option<String>,
     pub new_severity: Option<Severity>,
-    pub new_comment: Option<Comment>,
     pub state: ProposalState,
 }
 
@@ -397,7 +401,7 @@ pub enum ReviewProblem {
 pub fn derive_phase(
     review: &Review,
     runs: &[ReviewRun],
-    comments: &[Comment],
+    _comments: &[Comment],
     current_head: Option<&str>,
 ) -> ReviewPhase {
     if runs.iter().any(|run| run.state.is_active()) {
@@ -417,23 +421,7 @@ pub fn derive_phase(
     if !reviewed || head_moved {
         return ReviewPhase::NeedsReview;
     }
-    if comments
-        .iter()
-        .any(|comment| comment.status == CommentStatus::Suggested)
-    {
-        return ReviewPhase::ToTriage;
-    }
-    if comments
-        .iter()
-        .any(|comment| comment.status == CommentStatus::Accepted)
-    {
-        return ReviewPhase::ChangesRequested;
-    }
-    if review.marked_ready {
-        ReviewPhase::Ready
-    } else {
-        ReviewPhase::ToTriage
-    }
+    ReviewPhase::ToTriage
 }
 
 #[cfg(test)]
@@ -540,6 +528,9 @@ mod phase_tests {
             run(RunOutcome::Failed, A, MB),
             run(RunOutcome::Succeeded, B, MB),
         ];
-        assert_eq!(derive_phase(&review, &runs, &[], None), ReviewPhase::Ready);
+        assert_eq!(
+            derive_phase(&review, &runs, &[], None),
+            ReviewPhase::ToTriage
+        );
     }
 }

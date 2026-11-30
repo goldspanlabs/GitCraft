@@ -123,29 +123,23 @@ fn focus_lines(ctx: &ReviewContext) -> String {
     out
 }
 
-/// The points the reviewer already dismissed, with their reasons, so the agent does not raise
-/// them again. A dismissal reason is the user's own words, so it is data.
-fn dismissed_block(comments: &[Comment]) -> Option<DataBlock> {
+/// The points already resolved, so the agent does not raise them again.
+fn resolved_block(comments: &[Comment]) -> Option<DataBlock> {
     let lines: Vec<String> = comments
         .iter()
-        .filter(|c| c.status == CommentStatus::Dismissed)
+        .filter(|c| c.status == CommentStatus::Resolved)
         .map(|c| {
             let place = if c.line_start == 0 {
                 c.path.clone()
             } else {
                 format!("{}:{}-{}", c.path, c.line_start, c.line_end)
             };
-            match &c.dismissal_reason {
-                Some(reason) => format!("- {place}: {} (dismissed because: {reason})\n", c.title),
-                None => format!("- {place}: {} (dismissed)\n", c.title),
-            }
+            format!("- {place}: {} (resolved)\n", c.title)
         })
         .collect();
     (!lines.is_empty()).then(|| DataBlock {
-        kind: "dismissed",
-        label:
-            "Points the reviewer already dismissed. Do not raise them again without new evidence."
-                .into(),
+        kind: "resolved",
+        label: "Points already resolved. Do not raise them again without new evidence.".into(),
         text: lines.concat(),
     })
 }
@@ -163,7 +157,7 @@ pub fn build_review_prompt(
     );
     instruction = instruction.replace("\n\n\n", "\n\n");
     let mut blocks = ctx.data_blocks();
-    blocks.extend(dismissed_block(comments));
+    blocks.extend(resolved_block(comments));
     let (stdin, delimiter) = render_data(&blocks);
     ReviewPrompt {
         instruction,
@@ -176,9 +170,8 @@ fn comments_block(comments: &[Comment]) -> DataBlock {
     let mut text = String::new();
     for c in comments {
         let status = match c.status {
-            CommentStatus::Suggested => "suggested",
-            CommentStatus::Accepted => "accepted",
-            CommentStatus::Dismissed => "dismissed",
+            CommentStatus::Open => "open",
+            CommentStatus::Resolved => "resolved",
         };
         let author = match c.origin {
             CommentOrigin::Agent => "reviewer agent",
@@ -200,12 +193,6 @@ fn comments_block(comments: &[Comment]) -> DataBlock {
         // is a fresh session, and none of this can be worked out from the diff.
         if !c.rationale.trim().is_empty() {
             text.push_str(&format!("    explanation:\n{}", indented(&c.rationale)));
-        }
-        if let Some(wording) = c.edited_body.as_deref().filter(|w| !w.trim().is_empty()) {
-            text.push_str(&format!(
-                "    the reviewer's own wording:\n{}",
-                indented(wording)
-            ));
         }
         if let Some(patch) = c
             .suggested_patch
@@ -280,13 +267,13 @@ pub fn build_follow_up_prompt(
     new_message: &Message,
 ) -> ReviewPrompt {
     let instruction = format!(
-        "{RULES}\n\n{}\n{}\nThe reviewer has sent a new message, in the last data block. Answer it. You may also propose changes to your own comments: \"revise\" (a new title, explanation, or severity), \"add\" (a new comment), or \"withdraw\". The reviewer accepts or rejects each proposal. You cannot change a comment the person wrote. Do not repeat points the reviewer dismissed.\n\nReply with only a JSON object that follows this schema, and nothing else:\n{FOLLOW_UP_SCHEMA}\n",
+        "{RULES}\n\n{}\n{}\nThe reviewer has sent a new message, in the last data block. Answer it. You may also propose changes to your own comments: \"revise\" (a new title, explanation, or severity), \"add\" (a new comment), or \"withdraw\". The reviewer accepts or rejects each proposal. You cannot change a comment the person wrote. Do not repeat points already resolved.\n\nReply with only a JSON object that follows this schema, and nothing else:\n{FOLLOW_UP_SCHEMA}\n",
         depth_text(depth),
         focus_lines(ctx),
     );
     let mut blocks = ctx.data_blocks();
     blocks.push(comments_block(comments));
-    blocks.extend(dismissed_block(comments));
+    blocks.extend(resolved_block(comments));
     blocks.push(thread_block(thread));
     blocks.push(DataBlock {
         kind: "message",

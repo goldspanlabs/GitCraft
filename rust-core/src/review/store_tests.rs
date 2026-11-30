@@ -104,9 +104,9 @@ fn comment(origin: CommentOrigin, run_id: Option<&str>) -> Comment {
         rationale: "Use a constant-time comparison.".into(),
         suggested_patch: None,
         confidence: Some(0.8),
-        status: CommentStatus::Suggested,
-        edited_body: None,
-        dismissal_reason: None,
+        status: CommentStatus::Open,
+        resolved_by: None,
+        reopened_at_ms: None,
         created_at_ms: 0,
         updated_at_ms: 0,
     }
@@ -690,7 +690,6 @@ fn proposal(run_id: &str, kind: ProposalKind, target: Option<&str>, title: &str)
         new_title: (kind == ProposalKind::Revise).then(|| title.to_owned()),
         new_rationale: None,
         new_severity: None,
-        new_comment: None,
         state: ProposalState::Pending,
     }
 }
@@ -706,40 +705,7 @@ fn lose_last_conversation_line(dir: &tempfile::TempDir, review_id: &str) {
 }
 
 #[test]
-fn an_added_comment_is_not_made_twice_when_acceptance_is_retried_after_a_crash() {
-    let (dir, store) = store();
-    let (review, run, comment) = review_with_agent_comment(&store);
-    let mut add = proposal(&run.id, ProposalKind::Add, None, "");
-    add.new_comment = Some(Comment {
-        title: "A new point".into(),
-        ..comment.clone()
-    });
-    let add = store.append_proposal(&review.id, add).unwrap();
-
-    store.resolve_proposal(&review.id, &add.id, true).unwrap();
-    lose_last_conversation_line(&dir, &review.id);
-    let detail = store.read_review(&review.id).unwrap();
-    assert_eq!(detail.comments.len(), 2, "the change was saved");
-    assert_eq!(
-        detail.conversation.proposals[0].state,
-        ProposalState::Pending
-    );
-
-    // Rejecting now would leave the change behind, so it is refused.
-    assert!(store.resolve_proposal(&review.id, &add.id, false).is_err());
-    // Accepting again finishes the job and adds nothing.
-    store.resolve_proposal(&review.id, &add.id, true).unwrap();
-    let detail = store.read_review(&review.id).unwrap();
-    assert_eq!(detail.comments.len(), 2);
-    assert_eq!(
-        detail.conversation.proposals[0].state,
-        ProposalState::Accepted
-    );
-    assert!(detail.comments.iter().any(|c| c.id == add.id));
-}
-
-#[test]
-fn a_revision_is_not_applied_again_over_the_users_later_edit() {
+fn a_revision_is_not_applied_again_over_a_later_change() {
     let (dir, store) = store();
     let (review, run, comment) = review_with_agent_comment(&store);
     let revise = store
@@ -757,22 +723,25 @@ fn a_revision_is_not_applied_again_over_the_users_later_edit() {
         .resolve_proposal(&review.id, &revise.id, true)
         .unwrap();
     lose_last_conversation_line(&dir, &review.id);
-    // The user then edits the title, and later accepts again to clear the pending proposal.
-    store
-        .update_comment(
+    // The user then accepts a later revision, and only after that accepts the first again
+    // to clear the pending proposal.
+    let later = store
+        .append_proposal(
             &review.id,
-            &comment.id,
-            CommentPatch {
-                title: Some("My own title".into()),
-                ..Default::default()
-            },
+            proposal(
+                &run.id,
+                ProposalKind::Revise,
+                Some(&comment.id),
+                "Later title",
+            ),
         )
         .unwrap();
+    store.resolve_proposal(&review.id, &later.id, true).unwrap();
     store
         .resolve_proposal(&review.id, &revise.id, true)
         .unwrap();
     let detail = store.read_review(&review.id).unwrap();
-    assert_eq!(detail.comments[0].title, "My own title");
+    assert_eq!(detail.comments[0].title, "Later title");
     assert_eq!(
         detail.conversation.proposals[0].state,
         ProposalState::Accepted
@@ -795,7 +764,7 @@ fn the_record_of_applied_proposals_survives_other_comment_changes() {
     // Ordinary writes to the same file must keep the record.
     store.add_comment(&review.id, comment_for(&run.id)).unwrap();
     store
-        .set_comment_status(&review.id, &comment.id, CommentStatus::Accepted, None)
+        .set_comment_status(&review.id, &comment.id, CommentStatus::Open)
         .unwrap();
     lose_last_conversation_line(&dir, &review.id);
     // Still marked as applied: rejecting is refused, and accepting does not withdraw it again.
@@ -809,7 +778,7 @@ fn the_record_of_applied_proposals_survives_other_comment_changes() {
     let kept = detail.comments.iter().find(|c| c.id == comment.id).unwrap();
     assert_eq!(
         kept.status,
-        CommentStatus::Accepted,
+        CommentStatus::Open,
         "not withdrawn a second time"
     );
 }
@@ -885,81 +854,11 @@ fn comments_that_point_outside_the_repository_or_make_no_sense_are_refused() {
 }
 
 #[test]
-fn accept_dismiss_with_a_reason_edit_and_undo_by_returning_to_suggested() {
+fn a_comment_that_does_not_exist_cannot_be_resolved() {
     let (_dir, store) = store();
-    let (review, _run, comment) = review_with_agent_comment(&store);
-
-    let accepted = store
-        .set_comment_status(
-            &review.id,
-            &comment.id,
-            CommentStatus::Accepted,
-            Some("ignored".into()),
-        )
-        .unwrap();
-    assert_eq!(
-        accepted.dismissal_reason, None,
-        "a reason is kept only for a dismissal"
-    );
-    assert_eq!(
-        store.read_review(&review.id).unwrap().phase,
-        ReviewPhase::ChangesRequested
-    );
-
-    let dismissed = store
-        .set_comment_status(
-            &review.id,
-            &comment.id,
-            CommentStatus::Dismissed,
-            Some("This endpoint is public on purpose".into()),
-        )
-        .unwrap();
-    assert_eq!(
-        dismissed.dismissal_reason.as_deref(),
-        Some("This endpoint is public on purpose")
-    );
-    let blank = store
-        .set_comment_status(
-            &review.id,
-            &comment.id,
-            CommentStatus::Dismissed,
-            Some("  ".into()),
-        )
-        .unwrap();
-    assert_eq!(blank.dismissal_reason, None);
-
-    let edited = store
-        .update_comment(
-            &review.id,
-            &comment.id,
-            CommentPatch {
-                edited_body: Some(Some("My wording".into())),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(edited.edited_body.as_deref(), Some("My wording"));
-    assert_eq!(
-        edited.rationale, comment.rationale,
-        "the agent's original is kept"
-    );
-    let cleared = store
-        .update_comment(
-            &review.id,
-            &comment.id,
-            CommentPatch {
-                edited_body: Some(None),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(cleared.edited_body, None);
-
-    store
-        .set_comment_status(&review.id, &comment.id, CommentStatus::Suggested, None)
-        .unwrap();
+    let review = make(&store);
     assert!(store
-        .set_comment_status(&review.id, &"f".repeat(32), CommentStatus::Accepted, None)
+        .set_comment_status(&review.id, &"f".repeat(32), CommentStatus::Resolved)
         .is_err());
 }
 
@@ -980,27 +879,6 @@ fn only_a_comment_you_wrote_can_be_removed() {
         .map(|c| c.id)
         .collect();
     assert_eq!(ids, vec![agent.id]);
-}
-
-#[test]
-fn the_ready_mark_only_counts_when_nothing_is_accepted() {
-    let (_dir, store) = store();
-    let (review, _run, comment) = review_with_agent_comment(&store);
-    store
-        .set_comment_status(&review.id, &comment.id, CommentStatus::Dismissed, None)
-        .unwrap();
-    store.set_ready(&review.id, true).unwrap();
-    assert_eq!(
-        store.read_review(&review.id).unwrap().phase,
-        ReviewPhase::Ready
-    );
-    store
-        .set_comment_status(&review.id, &comment.id, CommentStatus::Accepted, None)
-        .unwrap();
-    assert_eq!(
-        store.read_review(&review.id).unwrap().phase,
-        ReviewPhase::ChangesRequested
-    );
 }
 
 #[test]
@@ -1053,13 +931,16 @@ fn standing_instructions_can_be_added_and_removed() {
 fn messages_are_kept_in_order_and_a_queued_one_can_be_delivered() {
     let (_dir, store) = store();
     let review = make(&store);
-    let mut queued = message("Check the migration");
+    let on = thread(&store, &review.id);
+    let mut queued = message_on(&on, "Check the migration");
     queued.state = MessageState::Queued;
     let queued = store.append_message(&review.id, queued).unwrap();
     store
-        .append_message(&review.id, message("And the cache"))
+        .append_message(&review.id, message_on(&on, "And the cache"))
         .unwrap();
-    assert!(store.append_message(&review.id, message("   ")).is_err());
+    assert!(store
+        .append_message(&review.id, message_on(&on, "   "))
+        .is_err());
     store
         .mark_message_delivered(&review.id, &queued.id)
         .unwrap();
@@ -1083,7 +964,10 @@ fn messages_are_kept_in_order_and_a_queued_one_can_be_delivered() {
 fn a_line_cut_short_by_a_crash_is_dropped_and_counted_and_the_next_entry_survives() {
     let (dir, store) = store();
     let review = make(&store);
-    store.append_message(&review.id, message("first")).unwrap();
+    let on = thread(&store, &review.id);
+    store
+        .append_message(&review.id, message_on(&on, "first"))
+        .unwrap();
     let path = review_dir(&dir, &review.id).join("conversation.jsonl");
     let mut file = OpenOptions::new().append(true).open(&path).unwrap();
     file.write_all(br#"{"entry":"message","id":"ab"#).unwrap(); // no newline: torn
@@ -1094,7 +978,7 @@ fn a_line_cut_short_by_a_crash_is_dropped_and_counted_and_the_next_entry_survive
     assert_eq!(torn.dropped_lines, 1);
 
     store
-        .append_message(&review.id, message("after the crash"))
+        .append_message(&review.id, message_on(&on, "after the crash"))
         .unwrap();
     let after = store.read_review(&review.id).unwrap().conversation;
     let texts: Vec<_> = after.messages.iter().map(|m| m.text.as_str()).collect();
@@ -1120,7 +1004,6 @@ fn a_proposal_changes_a_comment_only_when_the_user_accepts_it() {
                 new_title: Some("Revised title".into()),
                 new_rationale: None,
                 new_severity: Some(Severity::Low),
-                new_comment: None,
                 state: ProposalState::Accepted, // ignored: the store always starts it pending
             },
         )
@@ -1165,7 +1048,6 @@ fn a_rejected_proposal_changes_nothing() {
                 new_title: None,
                 new_rationale: None,
                 new_severity: None,
-                new_comment: None,
                 state: ProposalState::Pending,
             },
         )
@@ -1174,7 +1056,7 @@ fn a_rejected_proposal_changes_nothing() {
         .resolve_proposal(&review.id, &proposal.id, false)
         .unwrap();
     let after = store.read_review(&review.id).unwrap();
-    assert_eq!(after.comments[0].status, CommentStatus::Suggested);
+    assert_eq!(after.comments[0].status, CommentStatus::Open);
     assert_eq!(
         after.conversation.proposals[0].state,
         ProposalState::Rejected
@@ -1182,57 +1064,23 @@ fn a_rejected_proposal_changes_nothing() {
 }
 
 #[test]
-fn accepting_add_and_withdraw_proposals() {
+fn accepting_a_withdrawal_resolves_the_comment_for_the_reviewer() {
     let (_dir, store) = store();
     let (review, run, comment) = review_with_agent_comment(&store);
-    let mut added = comment.clone();
-    added.title = "Missing test".into();
-    added.status = CommentStatus::Accepted; // the store must reset this to suggested
-    let add = store
-        .append_proposal(
-            &review.id,
-            Proposal {
-                id: String::new(),
-                review_id: String::new(),
-                run_id: run.id.clone(),
-                kind: ProposalKind::Add,
-                target_comment_id: None,
-                new_title: None,
-                new_rationale: None,
-                new_severity: None,
-                new_comment: Some(added),
-                state: ProposalState::Pending,
-            },
-        )
-        .unwrap();
     let withdraw = store
         .append_proposal(
             &review.id,
-            Proposal {
-                id: String::new(),
-                review_id: String::new(),
-                run_id: run.id.clone(),
-                kind: ProposalKind::Withdraw,
-                target_comment_id: Some(comment.id.clone()),
-                new_title: None,
-                new_rationale: None,
-                new_severity: None,
-                new_comment: None,
-                state: ProposalState::Pending,
-            },
+            proposal(&run.id, ProposalKind::Withdraw, Some(&comment.id), ""),
         )
         .unwrap();
-    store.resolve_proposal(&review.id, &add.id, true).unwrap();
     store
         .resolve_proposal(&review.id, &withdraw.id, true)
         .unwrap();
-    let comments = store.read_review(&review.id).unwrap().comments;
-    assert_eq!(comments.len(), 2);
-    let new = comments.iter().find(|c| c.title == "Missing test").unwrap();
-    assert_eq!(new.status, CommentStatus::Suggested);
-    assert_eq!(new.run_id.as_deref(), Some(run.id.as_str()));
-    let old = comments.iter().find(|c| c.id == comment.id).unwrap();
-    assert_eq!(old.status, CommentStatus::Dismissed);
+    let old = &store.read_review(&review.id).unwrap().comments[0];
+    assert_eq!(
+        (old.status, old.resolved_by),
+        (CommentStatus::Resolved, Some(Resolver::Agent))
+    );
 }
 
 #[test]
@@ -1253,7 +1101,6 @@ fn the_reviewer_cannot_change_a_comment_the_user_wrote() {
             new_title: Some("x".into()),
             new_rationale: None,
             new_severity: None,
-            new_comment: None,
             state: ProposalState::Pending,
         },
     );
@@ -1270,11 +1117,7 @@ fn the_reviewer_cannot_change_a_comment_the_user_wrote() {
 fn a_proposal_that_names_no_target_or_no_content_is_refused() {
     let (_dir, store) = store();
     let (review, run, _) = review_with_agent_comment(&store);
-    for kind in [
-        ProposalKind::Revise,
-        ProposalKind::Withdraw,
-        ProposalKind::Add,
-    ] {
+    for kind in [ProposalKind::Revise, ProposalKind::Withdraw] {
         let result = store.append_proposal(
             &review.id,
             Proposal {
@@ -1286,7 +1129,6 @@ fn a_proposal_that_names_no_target_or_no_content_is_refused() {
                 new_title: None,
                 new_rationale: None,
                 new_severity: None,
-                new_comment: None,
                 state: ProposalState::Pending,
             },
         );
@@ -1319,8 +1161,9 @@ fn making_a_review_leaves_git_status_clean_and_stores_no_environment() {
 
     let store = ReviewStore::open(&repo.path().join(".git"));
     let review = make(&store);
+    let on = thread(&store, &review.id);
     store
-        .append_message(&review.id, message("a note with no secrets"))
+        .append_message(&review.id, message_on(&on, "a note with no secrets"))
         .unwrap();
     assert_eq!(git(&["status", "--porcelain", "--untracked-files=all"]), "");
 
@@ -1457,9 +1300,10 @@ fn a_review_file_of_the_wrong_shape_is_set_aside_by_the_list_and_by_a_read() {
 fn appending_to_a_long_conversation_does_not_misplace_the_line_break() {
     let (dir, store) = store();
     let review = make(&store);
+    let on = thread(&store, &review.id);
     for n in 0..200 {
         store
-            .append_message(&review.id, message(&format!("message {n}")))
+            .append_message(&review.id, message_on(&on, &format!("message {n}")))
             .unwrap();
     }
     let text = fs::read_to_string(review_dir(&dir, &review.id).join("conversation.jsonl")).unwrap();
@@ -1579,7 +1423,10 @@ fn conversation_path(dir: &tempfile::TempDir, id: &str) -> PathBuf {
 fn a_new_conversation_starts_with_its_version_and_reads_back_without_it_as_an_entry() {
     let (dir, store) = store();
     let review = make(&store);
-    store.append_message(&review.id, message("hello")).unwrap();
+    let on = thread(&store, &review.id);
+    store
+        .append_message(&review.id, message_on(&on, "hello"))
+        .unwrap();
     let text = fs::read_to_string(conversation_path(&dir, &review.id)).unwrap();
     let first = text.lines().next().unwrap();
     assert_eq!(
@@ -1598,7 +1445,10 @@ fn a_new_conversation_starts_with_its_version_and_reads_back_without_it_as_an_en
 fn a_conversation_from_a_newer_version_is_not_read_and_not_added_to() {
     let (dir, store) = store();
     let review = make(&store);
-    store.append_message(&review.id, message("before")).unwrap();
+    let on = thread(&store, &review.id);
+    store
+        .append_message(&review.id, message_on(&on, "before"))
+        .unwrap();
     let path = conversation_path(&dir, &review.id);
     let newer = format!(
         "{{\"conversation_schema_version\":{}}}\n{{\"entry\":\"a_kind_of_entry_this_version_does_not_know\"}}\n",
@@ -1607,7 +1457,9 @@ fn a_conversation_from_a_newer_version_is_not_read_and_not_added_to() {
     fs::write(&path, &newer).unwrap();
 
     assert!(store.read_review(&review.id).is_err());
-    assert!(store.append_message(&review.id, message("after")).is_err());
+    assert!(store
+        .append_message(&review.id, message_on(&on, "after"))
+        .is_err());
     assert!(store
         .mark_message_delivered(&review.id, &"a".repeat(32))
         .is_err());
@@ -1622,6 +1474,7 @@ fn a_conversation_from_a_newer_version_is_not_read_and_not_added_to() {
 fn a_conversation_from_before_there_was_a_header_still_reads_and_can_be_added_to() {
     let (dir, store) = store();
     let review = make(&store);
+    let on = thread(&store, &review.id);
     // The file an earlier build wrote: entries only, no header line.
     let entry = ConversationEntry::Message(Message {
         id: "d".repeat(32),
@@ -1645,7 +1498,7 @@ fn a_conversation_from_before_there_was_a_header_still_reads_and_can_be_added_to
         1
     );
     store
-        .append_message(&review.id, message("a new one"))
+        .append_message(&review.id, message_on(&on, "a new one"))
         .unwrap();
     let conversation = store.read_review(&review.id).unwrap().conversation;
     assert_eq!(conversation.messages.len(), 2);
@@ -1656,6 +1509,7 @@ fn a_conversation_from_before_there_was_a_header_still_reads_and_can_be_added_to
 fn a_first_message_that_mentions_the_header_key_is_an_ordinary_message() {
     let (dir, store) = store();
     let review = make(&store);
+    let on = thread(&store, &review.id);
     // A conversation from before there was a header, whose first message is about the key.
     let first = ConversationEntry::Message(Message {
         id: "e".repeat(32),
@@ -1677,7 +1531,7 @@ fn a_first_message_that_mentions_the_header_key_is_an_ordinary_message() {
     );
     assert_eq!(conversation.dropped_lines, 0);
     store
-        .append_message(&review.id, message("and a second"))
+        .append_message(&review.id, message_on(&on, "and a second"))
         .unwrap();
     assert_eq!(
         store
@@ -1713,6 +1567,88 @@ fn a_first_message_that_mentions_the_header_key_is_an_ordinary_message() {
         1
     );
     store
-        .append_message(&review.id, message("still allowed"))
+        .append_message(&review.id, message_on(&on, "still allowed"))
         .unwrap();
+}
+
+// ----- open and resolved, in threads -----
+
+#[test]
+fn resolving_and_reopening_records_who_and_when() {
+    let (_d, store) = store();
+    let review = make(&store);
+    let c = store
+        .add_comment(&review.id, comment(CommentOrigin::Human, None))
+        .unwrap();
+    let done = store
+        .set_comment_status(&review.id, &c.id, CommentStatus::Resolved)
+        .unwrap();
+    assert_eq!(
+        (done.status, done.resolved_by),
+        (CommentStatus::Resolved, Some(Resolver::User))
+    );
+    assert_eq!(done.reopened_at_ms, None);
+    let open = store
+        .set_comment_status(&review.id, &c.id, CommentStatus::Open)
+        .unwrap();
+    assert_eq!((open.status, open.resolved_by), (CommentStatus::Open, None));
+    assert!(open.reopened_at_ms.is_some());
+}
+
+#[test]
+fn only_your_own_comment_can_be_edited() {
+    let (_d, store) = store();
+    let (review, _run, theirs) = review_with_agent_comment(&store);
+    let patch = CommentPatch {
+        title: Some("New".into()),
+        ..Default::default()
+    };
+    assert!(store
+        .update_comment(&review.id, &theirs.id, patch.clone())
+        .is_err());
+    let mine = store
+        .add_comment(&review.id, comment(CommentOrigin::Human, None))
+        .unwrap();
+    assert_eq!(
+        store
+            .update_comment(&review.id, &mine.id, patch)
+            .unwrap()
+            .title,
+        "New"
+    );
+}
+
+#[test]
+fn a_message_belongs_to_a_comment_thread() {
+    let (_d, store) = store();
+    let review = make(&store);
+    assert!(store.append_message(&review.id, message("hello")).is_err());
+    let c = store
+        .add_comment(&review.id, comment(CommentOrigin::Human, None))
+        .unwrap();
+    assert!(store
+        .append_message(&review.id, message_on(&"0".repeat(32), "hello"))
+        .is_err());
+    store
+        .append_message(&review.id, message_on(&c.id, "hello"))
+        .unwrap();
+}
+
+/// A comment of the user's to hang messages on.
+fn thread(store: &ReviewStore, review_id: &str) -> String {
+    store
+        .add_comment(review_id, comment(CommentOrigin::Human, None))
+        .unwrap()
+        .id
+}
+
+fn message_on(comment_id: &str, text: &str) -> Message {
+    let mut message = message(text);
+    message.pointer = Some(Pointer {
+        comment_id: Some(comment_id.to_owned()),
+        path: None,
+        line_start: None,
+        line_end: None,
+    });
+    message
 }

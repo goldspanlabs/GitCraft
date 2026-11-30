@@ -1,8 +1,7 @@
 //! Copy as Markdown and Copy as prompt (section 12 of `docs/agent-phase2-spec.md`, "Endings").
 //!
 //! Both turn the comments the user chose into text for somewhere else: a pull request, a chat
-//! message, or the author's coding agent. The wording is the user's when they edited it, else
-//! the agent's. Comment text is untrusted, so it is quoted, and a code fence is always longer
+//! message, or the author's coding agent. Comment text is untrusted, so it is quoted, and a code fence is always longer
 //! than any run of backticks inside what it holds, so one comment cannot break the rest.
 
 use super::model::{Comment, CommentStatus, ReviewDetail};
@@ -10,11 +9,11 @@ use super::model::{Comment, CommentStatus, ReviewDetail};
 /// Which comments to include.
 #[derive(Clone, Copy, Debug)]
 pub enum Selection<'a> {
-    /// The accepted ones. The default for both endings.
-    Accepted,
+    /// The unresolved ones. The default for both endings.
+    Open,
     /// These, whatever their status.
     Ids(&'a [String]),
-    /// Every comment, dismissed ones included.
+    /// Every comment, resolved ones included.
     All,
 }
 
@@ -36,12 +35,12 @@ fn selected<'a>(detail: &'a ReviewDetail, selection: Selection<'_>) -> Chosen<'a
         .comments
         .iter()
         .filter(|c| match selection {
-            Selection::Accepted => {
-                let accepted = c.status == CommentStatus::Accepted;
-                if accepted && c.commit_oid != head {
+            Selection::Open => {
+                let open = c.status == CommentStatus::Open;
+                if open && c.commit_oid != head {
                     earlier_left_out += 1;
                 }
-                accepted && c.commit_oid == head
+                open && c.commit_oid == head
             }
             Selection::Ids(ids) => ids.contains(&c.id),
             Selection::All => true,
@@ -69,20 +68,11 @@ fn earlier_commit_note(comment: &Comment, head: &str) -> Option<String> {
 fn left_out_note(count: usize) -> Option<String> {
     (count > 0).then(|| {
         format!(
-            "{count} accepted comment{} made against earlier commits {} not included.",
+            "{count} open comment{} made against earlier commits {} not included.",
             if count == 1 { "" } else { "s" },
             if count == 1 { "is" } else { "are" }
         )
     })
-}
-
-/// The user's wording if they edited it, else the agent's explanation.
-fn wording(comment: &Comment) -> &str {
-    comment
-        .edited_body
-        .as_deref()
-        .filter(|b| !b.trim().is_empty())
-        .unwrap_or(&comment.rationale)
 }
 
 fn longest_backtick_run(text: &str) -> usize {
@@ -216,7 +206,7 @@ pub fn review_as_markdown(detail: &ReviewDetail, selection: Selection<'_>) -> St
         if let Some(note) = earlier_commit_note(comment, &review.head_oid) {
             out.push_str(&format!("_This comment was {note}._\n\n"));
         }
-        let body = wording(comment);
+        let body = comment.rationale.as_str();
         if !body.trim().is_empty() {
             out.push_str(&quoted(body));
             out.push('\n');
@@ -270,7 +260,7 @@ pub fn review_as_prompt(detail: &ReviewDetail, selection: Selection<'_>) -> Stri
         if let Some(note) = earlier_commit_note(comment, &review.head_oid) {
             out.push_str(&format!("{indent}(This comment was {note}.)\n"));
         }
-        let body = wording(comment);
+        let body = comment.rationale.as_str();
         if !body.trim().is_empty() {
             out.push_str(&format!("{indent}Problem:\n"));
             // Quoted, so a fence or a heading inside the explanation ends with the quote and

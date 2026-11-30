@@ -318,15 +318,15 @@ fn an_unreadable_intent_or_verdict_is_left_out() {
 }
 
 #[test]
-fn a_finding_becomes_a_suggested_agent_comment_for_the_store() {
+fn a_finding_becomes_an_open_agent_comment_for_the_store() {
     let parsed = review(vec![finding("src/a.rs", 3, 5, "high", "Missing check")]);
     let oid = "0123456789abcdef0123456789abcdef01234567";
     let comment = parsed.findings[0].clone().into_comment("run1", oid);
     assert_eq!(comment.origin, CommentOrigin::Agent);
-    assert_eq!(comment.status, CommentStatus::Suggested);
+    assert_eq!(comment.status, CommentStatus::Open);
     assert_eq!(comment.run_id.as_deref(), Some("run1"));
     assert_eq!(comment.commit_oid, oid);
-    assert!(comment.edited_body.is_none() && comment.dismissal_reason.is_none());
+    assert!(comment.resolved_by.is_none() && comment.reopened_at_ms.is_none());
 }
 
 // ----- follow-up turns -----
@@ -337,7 +337,7 @@ fn follow_up(proposals: Vec<serde_json::Value>) -> ParsedFollowUp {
         comment("c1", CommentOrigin::Agent),
         comment("mine", CommentOrigin::Human),
     ];
-    parse_follow_up_result(&text, &files(), &comments)
+    parse_follow_up_result(&text, &comments)
 }
 
 #[test]
@@ -345,17 +345,12 @@ fn a_follow_up_with_valid_proposals_of_each_kind() {
     let parsed = follow_up(vec![
         json!({"kind": "revise", "target_comment_id": "c1", "new_title": "Better title", "new_severity": "high"}),
         json!({"kind": "withdraw", "target_comment_id": "c1"}),
-        json!({"kind": "add", "new_comment": finding("src/a.rs", 2, 2, "low", "A new point")}),
     ]);
     assert_eq!(parsed.answer, "Fixed my note.");
-    assert_eq!(parsed.proposals.len(), 3);
+    assert_eq!(parsed.proposals.len(), 2);
     assert_eq!(parsed.dropped_items, 0);
     assert_eq!(parsed.proposals[0].new_severity, Some(Severity::High));
     assert_eq!(parsed.proposals[1].kind, ProposalKind::Withdraw);
-    assert_eq!(
-        parsed.proposals[2].new_comment.as_ref().unwrap().title,
-        "A new point"
-    );
 }
 
 #[test]
@@ -369,40 +364,32 @@ fn a_proposal_about_a_comment_the_user_wrote_or_one_that_does_not_exist_is_dropp
         json!({"kind": "revise", "target_comment_id": "c1", "new_severity": "dire"}),
         json!({"kind": "delete_everything", "target_comment_id": "c1"}),
         json!({"kind": "add"}),
-        json!({"kind": "add", "new_comment": finding("nope.rs", 1, 1, "low", "x")}),
         json!("junk"),
     ]);
     assert!(parsed.proposals.is_empty());
-    assert_eq!(parsed.dropped_items, 10);
+    assert_eq!(parsed.dropped_items, 9);
 }
 
 #[test]
 fn a_follow_up_answered_in_plain_words_is_still_an_answer() {
-    let parsed = parse_follow_up_result("It is intentional, so no change.\u{1b}[0m", &files(), &[]);
+    let parsed = parse_follow_up_result("It is intentional, so no change.\u{1b}[0m", &[]);
     assert_eq!(parsed.answer, "It is intentional, so no change.[0m");
     assert!(parsed.proposals.is_empty());
 }
 
 #[test]
-fn a_proposal_becomes_a_pending_store_proposal_and_an_added_comment_belongs_to_the_run() {
-    let parsed = follow_up(vec![
-        json!({"kind": "add", "new_comment": finding("src/a.rs", 2, 2, "low", "A new point")}),
-    ]);
-    let oid = "0123456789abcdef0123456789abcdef01234567";
-    let proposal = parsed.proposals[0].clone().into_proposal("run9", oid);
+fn a_proposal_becomes_a_pending_store_proposal() {
+    let parsed = follow_up(vec![json!({"kind": "withdraw", "target_comment_id": "c1"})]);
+    let proposal = parsed.proposals[0].clone().into_proposal("run9");
     assert_eq!(proposal.state, ProposalState::Pending);
     assert_eq!(proposal.run_id, "run9");
-    let added = proposal.new_comment.unwrap();
-    assert_eq!(added.run_id.as_deref(), Some("run9"));
-    assert_eq!(added.origin, CommentOrigin::Agent);
-    assert_eq!(added.status, CommentStatus::Suggested);
 }
 
 #[test]
 fn follow_up_proposals_are_capped_like_findings() {
     let many: Vec<_> = (0..(MAX_PROPOSALS + 12))
         .map(|n| {
-            json!({"kind": "add", "new_comment": finding("src/a.rs", 1 + n as u64 % 40, 1 + n as u64 % 40, "low", &format!("Point {n}"))})
+            json!({"kind": "revise", "target_comment_id": "c1", "new_title": format!("Point {n}")})
         })
         .collect();
     let parsed = follow_up(many);
@@ -424,13 +411,6 @@ fn a_finding_must_carry_a_string_rationale() {
     assert_eq!(parsed.findings.len(), 1);
     assert_eq!(parsed.findings[0].title, "empty rationale is fine");
     assert_eq!(parsed.dropped_items, 3);
-
-    // An added comment in a follow-up is held to the same rule.
-    let mut bad = finding("src/a.rs", 1, 1, "low", "x");
-    bad["rationale"] = json!(7);
-    let parsed = follow_up(vec![json!({"kind": "add", "new_comment": bad})]);
-    assert!(parsed.proposals.is_empty());
-    assert_eq!(parsed.dropped_items, 1);
 }
 
 #[test]

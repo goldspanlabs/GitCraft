@@ -53,8 +53,8 @@ fn comment(id: &str, path: &str, start: u32, end: u32, status: CommentStatus) ->
         suggested_patch: None,
         confidence: None,
         status,
-        edited_body: None,
-        dismissal_reason: None,
+        resolved_by: None,
+        reopened_at_ms: None,
         created_at_ms: 0,
         updated_at_ms: 0,
     }
@@ -106,16 +106,15 @@ fn inline_code_and_fences_are_longer_than_any_run_inside() {
 }
 
 #[test]
-fn the_markdown_groups_by_file_in_order_and_includes_only_accepted_comments_by_default() {
+fn the_markdown_groups_by_file_in_order_and_includes_only_open_comments_by_default() {
     let d = detail(vec![
-        comment("b", "src/z.rs", 10, 12, CommentStatus::Accepted),
-        comment("a2", "src/a.rs", 30, 30, CommentStatus::Accepted),
-        comment("a1", "src/a.rs", 3, 4, CommentStatus::Accepted),
-        comment("skip", "src/a.rs", 1, 1, CommentStatus::Dismissed),
-        comment("maybe", "src/a.rs", 2, 2, CommentStatus::Suggested),
-        comment("file", "src/z.rs", 0, 0, CommentStatus::Accepted),
+        comment("b", "src/z.rs", 10, 12, CommentStatus::Open),
+        comment("a2", "src/a.rs", 30, 30, CommentStatus::Open),
+        comment("a1", "src/a.rs", 3, 4, CommentStatus::Open),
+        comment("skip", "src/a.rs", 1, 1, CommentStatus::Resolved),
+        comment("file", "src/z.rs", 0, 0, CommentStatus::Open),
     ]);
-    let md = review_as_markdown(&d, Selection::Accepted);
+    let md = review_as_markdown(&d, Selection::Open);
     assert!(md.starts_with(
         "# Review of `feature-x` against `main`\n\nCommit `0123456` · 2023-11-14 · 4 comments\n"
     ));
@@ -129,32 +128,16 @@ fn the_markdown_groups_by_file_in_order_and_includes_only_accepted_comments_by_d
     assert!(
         md.contains("`src/a.rs:3-4`") && md.contains("`src/a.rs:30`") && md.contains("`src/z.rs`")
     );
-    assert!(!md.contains("Title skip") && !md.contains("Title maybe"));
+    assert!(!md.contains("Title skip"));
     assert!(md.contains("(High, security)"));
-}
-
-#[test]
-fn the_users_wording_is_used_when_there_is_one_and_the_original_is_not_lost() {
-    let mut edited = comment("e", "a.rs", 1, 1, CommentStatus::Accepted);
-    edited.edited_body = Some("My own words.".into());
-    let mut blank = comment("f", "a.rs", 2, 2, CommentStatus::Accepted);
-    blank.edited_body = Some("   ".into());
-    let md = review_as_markdown(&detail(vec![edited.clone(), blank]), Selection::Accepted);
-    assert!(md.contains("> My own words."));
-    assert!(!md.contains("Agent explanation e"));
-    assert!(
-        md.contains("> Agent explanation f."),
-        "a blank edit falls back to the original"
-    );
-    assert_eq!(edited.rationale, "Agent explanation e.");
 }
 
 #[test]
 fn selecting_by_id_or_all_includes_other_statuses() {
     let d = detail(vec![
-        comment("a", "a.rs", 1, 1, CommentStatus::Dismissed),
-        comment("b", "a.rs", 2, 2, CommentStatus::Accepted),
-        comment("c", "a.rs", 3, 3, CommentStatus::Suggested),
+        comment("a", "a.rs", 1, 1, CommentStatus::Resolved),
+        comment("b", "a.rs", 2, 2, CommentStatus::Open),
+        comment("c", "a.rs", 3, 3, CommentStatus::Open),
     ]);
     let ids = ["a".to_owned()];
     let one = review_as_markdown(&d, Selection::Ids(&ids));
@@ -165,20 +148,20 @@ fn selecting_by_id_or_all_includes_other_statuses() {
 
 #[test]
 fn nothing_selected_says_so_in_both_formats() {
-    let d = detail(vec![comment("a", "a.rs", 1, 1, CommentStatus::Suggested)]);
-    assert!(review_as_markdown(&d, Selection::Accepted).contains("_No comments selected._"));
-    assert!(review_as_prompt(&d, Selection::Accepted).contains("There are no comments to address."));
+    let d = detail(vec![comment("a", "a.rs", 1, 1, CommentStatus::Resolved)]);
+    assert!(review_as_markdown(&d, Selection::Open).contains("_No comments selected._"));
+    assert!(review_as_prompt(&d, Selection::Open).contains("There are no comments to address."));
     assert!(review_as_markdown(&d, Selection::Ids(&[])).contains("_No comments selected._"));
 }
 
 #[test]
 fn a_hostile_comment_cannot_break_the_comments_after_it() {
-    let mut hostile = comment("a", "a.rs", 1, 1, CommentStatus::Accepted);
+    let mut hostile = comment("a", "a.rs", 1, 1, CommentStatus::Open);
     hostile.title = "Title\n# Injected heading".into();
     hostile.rationale = "Text\n```\nopen fence that is never closed\n# not a heading\n".into();
     hostile.suggested_patch = Some("+code with ``` fence\n+and `````` more".into());
-    let next = comment("b", "a.rs", 5, 5, CommentStatus::Accepted);
-    let md = review_as_markdown(&detail(vec![hostile, next]), Selection::Accepted);
+    let next = comment("b", "a.rs", 5, 5, CommentStatus::Open);
+    let md = review_as_markdown(&detail(vec![hostile, next]), Selection::Open);
     // The title is one line, so it cannot start a heading of its own.
     assert!(md.contains("### Title # Injected heading ·"));
     assert!(!md.lines().any(|l| l == "# Injected heading"));
@@ -194,21 +177,15 @@ fn a_hostile_comment_cannot_break_the_comments_after_it() {
 #[test]
 fn a_path_with_backticks_is_quoted_safely() {
     let md = review_as_markdown(
-        &detail(vec![comment(
-            "a",
-            "we`ird.rs",
-            1,
-            1,
-            CommentStatus::Accepted,
-        )]),
-        Selection::Accepted,
+        &detail(vec![comment("a", "we`ird.rs", 1, 1, CommentStatus::Open)]),
+        Selection::Open,
     );
     assert!(md.contains("## ``we`ird.rs``"));
 }
 
 #[test]
 fn neither_export_includes_the_conversation_or_the_pasted_context() {
-    let mut c = comment("a", "a.rs", 1, 1, CommentStatus::Accepted);
+    let mut c = comment("a", "a.rs", 1, 1, CommentStatus::Open);
     c.suggested_patch = Some("+fix".into());
     let d = detail(vec![c]);
     for text in [
@@ -222,11 +199,11 @@ fn neither_export_includes_the_conversation_or_the_pasted_context() {
 
 #[test]
 fn the_prompt_names_the_branch_and_commit_and_numbers_the_points() {
-    let mut first = comment("a", "src/a.rs", 3, 4, CommentStatus::Accepted);
+    let mut first = comment("a", "src/a.rs", 3, 4, CommentStatus::Open);
     first.suggested_patch = Some("+check()\n".into());
-    first.edited_body = Some("Line one.\nLine two.".into());
-    let second = comment("b", "src/b.rs", 9, 9, CommentStatus::Accepted);
-    let prompt = review_as_prompt(&detail(vec![second, first]), Selection::Accepted);
+    first.rationale = "Line one.\nLine two.".into();
+    let second = comment("b", "src/b.rs", 9, 9, CommentStatus::Open);
+    let prompt = review_as_prompt(&detail(vec![second, first]), Selection::Open);
     assert!(prompt.starts_with("Address the review comments below on branch `feature-x` (commit `0123456`, compared with `main`)."));
     assert!(prompt.contains(
         "1. `src/a.rs:3-4` (High): Title a\n   Problem:\n   > Line one.\n   > Line two.\n"
@@ -246,24 +223,18 @@ fn earlier(mut c: Comment) -> Comment {
 #[test]
 fn the_default_export_includes_only_comments_made_against_the_head_it_names() {
     let d = detail(vec![
-        comment("now", "a.rs", 1, 1, CommentStatus::Accepted),
-        earlier(comment("old1", "a.rs", 2, 2, CommentStatus::Accepted)),
-        earlier(comment("old2", "gone.rs", 3, 3, CommentStatus::Accepted)),
-        earlier(comment(
-            "olddismissed",
-            "a.rs",
-            4,
-            4,
-            CommentStatus::Dismissed,
-        )),
+        comment("now", "a.rs", 1, 1, CommentStatus::Open),
+        earlier(comment("old1", "a.rs", 2, 2, CommentStatus::Open)),
+        earlier(comment("old2", "gone.rs", 3, 3, CommentStatus::Open)),
+        earlier(comment("olddone", "a.rs", 4, 4, CommentStatus::Resolved)),
     ]);
-    let md = review_as_markdown(&d, Selection::Accepted);
+    let md = review_as_markdown(&d, Selection::Open);
     assert!(md.contains("Title now") && !md.contains("Title old"));
     assert!(md.contains("1 comment\n"));
-    assert!(md.contains("_2 accepted comments made against earlier commits are not included._"));
-    let prompt = review_as_prompt(&d, Selection::Accepted);
+    assert!(md.contains("_2 open comments made against earlier commits are not included._"));
+    let prompt = review_as_prompt(&d, Selection::Open);
     assert!(prompt.contains("Title now") && !prompt.contains("Title old"));
-    assert!(prompt.contains("2 accepted comments made against earlier commits are not included."));
+    assert!(prompt.contains("2 open comments made against earlier commits are not included."));
 
     // One earlier comment says "is", and there is no note when nothing was left out.
     let one = detail(vec![earlier(comment(
@@ -271,19 +242,19 @@ fn the_default_export_includes_only_comments_made_against_the_head_it_names() {
         "a.rs",
         1,
         1,
-        CommentStatus::Accepted,
+        CommentStatus::Open,
     ))]);
-    assert!(review_as_markdown(&one, Selection::Accepted)
-        .contains("_1 accepted comment made against earlier commits is not included._"));
-    let none = detail(vec![comment("now", "a.rs", 1, 1, CommentStatus::Accepted)]);
-    assert!(!review_as_markdown(&none, Selection::Accepted).contains("earlier commits"));
+    assert!(review_as_markdown(&one, Selection::Open)
+        .contains("_1 open comment made against earlier commits is not included._"));
+    let none = detail(vec![comment("now", "a.rs", 1, 1, CommentStatus::Open)]);
+    assert!(!review_as_markdown(&none, Selection::Open).contains("earlier commits"));
 }
 
 #[test]
 fn an_earlier_comment_that_is_picked_says_which_commit_it_was_made_against() {
     let d = detail(vec![
-        comment("now", "a.rs", 1, 1, CommentStatus::Accepted),
-        earlier(comment("old", "a.rs", 2, 2, CommentStatus::Accepted)),
+        comment("now", "a.rs", 1, 1, CommentStatus::Open),
+        earlier(comment("old", "a.rs", 2, 2, CommentStatus::Open)),
     ]);
     let ids = ["now".to_owned(), "old".to_owned()];
     let md = review_as_markdown(&d, Selection::Ids(&ids));
@@ -306,7 +277,7 @@ fn an_earlier_comment_that_is_picked_says_which_commit_it_was_made_against() {
 fn the_prompt_quotes_explanations_and_indents_by_the_width_of_the_item_number() {
     let comments: Vec<Comment> = (1..=12)
         .map(|n| {
-            let mut c = comment(&format!("c{n:02}"), "a.rs", n, n, CommentStatus::Accepted);
+            let mut c = comment(&format!("c{n:02}"), "a.rs", n, n, CommentStatus::Open);
             c.rationale = if n == 10 {
                 "Opens a fence\n```\nand never closes it\n# not a heading".into()
             } else {
@@ -316,7 +287,7 @@ fn the_prompt_quotes_explanations_and_indents_by_the_width_of_the_item_number() 
             c
         })
         .collect();
-    let prompt = review_as_prompt(&detail(comments), Selection::Accepted);
+    let prompt = review_as_prompt(&detail(comments), Selection::Open);
     // Items 1 to 9 continue at three spaces, items 10 and up at four.
     assert!(prompt.contains("\n9. `a.rs:9`"));
     assert!(prompt.contains("   Problem:\n   > Plain problem.\n   A possible change"));

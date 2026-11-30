@@ -732,20 +732,17 @@ impl ReviewStore {
         if let Some(title) = &patch.title {
             check_text("title", title, MAX_TITLE_BYTES)?;
         }
-        for (name, text) in [
-            ("explanation", patch.rationale.as_deref()),
-            (
-                "wording",
-                patch.edited_body.as_ref().and_then(|b| b.as_deref()),
-            ),
-        ] {
-            if let Some(text) = text {
-                check_text(name, text, MAX_TEXT_BYTES)?;
-            }
+        if let Some(text) = &patch.rationale {
+            check_text("explanation", text, MAX_TEXT_BYTES)?;
         }
         self.mutate(id, |store, dir, _| {
             let mut comments: Vec<Comment> = store.read_list(dir, "comments.json")?;
             let comment = find_comment(&mut comments, comment_id)?;
+            if comment.origin != CommentOrigin::Human {
+                return Err(GitCraftError::message(
+                    "Only your own comments can be edited. Reply to the reviewer's instead.",
+                ));
+            }
             apply_patch(comment, patch);
             comment.updated_at_ms = now_ms();
             let updated = comment.clone();
@@ -754,35 +751,32 @@ impl ReviewStore {
         })
     }
 
-    /// Accepts, dismisses, or returns a comment to suggested. A reason is kept only for a
-    /// dismissal, and is later sent to the agent as steering.
+    /// Resolves or reopens a comment. This is always the user's own action.
     pub fn set_comment_status(
         &self,
         id: &str,
         comment_id: &str,
         status: CommentStatus,
-        reason: Option<String>,
     ) -> Result<Comment, GitCraftError> {
-        if let Some(reason) = &reason {
-            check_text("reason", reason, MAX_TEXT_BYTES)?;
-        }
         self.mutate(id, |store, dir, _| {
             let mut comments: Vec<Comment> = store.read_list(dir, "comments.json")?;
             let comment = find_comment(&mut comments, comment_id)?;
-            comment.status = status;
-            comment.dismissal_reason = if status == CommentStatus::Dismissed {
-                reason.filter(|r| !r.trim().is_empty())
-            } else {
-                None
-            };
-            comment.updated_at_ms = now_ms();
+            if comment.status != status {
+                let now = now_ms();
+                comment.status = status;
+                comment.resolved_by = (status == CommentStatus::Resolved).then_some(Resolver::User);
+                if status == CommentStatus::Open {
+                    comment.reopened_at_ms = Some(now);
+                }
+                comment.updated_at_ms = now;
+            }
             let updated = comment.clone();
             store.write_list(dir, "comments.json", comments)?;
             Ok(updated)
         })
     }
 
-    /// Removes a comment the user wrote. A finding from an agent is dismissed, not removed.
+    /// Removes a comment the user wrote. A finding from an agent is resolved, not removed.
     pub fn delete_human_comment(&self, id: &str, comment_id: &str) -> Result<(), GitCraftError> {
         self.mutate(id, |store, dir, _| {
             let mut comments: Vec<Comment> = store.read_list(dir, "comments.json")?;
@@ -792,7 +786,7 @@ impl ReviewStore {
                 .ok_or_else(|| GitCraftError::message("That comment no longer exists."))?;
             if comments[index].origin != CommentOrigin::Human {
                 return Err(GitCraftError::message(
-                    "Only your own comments can be removed. Dismiss the reviewer's instead.",
+                    "Only your own comments can be removed. Resolve the reviewer's instead.",
                 ));
             }
             comments.remove(index);
@@ -965,13 +959,23 @@ impl ReviewStore {
             .map_err(|e| GitCraftError::message(format!("Could not save the review: {e}")))
     }
 
-    /// Adds a message. The store sets the id, the review, and the time.
+    /// Adds a message to a comment's thread. The store sets the id, the review, and the time.
+    /// Only a note from GitCraft itself belongs to no thread.
     pub fn append_message(&self, id: &str, mut message: Message) -> Result<Message, GitCraftError> {
         check_text("message", &message.text, MAX_TEXT_BYTES)?;
         if message.text.trim().is_empty() {
             return Err(GitCraftError::message("The message is empty."));
         }
         self.mutate(id, |store, dir, _| {
+            if message.role != MessageRole::System {
+                let comments: Vec<Comment> = store.read_list(dir, "comments.json")?;
+                let thread = message.pointer.as_ref().and_then(|p| p.comment_id.as_ref());
+                if !thread.is_some_and(|id| comments.iter().any(|c| &c.id == id)) {
+                    return Err(GitCraftError::message(
+                        "A message belongs to a comment, and that comment was not found.",
+                    ));
+                }
+            }
             message.id = new_id()?;
             message.review_id = id.to_owned();
             message.created_at_ms = now_ms();
@@ -1008,21 +1012,8 @@ impl ReviewStore {
         if let Some(text) = &proposal.new_title {
             check_text("title", text, MAX_TITLE_BYTES)?;
         }
-        if let Some(comment) = &proposal.new_comment {
-            validate_comment(comment)?;
-        }
-        match proposal.kind {
-            ProposalKind::Add if proposal.new_comment.is_none() => {
-                return Err(GitCraftError::message(
-                    "An added comment needs its content.",
-                ))
-            }
-            ProposalKind::Revise | ProposalKind::Withdraw
-                if proposal.target_comment_id.is_none() =>
-            {
-                return Err(GitCraftError::message("The proposal names no comment."))
-            }
-            _ => {}
+        if proposal.target_comment_id.is_none() {
+            return Err(GitCraftError::message("The proposal names no comment."));
         }
         self.mutate(id, |store, dir, _| {
             if let Some(target) = &proposal.target_comment_id {
@@ -1087,48 +1078,28 @@ impl ReviewStore {
             if accept && !already_applied {
                 let mut comments: Vec<Comment> = store.read_list(dir, "comments.json")?;
                 let now = now_ms();
-                match proposal.kind {
-                    ProposalKind::Add => {
-                        let mut comment = proposal.new_comment.clone().ok_or_else(|| {
-                            GitCraftError::message("An added comment needs its content.")
-                        })?;
-                        // The new comment takes the proposal's own id, so it can only exist once.
-                        comment.id = proposal.id.clone();
-                        comment.review_id = id.to_owned();
-                        comment.run_id = Some(proposal.run_id.clone());
-                        comment.origin = CommentOrigin::Agent;
-                        comment.status = CommentStatus::Suggested;
-                        comment.created_at_ms = now;
-                        comment.updated_at_ms = now;
-                        if !comments.iter().any(|c| c.id == comment.id) {
-                            comments.push(comment);
-                        }
-                    }
-                    ProposalKind::Revise | ProposalKind::Withdraw => {
-                        let target = proposal.target_comment_id.as_deref().unwrap_or_default();
-                        let comment = find_comment(&mut comments, target)?;
-                        if comment.origin == CommentOrigin::Human {
-                            return Err(GitCraftError::message(
-                                "The reviewer cannot change a comment you wrote.",
-                            ));
-                        }
-                        if proposal.kind == ProposalKind::Revise {
-                            if let Some(t) = proposal.new_title.clone() {
-                                comment.title = t;
-                            }
-                            if let Some(r) = proposal.new_rationale.clone() {
-                                comment.rationale = r;
-                            }
-                            if let Some(s) = proposal.new_severity {
-                                comment.severity = s;
-                            }
-                        } else {
-                            comment.status = CommentStatus::Dismissed;
-                            comment.dismissal_reason = Some("Withdrawn by the reviewer.".into());
-                        }
-                        comment.updated_at_ms = now;
-                    }
+                let target = proposal.target_comment_id.as_deref().unwrap_or_default();
+                let comment = find_comment(&mut comments, target)?;
+                if comment.origin == CommentOrigin::Human {
+                    return Err(GitCraftError::message(
+                        "The reviewer cannot change a comment you wrote.",
+                    ));
                 }
+                if proposal.kind == ProposalKind::Revise {
+                    if let Some(t) = proposal.new_title.clone() {
+                        comment.title = t;
+                    }
+                    if let Some(r) = proposal.new_rationale.clone() {
+                        comment.rationale = r;
+                    }
+                    if let Some(s) = proposal.new_severity {
+                        comment.severity = s;
+                    }
+                } else {
+                    comment.status = CommentStatus::Resolved;
+                    comment.resolved_by = Some(Resolver::Agent);
+                }
+                comment.updated_at_ms = now;
                 applied.push(proposal.id.clone());
                 store.write_list_applied(dir, "comments.json", comments, applied)?;
             }
@@ -1180,15 +1151,8 @@ fn validate_comment(comment: &Comment) -> Result<(), GitCraftError> {
     check_text("title", &comment.title, MAX_TITLE_BYTES)?;
     check_text("category", &comment.category, MAX_TITLE_BYTES)?;
     check_text("explanation", &comment.rationale, MAX_TEXT_BYTES)?;
-    for text in [
-        &comment.suggested_patch,
-        &comment.edited_body,
-        &comment.dismissal_reason,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        check_text("comment", text, MAX_TEXT_BYTES)?;
+    if let Some(patch) = &comment.suggested_patch {
+        check_text("comment", patch, MAX_TEXT_BYTES)?;
     }
     if comment
         .confidence
@@ -1220,9 +1184,6 @@ fn apply_patch(comment: &mut Comment, patch: CommentPatch) {
     }
     if let Some(severity) = patch.severity {
         comment.severity = severity;
-    }
-    if let Some(body) = patch.edited_body {
-        comment.edited_body = body.filter(|b| !b.trim().is_empty());
     }
 }
 
