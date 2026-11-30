@@ -11,7 +11,10 @@ use std::{
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use serde::{Deserialize, Serialize};
 
-use super::{model::SCHEMA_VERSION, store::write_atomic};
+use super::{
+    model::SCHEMA_VERSION,
+    store::{set_aside, write_atomic},
+};
 use crate::GitCraftError;
 
 /// The most a snapshot may expand to when read. A file that claims more is not read whole.
@@ -59,14 +62,44 @@ fn declared_version(header_line: &str) -> Option<u32> {
     )
 }
 
-/// The first line of an existing snapshot, if there is one that can be read.
-fn existing_header_line(path: &Path) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
+/// The most of a snapshot's header line that is read. A header lists the files of the diff, so
+/// it grows with the diff, but nowhere near this.
+const MAX_HEADER_BYTES: u64 = 8 * 1024 * 1024;
+
+/// What is already stored at a snapshot's path.
+enum Existing {
+    Nothing,
+    /// A snapshot whose header declares this version.
+    Version(u32),
+    /// A file that is not a snapshot: not a gzip file, or a header that is cut off, over the
+    /// limit, or not JSON. It was damaged, not written by another version.
+    Damaged,
+    /// The file is there but could not be opened or read. Nothing is known about it.
+    Unreadable,
+}
+
+/// Works out what is stored at `path` without assuming it is one this version wrote. A header
+/// that cannot be read is never taken to mean "not newer".
+fn existing_snapshot(path: &Path) -> Existing {
+    // Reading the file and decoding it are kept apart. A failure to read the bytes says
+    // nothing about what they hold, so that file is left alone. Once the bytes are in hand,
+    // anything that goes wrong in decoding means they are not a snapshot.
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Existing::Nothing,
+        Err(_) => return Existing::Unreadable,
+    };
     let mut line = String::new();
-    BufReader::new(GzDecoder::new(file).take(64 * 1024))
-        .read_line(&mut line)
-        .ok()?;
-    Some(line)
+    let mut reader = BufReader::new(GzDecoder::new(bytes.as_slice()).take(MAX_HEADER_BYTES));
+    // A header line ends with a line break. One that does not was cut off by the limit or by
+    // the end of the data.
+    if reader.read_line(&mut line).is_err() || !line.ends_with('\n') {
+        return Existing::Damaged;
+    }
+    match declared_version(line.trim_end()) {
+        Some(version) => Existing::Version(version),
+        None => Existing::Damaged,
+    }
 }
 
 /// An object id is lowercase hex of the length Git uses (SHA-1 or SHA-256).
@@ -89,12 +122,19 @@ pub(crate) fn write_snapshot(
     patch: &str,
 ) -> Result<(), GitCraftError> {
     let path = path_for(dir, &header.merge_base_oid, &header.head_oid)?;
-    // Never replace a snapshot that a newer GitCraft wrote.
-    if existing_header_line(&path)
-        .and_then(|line| declared_version(&line))
-        .is_some_and(|version| version > SCHEMA_VERSION)
-    {
-        return Err(newer_version_error());
+    // Never replace a snapshot that a newer GitCraft wrote, or one that cannot be told apart
+    // from it. A damaged file is kept under another name first, and a file that cannot be read
+    // at all is left where it is.
+    match existing_snapshot(&path) {
+        Existing::Nothing => {}
+        Existing::Version(version) if version <= SCHEMA_VERSION => {}
+        Existing::Version(_) => return Err(newer_version_error()),
+        Existing::Damaged => set_aside(&path),
+        Existing::Unreadable => {
+            return Err(GitCraftError::message(
+                "The saved diff could not be read, so it was left unchanged.",
+            ))
+        }
     }
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     let header_line = serde_json::to_string(header).map_err(GitCraftError::from_display)?;
@@ -274,5 +314,59 @@ mod tests {
         write_snapshot(dir.path(), &header(), "first").unwrap();
         write_snapshot(dir.path(), &header(), "second").unwrap();
         assert_eq!(read_snapshot(dir.path(), MB, HEAD).unwrap().1, "second");
+    }
+
+    #[test]
+    fn a_newer_snapshot_with_a_very_long_header_is_still_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        // A header whose file list alone is over 64 KiB, which used to be read as cut off.
+        let files: Vec<String> = (0..2000)
+            .map(|n| format!(r#"{{"path":"src/some/deeply/nested/folder/file_{n:05}.rs","additions":1,"deletions":0,"stored":true,"patch_bytes":10}}"#))
+            .collect();
+        let newer = format!(
+            r#"{{"schema_version":{},"head_oid":"{HEAD}","files":[{}]}}"#,
+            SCHEMA_VERSION + 1,
+            files.join(",")
+        );
+        assert!(newer.len() > 128 * 1024);
+        write_raw_snapshot(dir.path(), &newer, "the newer diff");
+        let path = dir.path().join(format!("{MB}_{HEAD}.patch.gz"));
+        let before = std::fs::read(&path).unwrap();
+        assert!(write_snapshot(dir.path(), &header(), "older").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(read_snapshot(dir.path(), MB, HEAD).is_err());
+    }
+
+    #[test]
+    fn a_damaged_snapshot_is_kept_under_another_name_and_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{MB}_{HEAD}.patch.gz"));
+        for damaged in [
+            b"this is not gzip".to_vec(),
+            Vec::new(),
+            {
+                // A real gzip stream whose first line is not JSON.
+                let mut e = GzEncoder::new(Vec::new(), Compression::default());
+                e.write_all(b"not a header\nbody").unwrap();
+                e.finish().unwrap()
+            },
+            {
+                // A gzip stream with no line break at all.
+                let mut e = GzEncoder::new(Vec::new(), Compression::default());
+                e.write_all(b"{\"schema_version\":1,\"head_oid\":").unwrap();
+                e.finish().unwrap()
+            },
+        ] {
+            std::fs::write(&path, &damaged).unwrap();
+            write_snapshot(dir.path(), &header(), "fresh").unwrap();
+            assert_eq!(read_snapshot(dir.path(), MB, HEAD).unwrap().1, "fresh");
+            let kept: Vec<Vec<u8>> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+                .map(|e| std::fs::read(e.path()).unwrap())
+                .collect();
+            assert!(kept.contains(&damaged), "the damaged file was not kept");
+        }
     }
 }

@@ -632,6 +632,11 @@ P1 and P2 do not need a Mac. P0 and P5 to P10 verification does. The order can c
 - **Every `+++ ` file header outside a hunk is a header** in the shared diff parser, quoted or not, and the quoted form still sets the highlighter by file type. A quoted name such as `+++ "b/caf\303\251.rs"` used to be shown as an added line, taking the next line number of the previous file. This is a change to code the app's own diff view uses, and it only affects lines starting with `+++ ` outside a hunk, which the hunk's line counts already tell apart from code.
 - **Two damaged copies of a file set aside in the same millisecond keep separate names**, so the first is not replaced by the second.
 
+**Fourth round (2 findings, both in the code from the third).**
+
+- **The conversation header is recognised by its top-level key, not by a substring.** A first message that merely mentioned `conversation_schema_version` in its text was taken for the header and silently skipped. A line is a header only if it is a JSON object with that key at the top level.
+- **The snapshot guard fails closed.** It used to read 64 KiB of the header and take anything it could not parse for "not newer", so a header with a long file list could let a newer snapshot be overwritten. The header may now be 8 MiB, and what is at the path is sorted into four cases: nothing there, a snapshot with a known version, a damaged file, and one that cannot be read. A newer version is refused. A damaged file (not gzip, a first line that is not JSON, or no line break) is kept under another name and then replaced. A file that cannot be read at all, which says nothing about what it holds, is left alone and the write is refused.
+
 **A bug the tests found in this milestone.** `detect_references` sliced text at byte offsets and would have panicked on a Context containing a character like "é" at the wrong place. It is fixed, and a test with accented and emoji text covers it.
 
 **Not checked.** Everything ran on Linux with a recent git. The 2.39 behaviour of the generated-file rule follows from reading git's behaviour and the guarded test, and the `rust-oldest-git` CI job is what will exercise it.

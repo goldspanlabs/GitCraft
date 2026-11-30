@@ -1651,3 +1651,68 @@ fn a_conversation_from_before_there_was_a_header_still_reads_and_can_be_added_to
     assert_eq!(conversation.messages.len(), 2);
     assert_eq!(conversation.dropped_lines, 0);
 }
+
+#[test]
+fn a_first_message_that_mentions_the_header_key_is_an_ordinary_message() {
+    let (dir, store) = store();
+    let review = make(&store);
+    // A conversation from before there was a header, whose first message is about the key.
+    let first = ConversationEntry::Message(Message {
+        id: "e".repeat(32),
+        review_id: review.id.clone(),
+        ..message("Why does the file say conversation_schema_version at the top?")
+    });
+    let path = conversation_path(&dir, &review.id);
+    fs::write(
+        &path,
+        format!("{}\n", serde_json::to_string(&first).unwrap()),
+    )
+    .unwrap();
+
+    let conversation = store.read_review(&review.id).unwrap().conversation;
+    assert_eq!(
+        conversation.messages.len(),
+        1,
+        "the first message was taken for the header"
+    );
+    assert_eq!(conversation.dropped_lines, 0);
+    store
+        .append_message(&review.id, message("and a second"))
+        .unwrap();
+    assert_eq!(
+        store
+            .read_review(&review.id)
+            .unwrap()
+            .conversation
+            .messages
+            .len(),
+        2
+    );
+
+    // Nor is a message that mentions the key with a number after it.
+    let tricky = ConversationEntry::Message(Message {
+        id: "f".repeat(32),
+        review_id: review.id.clone(),
+        ..message(&format!(
+            "{{\"conversation_schema_version\":{}}}",
+            SCHEMA_VERSION + 5
+        ))
+    });
+    fs::write(
+        &path,
+        format!("{}\n", serde_json::to_string(&tricky).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .read_review(&review.id)
+            .unwrap()
+            .conversation
+            .messages
+            .len(),
+        1
+    );
+    store
+        .append_message(&review.id, message("still allowed"))
+        .unwrap();
+}

@@ -171,7 +171,7 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, FileProblem> {
 
 /// Moves a file that cannot be read out of the way, without deleting it. The caller holds the
 /// store lock, so a writer cannot be replacing the file at the same moment.
-fn set_aside(path: &Path) {
+pub(crate) fn set_aside(path: &Path) {
     let stamp = now_ms();
     // Two damaged copies of one file can be set aside within a millisecond. A rename replaces
     // its target, so the name must not already be taken, or the first copy would be lost.
@@ -843,13 +843,14 @@ impl ReviewStore {
 
     // ----- conversation -----
 
-    /// The version a conversation file declares on its first line. A file with no header line
-    /// is from before there was one, and is version 1.
-    fn conversation_version(first_line: &str) -> u32 {
-        serde_json::from_str::<serde_json::Value>(first_line)
-            .ok()
-            .and_then(|v| v.get(CONVERSATION_VERSION_KEY)?.as_u64())
-            .map_or(SCHEMA_VERSION, |v| u32::try_from(v).unwrap_or(u32::MAX))
+    /// The version a conversation file's header line declares, or `None` if `line` is not a
+    /// header. It is a header only if it is a JSON object whose own top-level key is the
+    /// version, so a message that merely mentions the key in its text is an ordinary entry. A
+    /// file with no header line is from before there was one, and is version 1.
+    fn conversation_header_version(line: &str) -> Option<u32> {
+        let value: serde_json::Value = serde_json::from_str(line).ok()?;
+        let version = value.as_object()?.get(CONVERSATION_VERSION_KEY)?.as_u64()?;
+        Some(u32::try_from(version).unwrap_or(u32::MAX))
     }
 
     fn conversation_newer_error() -> GitCraftError {
@@ -871,13 +872,14 @@ impl ReviewStore {
         let mut lines = text.lines().filter(|l| !l.trim().is_empty()).peekable();
         // The header line is not an entry. A newer one means the entries below may mean more
         // than this version can read, so none of them is read as if it were complete.
-        if let Some(first) = lines.peek() {
-            if first.contains(CONVERSATION_VERSION_KEY) {
-                if Self::conversation_version(first) > SCHEMA_VERSION {
-                    return Err(Self::conversation_newer_error());
-                }
-                lines.next();
+        if let Some(version) = lines
+            .peek()
+            .and_then(|first| Self::conversation_header_version(first))
+        {
+            if version > SCHEMA_VERSION {
+                return Err(Self::conversation_newer_error());
             }
+            lines.next();
         }
         for line in lines {
             match serde_json::from_str::<ConversationEntry>(line) {
@@ -947,9 +949,7 @@ impl ReviewStore {
                 .map_err(GitCraftError::from_display)?;
             let first = String::from_utf8_lossy(&start[..count]);
             let first = first.lines().next().unwrap_or("");
-            if first.contains(CONVERSATION_VERSION_KEY)
-                && Self::conversation_version(first) > SCHEMA_VERSION
-            {
+            if Self::conversation_header_version(first).is_some_and(|v| v > SCHEMA_VERSION) {
                 return Err(Self::conversation_newer_error());
             }
             let mut last = [0u8; 1];
