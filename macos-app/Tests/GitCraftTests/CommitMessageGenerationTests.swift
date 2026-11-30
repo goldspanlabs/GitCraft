@@ -410,7 +410,7 @@ final class CommitMessageGenerationTests: XCTestCase {
                         AgentProfileVariable(name: "ANTHROPIC_API_KEY", isSecret: true),
                     ])
             ]
-            settings.setChoice(AgentChoice(profileID: "p1", model: "haiku"), for: .claudeCode)
+            settings.setChoice(AgentChoice(profileID: "p1", tier: "efficiency"), for: .claudeCode)
         }
         let key = "sk-fake-gateway-key"  // gitcraft-allow-secret
         XCTAssertTrue(model.setSecret(key, profileID: "p1", name: "ANTHROPIC_API_KEY"))

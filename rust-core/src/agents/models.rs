@@ -1,6 +1,6 @@
-//! Which models GitCraft offers, and what a saved choice runs.
+//! The model and effort each tier runs.
 //!
-//! Only a few common model families are offered. Claude Code resolves its family names itself.
+//! Each tier uses one common model family. Claude Code resolves its family names itself.
 //! Codex model names carry a version, so its list is asked for and the newest of each family
 //! is used.
 
@@ -17,8 +17,6 @@ pub enum AgentModelTier {
 }
 
 impl AgentModelTier {
-    const ALL: [AgentModelTier; 3] = [Self::Efficiency, Self::Balance, Self::Intelligence];
-
     /// The place of the tier's family in [`model_families`].
     fn rank(self) -> usize {
         match self {
@@ -47,78 +45,43 @@ pub struct AgentListedModel {
     pub model: String,
 }
 
-/// What a saved choice runs.
+/// What a tier runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentModelSetting {
     /// `None` leaves the choice to the agent's own configuration.
     pub model: Option<String>,
-    pub effort: Option<String>,
+    pub effort: String,
     /// The family that was asked for but not listed, so the agent's default model is used.
     pub unavailable: Option<String>,
 }
 
-/// The families offered for an agent, from the cheapest to the most capable.
-pub fn model_families(adapter: AgentAdapter) -> [&'static str; 3] {
+/// The family each tier uses, from the cheapest to the most capable.
+fn model_families(adapter: AgentAdapter) -> [&'static str; 3] {
     match adapter {
         AgentAdapter::ClaudeCode => ["haiku", "sonnet", "opus"],
         AgentAdapter::Codex => ["luna", "sol", "astra"],
     }
 }
 
-/// The model to run for a family, or `None` when it isn't known.
-fn model_of(adapter: AgentAdapter, family: &str, available: &[AgentListedModel]) -> Option<String> {
-    match adapter {
+/// The model and effort a tier runs.
+pub fn resolve_model(
+    adapter: AgentAdapter,
+    tier: AgentModelTier,
+    available: &[AgentListedModel],
+) -> AgentModelSetting {
+    let family = tier.family(adapter);
+    let model = match adapter {
         // Claude Code resolves its family names itself.
         AgentAdapter::ClaudeCode => Some(family.to_owned()),
         AgentAdapter::Codex => available
             .iter()
             .find(|listed| listed.family == family)
             .map(|listed| listed.model.clone()),
-    }
-}
-
-/// The families that can be offered now.
-pub fn offered_families(adapter: AgentAdapter, available: &[AgentListedModel]) -> Vec<String> {
-    model_families(adapter)
-        .into_iter()
-        .filter(|family| model_of(adapter, family, available).is_some())
-        .map(str::to_owned)
-        .collect()
-}
-
-/// The tiers that can be offered now.
-pub fn offered_tiers(adapter: AgentAdapter, available: &[AgentListedModel]) -> Vec<AgentModelTier> {
-    AgentModelTier::ALL
-        .into_iter()
-        .filter(|tier| model_of(adapter, tier.family(adapter), available).is_some())
-        .collect()
-}
-
-/// What to run for a saved choice. A tier decides both the model and the effort. Otherwise
-/// `model` is a family name, any other model name, or `None`.
-pub fn resolve_model(
-    adapter: AgentAdapter,
-    tier: Option<AgentModelTier>,
-    model: Option<&str>,
-    effort: Option<&str>,
-    available: &[AgentListedModel],
-) -> AgentModelSetting {
-    let effort = tier.map(AgentModelTier::effort).or(effort);
-    let family = tier
-        .map(|tier| tier.family(adapter))
-        .or_else(|| model.filter(|name| model_families(adapter).contains(name)));
-    let (model, unavailable) = match family {
-        Some(family) => {
-            let found = model_of(adapter, family, available);
-            let missing = found.is_none().then(|| family.to_owned());
-            (found, missing)
-        }
-        None => (model.map(str::to_owned), None),
     };
     AgentModelSetting {
+        unavailable: model.is_none().then(|| family.to_owned()),
         model,
-        effort: effort.map(str::to_owned),
-        unavailable,
+        effort: tier.effort().to_owned(),
     }
 }
 
@@ -206,6 +169,7 @@ pub fn list_codex_models(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::is_valid_model_or_effort;
     use AgentAdapter::{ClaudeCode, Codex};
     use AgentModelTier::{Balance, Efficiency, Intelligence};
 
@@ -216,14 +180,10 @@ mod tests {
         }
     }
 
-    fn setting(
-        model: Option<&str>,
-        effort: Option<&str>,
-        unavailable: Option<&str>,
-    ) -> AgentModelSetting {
+    fn setting(model: Option<&str>, effort: &str, unavailable: Option<&str>) -> AgentModelSetting {
         AgentModelSetting {
             model: model.map(Into::into),
-            effort: effort.map(Into::into),
+            effort: effort.into(),
             unavailable: unavailable.map(Into::into),
         }
     }
@@ -237,58 +197,34 @@ mod tests {
         ] {
             let all = [listed(codex, "gpt-9-x")];
             assert_eq!(
-                resolve_model(ClaudeCode, Some(tier), None, Some("max"), &[]),
-                setting(Some(claude), Some(effort), None)
+                resolve_model(ClaudeCode, tier, &[]),
+                setting(Some(claude), effort, None)
             );
             assert_eq!(
-                resolve_model(Codex, Some(tier), Some("ignored"), None, &all),
-                setting(Some("gpt-9-x"), Some(effort), None)
+                resolve_model(Codex, tier, &all),
+                setting(Some("gpt-9-x"), effort, None)
             );
         }
     }
 
     #[test]
-    fn a_family_or_tier_that_is_not_listed_runs_the_default_model_and_says_so() {
+    fn a_tier_whose_family_is_not_listed_runs_the_default_model_and_says_so() {
         assert_eq!(
-            resolve_model(Codex, Some(Intelligence), None, None, &[]),
-            setting(None, Some("high"), Some("astra"))
-        );
-        assert_eq!(
-            resolve_model(Codex, None, Some("luna"), Some("low"), &[]),
-            setting(None, Some("low"), Some("luna"))
+            resolve_model(Codex, Intelligence, &[]),
+            setting(None, "high", Some("astra"))
         );
     }
 
     #[test]
-    fn other_names_and_the_default_are_passed_on_as_they_are() {
-        assert_eq!(
-            resolve_model(Codex, None, Some("gpt-reserve"), None, &[]),
-            setting(Some("gpt-reserve"), None, None)
-        );
-        assert_eq!(
-            resolve_model(ClaudeCode, None, Some("opus"), Some("low"), &[]),
-            setting(Some("opus"), Some("low"), None)
-        );
-        assert_eq!(
-            resolve_model(Codex, None, None, None, &[]),
-            setting(None, None, None)
-        );
-    }
-
-    #[test]
-    fn claude_offers_every_family_and_codex_only_the_listed_ones() {
-        assert_eq!(
-            offered_families(ClaudeCode, &[]),
-            ["haiku", "sonnet", "opus"]
-        );
-        assert_eq!(
-            offered_tiers(ClaudeCode, &[]),
-            [Efficiency, Balance, Intelligence]
-        );
-        assert!(offered_families(Codex, &[]).is_empty());
-        let some = [listed("astra", "gpt-2-astra"), listed("luna", "gpt-1-luna")];
-        assert_eq!(offered_families(Codex, &some), ["luna", "astra"]);
-        assert_eq!(offered_tiers(Codex, &some), [Efficiency, Intelligence]);
+    fn every_tier_gives_values_a_run_accepts() {
+        for adapter in AgentAdapter::ALL {
+            for tier in [Efficiency, Balance, Intelligence] {
+                let family = tier.family(adapter);
+                let setting = resolve_model(adapter, tier, &[listed(family, "gpt-9.1-x")]);
+                assert!(is_valid_model_or_effort(&setting.model.unwrap()));
+                assert!(is_valid_model_or_effort(&setting.effort));
+            }
+        }
     }
 
     #[test]

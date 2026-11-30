@@ -15,27 +15,6 @@ extension AgentModelTier {
     var title: String { savedName.capitalized }
 }
 
-/// Which entry of a card's Model popup is selected.
-enum AgentModelSelection: Hashable {
-    /// The agent's own default.
-    case standard
-    case tier(AgentModelTier)
-    case family(String)
-    /// A name typed by the person.
-    case custom
-
-    /// `choseCustom` is true once the person picked Custom… or typed in its field, so that a
-    /// name which happens to spell a family doesn't take the field away mid-word.
-    static func of(
-        tier: AgentModelTier?, model: String?, families: [String], choseCustom: Bool
-    ) -> AgentModelSelection {
-        if let tier { return .tier(tier) }
-        if choseCustom { return .custom }
-        guard let model, !model.isEmpty else { return .standard }
-        return families.contains(model) ? .family(model) : .custom
-    }
-}
-
 /// What an agent's card says about the program it runs.
 enum AgentProgram {
     /// The Program row is only shown when there is something to look at or change.
@@ -62,7 +41,7 @@ enum AgentProgram {
         return [path, probe.version, found].compactMap { $0 }.joined(separator: "\n")
     }
 
-    /// Said when a saved tier or family has no model to run.
+    /// Said when the chosen tier has no model to run.
     static func unavailableNote(family: String?, agent: String) -> String? {
         family.map {
             let article = "aeiou".contains($0.prefix(1)) ? "an" : "a"
