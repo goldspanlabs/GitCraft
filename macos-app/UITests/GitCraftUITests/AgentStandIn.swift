@@ -42,6 +42,8 @@ struct AgentStandIn {
             echo '{"loggedIn": true}' ;;
           login) echo 'Logged in using a stand-in' >&2 ;;
           app-server) exit 0 ;;
+          # Codex is asked for its MCP servers before a run, and has none.
+          mcp) echo '[]' ;;
           exec)
             # Codex: the answer goes in the file named after -o.
             run "$@"
