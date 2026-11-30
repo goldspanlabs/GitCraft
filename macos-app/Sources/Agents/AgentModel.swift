@@ -191,6 +191,18 @@ final class AgentModel: ObservableObject {
         }
     }
 
+    /// Checks each agent that has not been checked, for the settings pane. Nothing is run while
+    /// AI features are off.
+    func checkAgentsIfEnabled() async {
+        guard settings.enabled else { return }
+        // Both at once, so a slow check of one agent does not hold up the other.
+        await withTaskGroup(of: Void.self) { group in
+            for adapter in Self.adapters where probe(for: adapter) == nil {
+                group.addTask { await self.recheck(adapter) }
+            }
+        }
+    }
+
     /// Looks for the program and asks it whether it is signed in. This runs the program, so it
     /// is only done when the person opens the pane, changes the choice, or asks to re-check.
     /// A check already under way is waited for, not skipped. When this returns, the stored probe
