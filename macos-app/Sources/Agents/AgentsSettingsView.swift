@@ -295,9 +295,10 @@ private struct AgentRow: View {
             if isTesting { ProgressView("Testing…").controlSize(.small) }
             if let testResult { Text(testResult).font(.caption) }
         } header: {
+            // On the heading: an id on the whole section would replace the ids of its controls.
             Text(agentDisplayName(adapter: adapter))
+                .accessibilityIdentifier(identifier)
         }
-        .accessibilityIdentifier(identifier)
     }
 
     private func commandRow(_ title: String, _ command: String) -> some View {
