@@ -168,6 +168,12 @@ jobs:
       - name: Run undo safety tests on macOS
         if: needs.changes.outputs.swift_tests == 'true'
         run: cargo test --release --manifest-path rust-core/Cargo.toml --test undo_safety -- --nocapture
+      # The review store depends on file locks and renames, which behave differently on macOS
+      # than on the Linux job, and one test runs several processes against one store. These
+      # are unit tests inside the library, so they need their own filter.
+      - name: Run review store tests on macOS
+        if: needs.changes.outputs.swift_tests == 'true'
+        run: "cargo test --release --manifest-path rust-core/Cargo.toml --lib -- review::"
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Build GitCraft.app

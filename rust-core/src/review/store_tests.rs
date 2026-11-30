@@ -1067,3 +1067,65 @@ fn making_a_review_leaves_git_status_clean_and_stores_no_environment() {
     collect(&repo.path().join(".git/gitcraft"), &mut all);
     assert!(!all.contains("PATH=") && !all.contains("secret_env") && !all.contains("api_key"));
 }
+
+// ----- separate processes (this is what the macOS CI job is for) -----
+
+const CHILD_ENV: &str = "GITCRAFT_REVIEW_TEST_CHILD";
+
+/// The body of the child processes started by the test below. On its own, it does nothing.
+#[test]
+fn child_process_writer() {
+    let Ok(spec) = std::env::var(CHILD_ENV) else {
+        return;
+    };
+    let mut parts = spec.split('|');
+    let (git_dir, id, run_id) = (
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+    );
+    let store = ReviewStore::open(Path::new(git_dir));
+    for _ in 0..15 {
+        store
+            .add_comment(id, comment(CommentOrigin::Agent, Some(run_id)))
+            .unwrap();
+    }
+}
+
+#[test]
+fn separate_processes_do_not_lose_each_others_comments() {
+    let (dir, store) = store();
+    let review = make(&store);
+    let run = store
+        .record_run(
+            &review.id,
+            run(RunKind::Review, RunOutcome::Succeeded, HEAD),
+        )
+        .unwrap();
+    let spec = format!("{}|{}|{}", dir.path().display(), review.id, run.id);
+    let exe = std::env::current_exe().unwrap();
+    let children: Vec<_> = (0..3)
+        .map(|_| {
+            Command::new(&exe)
+                .args([
+                    "--exact",
+                    "review::store::tests::child_process_writer",
+                    "--test-threads=1",
+                ])
+                .env(CHILD_ENV, &spec)
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for mut child in children {
+        assert!(child.wait().unwrap().success());
+    }
+    // Three processes, fifteen comments each. If the lock did not hold across processes, or a
+    // rename lost a write, some would be missing. If a child never ran its test, none would be.
+    let detail = store.read_review(&review.id).unwrap();
+    assert_eq!(detail.comments.len(), 45);
+    let mut ids: Vec<_> = detail.comments.iter().map(|c| c.id.clone()).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 45);
+}
