@@ -155,6 +155,7 @@ impl RepoSession {
                 stopped: Arc::clone(&stopped),
             },
         );
+        highlight::prewarm();
         Ok(Self {
             path,
             git_dir,

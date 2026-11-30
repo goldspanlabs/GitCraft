@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock};
 
 use crate::StyleSpan;
 use syntect::{
@@ -12,7 +12,7 @@ static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
 static THEME: OnceLock<Theme> = OnceLock::new();
 
 fn syntax_set() -> &'static SyntaxSet {
-    SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_newlines)
+    SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_nonewlines)
 }
 
 fn theme() -> &'static Theme {
@@ -22,6 +22,20 @@ fn theme() -> &'static Theme {
             .remove("base16-ocean.dark")
             .expect("default syntect themes include base16-ocean.dark")
     })
+}
+
+/// Initializes the shared syntax set and theme once on a background thread so the first diff
+/// does not pay the one-time deserialization cost on the critical path.
+pub fn prewarm() {
+    static PREWARM: Once = Once::new();
+    PREWARM.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("gitcraft-highlight-prewarm".into())
+            .spawn(|| {
+                let _ = syntax_set();
+                let _ = theme();
+            });
+    });
 }
 
 fn default_foreground_rgb(theme: &Theme) -> u32 {
