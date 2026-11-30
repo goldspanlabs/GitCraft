@@ -5,9 +5,10 @@ use crate::GitCraftError;
 
 use super::{
     discovery::DiscoveryEnv,
-    probe,
+    models, probe,
     tasks::commit_message::{self, CommitMessageDraft, CommitMessageInput, CommitMessagePreset},
-    AgentAdapter, AgentProbe, EnvVar, RunRequest,
+    AgentAdapter, AgentListedModel, AgentModelSetting, AgentModelTier, AgentProbe, EnvVar,
+    RunRequest,
 };
 
 /// Looks for the agent on this machine and asks whether it can be used. See
@@ -62,23 +63,13 @@ pub fn agent_install_hint(adapter: AgentAdapter) -> String {
     .to_owned()
 }
 
-/// Model names worth offering as shortcuts. A custom name can always be entered, and an empty
-/// choice leaves the agent's own configuration in charge.
-pub fn agent_model_presets(adapter: AgentAdapter) -> Vec<String> {
-    match adapter {
-        AgentAdapter::ClaudeCode => vec!["sonnet".into(), "opus".into(), "haiku".into()],
-        // The names depend on the account, and there is no documented way to list them.
-        AgentAdapter::Codex => Vec::new(),
-    }
-}
-
-/// Effort levels worth offering. A level the model does not support is refused by the agent.
-pub fn agent_effort_levels(adapter: AgentAdapter) -> Vec<String> {
-    let levels: &[&str] = match adapter {
-        AgentAdapter::ClaudeCode => &["low", "medium", "high", "xhigh", "max"],
-        AgentAdapter::Codex => &["low", "medium", "high", "xhigh", "max"],
-    };
-    levels.iter().map(|level| (*level).to_owned()).collect()
+/// The model and effort a tier runs. See [`models::resolve_model`].
+pub fn resolve_agent_model(
+    adapter: AgentAdapter,
+    tier: AgentModelTier,
+    available: Vec<AgentListedModel>,
+) -> AgentModelSetting {
+    models::resolve_model(adapter, tier, &available)
 }
 
 /// The built-in prompts for a commit message.
@@ -131,30 +122,9 @@ mod tests {
             assert!(!agent_binary_name(adapter).is_empty());
             assert!(!agent_sign_in_command(adapter).is_empty());
             assert!(agent_install_hint(adapter).starts_with("brew install"));
-            assert!(!agent_effort_levels(adapter).is_empty());
         }
         assert_eq!(agent_binary_name(AgentAdapter::ClaudeCode), "claude");
         assert_eq!(agent_sign_in_command(AgentAdapter::Codex), "codex login");
-        assert_eq!(
-            agent_model_presets(AgentAdapter::ClaudeCode),
-            ["sonnet", "opus", "haiku"]
-        );
-        assert!(agent_model_presets(AgentAdapter::Codex).is_empty());
-    }
-
-    #[test]
-    fn every_offered_model_and_effort_passes_request_validation() {
-        for adapter in AgentAdapter::ALL {
-            for value in agent_model_presets(adapter)
-                .into_iter()
-                .chain(agent_effort_levels(adapter))
-            {
-                assert!(
-                    crate::agents::is_valid_model_or_effort(&value),
-                    "{value} is offered but would be refused"
-                );
-            }
-        }
     }
 
     #[test]

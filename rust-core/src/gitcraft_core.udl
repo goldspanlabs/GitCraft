@@ -26,8 +26,10 @@ namespace gitcraft_core {
   string agent_binary_name(AgentAdapter adapter);
   string agent_sign_in_command(AgentAdapter adapter);
   string agent_install_hint(AgentAdapter adapter);
-  sequence<string> agent_model_presets(AgentAdapter adapter);
-  sequence<string> agent_effort_levels(AgentAdapter adapter);
+  AgentModelSetting resolve_agent_model(
+      AgentAdapter adapter,
+      AgentModelTier tier,
+      sequence<AgentListedModel> available);
 
   sequence<CommitMessagePreset> commit_message_presets();
   RunRequest build_commit_message_request(
@@ -367,6 +369,24 @@ dictionary AgentProbe {
   AgentAuthState? auth;
   string? auth_detail;
   string? problem;
+  sequence<AgentListedModel> models;
+};
+
+enum AgentModelTier {
+  "Efficiency",
+  "Balance",
+  "Intelligence",
+};
+
+dictionary AgentListedModel {
+  string family;
+  string model;
+};
+
+dictionary AgentModelSetting {
+  string? model;
+  string effort;
+  string? unavailable;
 };
 
 dictionary RunRequest {

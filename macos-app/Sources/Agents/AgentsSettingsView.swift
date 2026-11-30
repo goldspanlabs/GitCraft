@@ -4,7 +4,7 @@ import SwiftUI
 /// Settings ▸ Agents: turn AI features on, choose how commit messages are written, see which
 /// agents were found and whether they are signed in, and set each one up.
 struct AgentsSettingsView: View {
-    @ObservedObject private var model = AgentModel.shared
+    @ObservedObject private var model: AgentModel
     @State private var showPrivacyNotice = false
     @State private var showProfiles = false
     @State private var testResult: [String: String] = [:]
@@ -13,6 +13,10 @@ struct AgentsSettingsView: View {
     @State private var contentHeight: CGFloat = 160
 
     private let adapters: [AgentAdapter] = [.claudeCode, .codex]
+
+    init(model: AgentModel? = nil) {
+        _model = ObservedObject(wrappedValue: model ?? .shared)
+    }
 
     var body: some View {
         Form {
@@ -31,16 +35,12 @@ struct AgentsSettingsView: View {
             if model.settings.enabled {
                 commitMessageSection
 
-                Section {
-                    ForEach(adapters, id: \.self) { adapter in
-                        AgentRow(
-                            adapter: adapter, model: model,
-                            testResult: testResult[AgentSettings.key(for: adapter)],
-                            isTesting: testing.contains(AgentSettings.key(for: adapter)),
-                            onTest: { test(adapter) })
-                    }
-                } header: {
-                    Text("Agents")
+                ForEach(adapters, id: \.self) { adapter in
+                    AgentRow(
+                        adapter: adapter, showsTitle: adapter == adapters.first, model: model,
+                        testResult: testResult[AgentSettings.key(for: adapter)],
+                        isTesting: testing.contains(AgentSettings.key(for: adapter)),
+                        onTest: { test(adapter) })
                 }
 
                 Section {
@@ -61,8 +61,10 @@ struct AgentsSettingsView: View {
         }
         .formStyle(.grouped)
         // The window is as tall as the form's content, up to a limit past which it scrolls.
+        // The content insets are left out: they move with the window's height, so counting them
+        // resizes the window without end, which crashes AppKit.
         .onScrollGeometryChange(for: CGFloat.self) { geometry in
-            geometry.contentSize.height + geometry.contentInsets.top + geometry.contentInsets.bottom
+            geometry.contentSize.height.rounded(.up)
         } action: { _, height in
             if height > 0 { contentHeight = height }
         }
@@ -169,7 +171,7 @@ enum AgentTest {
         // A probe that matches the current path and profile, made now if the choice changed.
         let probe = await model.ensureProbe(for: adapter)
         // Read after the wait, so the program, model, profile and secrets match.
-        let choice = model.settings.choice(for: adapter)
+        let setting = model.modelSetting(for: adapter)
         let input = CommitMessageInput(
             patch: "diff --git a/hello.txt b/hello.txt\n--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-hello\n+hello, world\n",
             filesChanged: 1, insertions: 1, deletions: 1, truncated: false, excludedPaths: [],
@@ -178,8 +180,8 @@ enum AgentTest {
             let env = try model.environment(for: adapter)
             let request = buildCommitMessageRequest(
                 adapter: adapter, binaryPath: probe?.binaryPath, input: input,
-                instruction: commitMessagePresets().first?.instruction ?? "", model: choice.model,
-                effort: choice.effort, profileEnv: env.profileEnv, secretEnv: env.secretEnv,
+                instruction: commitMessagePresets().first?.instruction ?? "", model: setting.model,
+                effort: setting.effort, profileEnv: env.profileEnv, secretEnv: env.secretEnv,
                 timeoutSecs: 120)
             let id = try model.startRun(request)
             guard let snapshot = await model.finish(id) else { return "The test did not finish." }

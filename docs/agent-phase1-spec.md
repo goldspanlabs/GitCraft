@@ -10,7 +10,7 @@ This is the build spec for phase 1 of [`agent-review-design.md`](agent-review-de
 
 - Two built-in agent adapters: **Claude Code** and **Codex CLI**.
 - Discovery of an installed agent: where it is, its version, whether it is signed in.
-- Profiles per agent (environment variables, with secrets in the macOS Keychain), a default model and effort per task, and a Test agent action.
+- Profiles per agent (environment variables, with secrets in the macOS Keychain), an effort tier per agent, and a Test agent action.
 - A process supervisor in the Rust core: queue, concurrency cap, timeouts, cancellation, output limits, and a polled event log.
 - The first task, **commit message generation**: a Generate button in the commit composer.
 - The **Agents** pane in Settings (the Tower baseline: state, how to sign in, Re-check, Test agent, profiles).
@@ -384,7 +384,7 @@ New and changed files:
 
 | File | What it does |
 |---|---|
-| `Agents/AgentSettings.swift` | `Codable` model for `agents.json`: version, the AI switch, a choice per agent (path, profile, model, effort), profiles, the commit message agent, style and custom prompt. A setting missing from an older file takes its default. No secrets. |
+| `Agents/AgentSettings.swift` | `Codable` model for `agents.json`: version, the AI switch, a choice per agent (path, profile, tier), profiles, the commit message agent, style and custom prompt. A setting missing from an older file takes its default. No secrets. |
 | `Agents/AgentKeychain.swift` | Store, read, and delete secret values in the macOS Keychain (service `GitCraft.agent-secrets`, account `<profile id>/<variable name>`). Tests use a real Keychain under services of their own, and are skipped where none can be written. |
 | `Agents/AgentModel.swift` | App-level `ObservableObject` that owns the `AgentSupervisor` and the discovery results, and polls a run (about every 250 ms) while it is active. |
 | `Agents/AgentsSettingsView.swift`, `AgentRow.swift`, `ProfilesSheet.swift` | The Agents pane, an agent's row, and the profiles sheet, described below. |
@@ -392,16 +392,18 @@ New and changed files:
 | `State/RepoTab+CommitMessage.swift` | `generateCommitMessage()` and `cancelCommitMessageGeneration()`, with the progress in `CommitMessageGeneration`. Builds the input off the main actor, starts the run, polls it, then sets the draft. |
 | `Inspector/InspectorView.swift` | The Generate button and style menu beside the commit summary. |
 
-**Agents pane:** while AI features are off it shows only the switch and its explanation, and no agent is checked. With them on it shows the commit message agent and style, one row per agent, and **Advanced ▸ Environment profiles ▸ Manage…**, which opens the profiles in a sheet. Agent rows start collapsed and show the name and state badge; the rest appears when a row is expanded.
+**Agents pane:** while AI features are off it shows only the switch and its explanation, and no agent is checked. With them on it shows the commit message agent and style, one card per agent, and **Advanced ▸ Environment profiles ▸ Manage…**, which opens the profiles in a sheet. Agent cards start collapsed and show the name and state badge; the rest appears when a card is expanded.
 
-Per agent row:
+Per agent card:
 
-- Name, state badge (*Ready*, *Signed out*, *Not installed*, *Using key or endpoint*, *Can't tell*), the found path and version, and where it was found.
-- A custom path field with a Browse button. *Not installed* also shows the install command with a Copy button.
+- Name and state badge (*Ready*, *Signed out*, *Not installed*, *Using key or endpoint*, *Can't tell*). Hovering the badge shows the found path, the version and where it was found.
+- Effort: *Efficiency* (haiku or luna, medium effort), *Balance* (sonnet or sol, medium; the default) or *Intelligence* (opus or astra, high). It picks the model too, so there is no model choice. Profile appears once one exists. Codex's model names come from `model/list` on `codex app-server`, asked during a check with no prompt and no secret values; the newest visible `gpt-<version>-<family>` is used. If the tier's family can't be found, the run uses Codex's default model at the tier's effort, with a note on the card.
+- A Program row only when the program isn't found, has a problem, or was chosen by hand, with **Change…** (*Choose program…*, *Use the one found*). Otherwise a **⋯** menu offers *Choose program…*.
+- *Not installed* shows the install command with a Copy button.
 - *Signed out:* the sign-in command (`claude auth login` or `codex login`) with a Copy button, and a Re-check button.
 - Test agent: starts a tiny run through the selected profile and shows success, an authentication error, or an unreachable endpoint, with secrets redacted.
 - Profiles (in the sheet): a name and a table of variables with a **secret** toggle (secret values go to the Keychain and show masked). Each agent row picks its profile, once one exists.
-- Defaults: model and effort for commit messages (model: Agent default, presets, or a custom field; effort: Default, Low, Medium, High, Max).
+- Defaults: *Balance*. Model and effort saved by an earlier version are ignored.
 - Switch: **Enable AI features**, off until the user turns it on. Turning it on shows a one-time notice naming which agent will receive staged diffs.
 
 **Generate button:**
@@ -461,7 +463,7 @@ Every command was run with the environment the app builds (empty, plus the base 
 
 **Codex could act, not just answer (fixed).** With the original flags, a run could use the shell (a test prompt read a file outside the working folder), ChatGPT app connectors, and image generation. A user's `~/.codex/rules` that allow commands such as `git push` apply to it. The staged diff is untrusted text, so this was open to prompt injection. The adapter now passes `--ignore-rules` and switches the features off. With `features.code_mode_host=false` a prompt that asked the model to read a file or call a test MCP server got nothing: current models reach every tool through code mode. **Limits:** MCP servers in `config.toml` are still started (their tools were not callable), and a custom provider model that calls tools directly, not through code mode, might still reach an MCP tool. `--ignore-user-config` would close that but also drops the user's model and provider settings. Re-check this when Codex is updated.
 
-**Models and effort.** `--model haiku` resolved to `claude-haiku-5-5`; `sonnet` and `opus` are listed aliases. Codex model names depend on the account (`codex debug models` lists them, but it is a debug command), so no presets are offered. The listed Codex models accept `low` to `max`, so `xhigh` and `max` were added. Some also accept `ultra`, which is not offered.
+**Models and effort.** `--model haiku` resolved to `claude-haiku-5-5`; `sonnet` and `opus` are listed aliases. Codex model names depend on the account and carry versions, so GitCraft reads them from `model/list` and uses the newest luna, sol and astra. The listed Codex models accept `low` to `max`, so `xhigh` and `max` were added. Some also accept `ultra`, which is not offered.
 
 **Discovery in the app.** Opened with a Dock-like `PATH`, the app found a broken Homebrew install of Codex before the working one in `~/.local/bin`. **Fixed** (see section 5).
 
@@ -521,7 +523,7 @@ Small pull requests, each leaving the project building and the existing tests pa
 | M2 | Discovery and status | `quick.rs` (short commands with a time limit, in their own process group), `discovery.rs`, `status.rs`, `probe.rs`, the shared `augmented_path`, and the `serde_json` dependency. **Done.** Caching of probe results and the UDL wrapper `probe_agent` (which uses `DiscoveryEnv::from_process()`) come in M5 and M6. | Rust tests: discovery, status, probe, and quick commands (42 tests). |
 | M3 | Supervisor | `adapters/mod.rs` (the `Adapter` trait and registry), `runner.rs`, `supervisor.rs`, `supervisor_tests.rs`, and two follow-ups from review of M2: an unfinished last line is dropped when a reader is stopped before its pipe closes, and a Codex status printed to standard error is read. **Done.** | Rust tests: supervisor (40 tests), including process groups, timeouts, SIGTERM-ignoring agents, cancel at every point, the cap, output limits, redaction, and shutdown. |
 | M4 | Adapters and commit message core | `adapters/claude.rs`, `adapters/codex.rs` (checked against the real programs afterwards, see section 12), `tasks/commit_message.rs` (prompt presets, request, parsing), `src/commit_message.rs` (`RepoSession::commit_message_input`). **Done.** | Rust tests: adapters, the task, input building on real temporary repositories (16 tests), and end-to-end runs through the supervisor with scripts standing in for the programs. |
-| M5 | UDL and bindings | The interface from section 4 in `gitcraft_core.udl`, with the functions the app calls in `agents/interface.rs`, and `RepoSession.commit_message_input`. Also exposed for the app's use: `agent_display_name`, `agent_binary_name`, `agent_sign_in_command`, `agent_install_hint`, `agent_model_presets`, `agent_effort_levels`, and `commit_message_presets`. **Done.** `AgentSupervisor.start_run` reports a refused request with `GitCraftError`. The generated Swift (checked by running `uniffi-bindgen` on Linux, not compiled) is `AgentSupervisor(maxConcurrent:)`, `startRun(request:)`, `pollEvents(runId:afterSeq:)`, `snapshot(runId:)`, `listRuns()`, `cancel(runId:)`, `shutdown()`, `probeAgent(adapter:customPath:profileEnv:secretNames:)`, `buildCommitMessageRequest(...)`, `parseCommitMessageResult(resultText:)`, and `RepoSession.commitMessageInput(options:)`. | `cargo build` runs the scaffolding generation, `uniffi-bindgen` generates Swift, and the Rust tests pass. `make test-swift` needs a Mac. |
+| M5 | UDL and bindings | The interface from section 4 in `gitcraft_core.udl`, with the functions the app calls in `agents/interface.rs`, and `RepoSession.commit_message_input`. Also exposed for the app's use: `agent_display_name`, `agent_binary_name`, `agent_sign_in_command`, `agent_install_hint`, `resolve_agent_model`, and `commit_message_presets`. **Done.** `AgentSupervisor.start_run` reports a refused request with `GitCraftError`. The generated Swift (checked by running `uniffi-bindgen` on Linux, not compiled) is `AgentSupervisor(maxConcurrent:)`, `startRun(request:)`, `pollEvents(runId:afterSeq:)`, `snapshot(runId:)`, `listRuns()`, `cancel(runId:)`, `shutdown()`, `probeAgent(adapter:customPath:profileEnv:secretNames:)`, `buildCommitMessageRequest(...)`, `parseCommitMessageResult(resultText:)`, and `RepoSession.commitMessageInput(options:)`. | `cargo build` runs the scaffolding generation, `uniffi-bindgen` generates Swift, and the Rust tests pass. `make test-swift` needs a Mac. |
 | M6 | Swift state | `AgentSettings`, `AgentKeychain`, `AgentModel`, `SettingsView` tabs. **Done.** | Swift unit tests on macOS (`AgentSettingsTests`). |
 | M7 | Agents pane | `AgentsSettingsView` and its states. **Done.** | Manual check on macOS and UI tests under the label. |
 | M8 | Generate button | `RepoTab+CommitMessage`, the composer button, presets, privacy notice. **Done.** | UI tests and a manual run with a real agent. |

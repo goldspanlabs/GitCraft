@@ -265,6 +265,13 @@ final class AgentModel: ObservableObject {
 
     // MARK: Runs
 
+    /// The model and effort the saved tier runs, using what the last check listed.
+    func modelSetting(for adapter: AgentAdapter) -> AgentModelSetting {
+        resolveAgentModel(
+            adapter: adapter, tier: settings.choice(for: adapter).modelTier,
+            available: probe(for: adapter)?.models ?? [])
+    }
+
     func startRun(_ request: RunRequest) throws -> String {
         try supervisor.startRun(request: request)
     }

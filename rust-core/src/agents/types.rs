@@ -68,6 +68,9 @@ pub struct AgentProbe {
     pub auth_detail: Option<String>,
     /// A message the Agents pane can show.
     pub problem: Option<String>,
+    /// The newest model of each family a Codex program listed. Empty for Claude Code, and when
+    /// the list could not be read.
+    pub models: Vec<super::AgentListedModel>,
 }
 
 /// One environment variable passed to an agent.

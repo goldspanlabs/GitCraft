@@ -39,6 +39,34 @@ final class SettingsWindowTests: XCTestCase {
         XCTAssertNil(window.attachedSheet, "Escape closes it")
     }
 
+    /// The window's toolbar insets the form, and the insets move with the window's height. A
+    /// height that counted them resized the window without end, which crashed the app.
+    func testAgentsPaneHeightLeavesOutTheToolbarInsets() async throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathComponent("agents.json")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let model = AgentModel(
+            store: AgentSettingsStore(url: url), secrets: InMemoryAgentSecretStore(),
+            supervisor: AgentSupervisor(maxConcurrent: 1))
+        let host = NSHostingController(rootView: AgentsSettingsView(model: model))
+        _ = NSApplication.shared
+        let window = NSWindow(contentViewController: host)
+        window.isReleasedWhenClosed = false
+        window.styleMask.insert(.fullSizeContentView)
+        window.toolbar = NSToolbar()
+        window.toolbarStyle = .preference
+        window.setFrameOrigin(NSPoint(x: -4000, y: -4000))
+        window.orderBack(nil)
+        defer { window.close() }
+        try await Task.sleep(for: .seconds(1))
+
+        let inset = host.view.safeAreaInsets.top
+        XCTAssertGreaterThan(inset, 0, "the toolbar insets the form")
+        // With AI features off the form is one toggle and its explanation, about 120 points. The
+        // fitting size adds the inset once, so a pane that counts it too is that much taller.
+        XCTAssertLessThan(host.view.fittingSize.height - inset, 150)
+    }
+
     private func open<V: View>(_ view: V) -> NSWindow {
         _ = NSApplication.shared
         let window = NSWindow(contentViewController: NSHostingController(rootView: view))

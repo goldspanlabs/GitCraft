@@ -41,6 +41,7 @@ struct AgentStandIn {
             if [ -f '\(signedOut.path)' ]; then echo '{"loggedIn": false}'; exit 1; fi
             echo '{"loggedIn": true}' ;;
           login) echo 'Logged in using a stand-in' >&2 ;;
+          app-server) exit 0 ;;
           exec)
             # Codex: the answer goes in the file named after -o.
             run "$@"
