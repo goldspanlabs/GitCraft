@@ -18,20 +18,62 @@ pub enum Selection<'a> {
     All,
 }
 
-fn selected<'a>(detail: &'a ReviewDetail, selection: Selection<'_>) -> Vec<&'a Comment> {
-    let mut chosen: Vec<&Comment> = detail
+/// The comments to export, and how many accepted ones were left out for belonging to an
+/// earlier commit.
+struct Chosen<'a> {
+    comments: Vec<&'a Comment>,
+    earlier_left_out: usize,
+}
+
+/// Both exports name the review's current head. By default only comments made against that
+/// head are included, since the path and lines of an older one may have moved or gone. A
+/// comment picked by id, or an export of everything, may include older ones, and each of those
+/// says which commit it was made against.
+fn selected<'a>(detail: &'a ReviewDetail, selection: Selection<'_>) -> Chosen<'a> {
+    let head = detail.review.head_oid.as_str();
+    let mut earlier_left_out = 0;
+    let mut comments: Vec<&Comment> = detail
         .comments
         .iter()
         .filter(|c| match selection {
-            Selection::Accepted => c.status == CommentStatus::Accepted,
+            Selection::Accepted => {
+                let accepted = c.status == CommentStatus::Accepted;
+                if accepted && c.commit_oid != head {
+                    earlier_left_out += 1;
+                }
+                accepted && c.commit_oid == head
+            }
             Selection::Ids(ids) => ids.contains(&c.id),
             Selection::All => true,
         })
         .collect();
-    chosen.sort_by(|a, b| {
+    comments.sort_by(|a, b| {
         (&a.path, a.line_start, a.line_end, &a.id).cmp(&(&b.path, b.line_start, b.line_end, &b.id))
     });
-    chosen
+    Chosen {
+        comments,
+        earlier_left_out,
+    }
+}
+
+/// A note for a comment made against a commit other than the head the export names.
+fn earlier_commit_note(comment: &Comment, head: &str) -> Option<String> {
+    (comment.commit_oid != head).then(|| {
+        format!(
+            "made against an earlier commit, {}, so its lines may have moved",
+            inline_code(short(&comment.commit_oid))
+        )
+    })
+}
+
+fn left_out_note(count: usize) -> Option<String> {
+    (count > 0).then(|| {
+        format!(
+            "{count} accepted comment{} made against earlier commits {} not included.",
+            if count == 1 { "" } else { "s" },
+            if count == 1 { "is" } else { "are" }
+        )
+    })
 }
 
 /// The user's wording if they edited it, else the agent's explanation.
@@ -132,7 +174,10 @@ fn base_name(base_ref: &str) -> &str {
 /// The comments as a Markdown review, grouped by file.
 pub fn review_as_markdown(detail: &ReviewDetail, selection: Selection<'_>) -> String {
     let review = &detail.review;
-    let comments = selected(detail, selection);
+    let Chosen {
+        comments,
+        earlier_left_out,
+    } = selected(detail, selection);
     let when = review.last_reviewed_at_ms.unwrap_or(review.updated_at_ms);
     let mut out = format!(
         "# Review of {} against {}\n\nCommit {} · {} · {} comment{}\n\n",
@@ -143,6 +188,9 @@ pub fn review_as_markdown(detail: &ReviewDetail, selection: Selection<'_>) -> St
         comments.len(),
         if comments.len() == 1 { "" } else { "s" },
     );
+    if let Some(note) = left_out_note(earlier_left_out) {
+        out.push_str(&format!("_{note}_\n\n"));
+    }
     if comments.is_empty() {
         out.push_str("_No comments selected._\n");
         return out;
@@ -165,6 +213,9 @@ pub fn review_as_markdown(detail: &ReviewDetail, selection: Selection<'_>) -> St
                 format!(", {category}")
             },
         ));
+        if let Some(note) = earlier_commit_note(comment, &review.head_oid) {
+            out.push_str(&format!("_This comment was {note}._\n\n"));
+        }
         let body = wording(comment);
         if !body.trim().is_empty() {
             out.push_str(&quoted(body));
@@ -187,7 +238,10 @@ pub fn review_as_markdown(detail: &ReviewDetail, selection: Selection<'_>) -> St
 /// the reviewer pasted are not included.
 pub fn review_as_prompt(detail: &ReviewDetail, selection: Selection<'_>) -> String {
     let review = &detail.review;
-    let comments = selected(detail, selection);
+    let Chosen {
+        comments,
+        earlier_left_out,
+    } = selected(detail, selection);
     let mut out = format!(
         "Address the review comments below on branch {} (commit {}, compared with {}). \
          Make the smallest change that fixes each point, and change nothing else.\n\n",
@@ -195,23 +249,34 @@ pub fn review_as_prompt(detail: &ReviewDetail, selection: Selection<'_>) -> Stri
         inline_code(short(&review.head_oid)),
         inline_code(base_name(&review.base_ref)),
     );
+    if let Some(note) = left_out_note(earlier_left_out) {
+        out.push_str(&format!("{note}\n\n"));
+    }
     if comments.is_empty() {
         out.push_str("There are no comments to address.\n");
         return out;
     }
     for (number, comment) in comments.iter().enumerate() {
+        let item = number + 1;
+        // Everything under a numbered item lines up with its text, however many digits the
+        // number has. Less than that, and a Markdown renderer ends the item.
+        let indent = " ".repeat(format!("{item}. ").len());
         out.push_str(&format!(
-            "{}. {} ({:?}): {}\n",
-            number + 1,
+            "{item}. {} ({:?}): {}\n",
             inline_code(&place(comment)),
             comment.severity,
             single_line(&comment.title),
         ));
+        if let Some(note) = earlier_commit_note(comment, &review.head_oid) {
+            out.push_str(&format!("{indent}(This comment was {note}.)\n"));
+        }
         let body = wording(comment);
         if !body.trim().is_empty() {
-            out.push_str("   Problem:\n");
-            for line in body.trim().lines() {
-                out.push_str(&format!("   {line}\n"));
+            out.push_str(&format!("{indent}Problem:\n"));
+            // Quoted, so a fence or a heading inside the explanation ends with the quote and
+            // cannot swallow the items after it.
+            for line in quoted(body).lines() {
+                out.push_str(&format!("{indent}{line}\n"));
             }
         }
         if let Some(patch) = comment
@@ -219,9 +284,11 @@ pub fn review_as_prompt(detail: &ReviewDetail, selection: Selection<'_>) -> Stri
             .as_deref()
             .filter(|p| !p.trim().is_empty())
         {
-            out.push_str("   A possible change (check it before using):\n");
+            out.push_str(&format!(
+                "{indent}A possible change (check it before using):\n"
+            ));
             for line in fenced(patch).lines() {
-                out.push_str(&format!("   {line}\n"));
+                out.push_str(&format!("{indent}{line}\n"));
             }
         }
         out.push('\n');

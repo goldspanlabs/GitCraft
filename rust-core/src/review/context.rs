@@ -477,24 +477,27 @@ fn parse_name_status(raw: &str) -> Vec<(char, String)> {
     out
 }
 
-/// Reads `git log` output of the form `oid US subject US body RS`.
+/// Reads `git log` output made with `--format=%H%x00%s%x00%b%x00`.
+///
+/// Git does not allow a NUL byte in a commit message, so a NUL is the only thing that ends a
+/// field, and no commit body can imitate a field or a record. Whatever follows the last NUL is
+/// dropped: after a complete output it is only a line break, and after one that was cut short
+/// it is the start of a field that never finished. A record that lacks fields is dropped.
 fn parse_log(raw: &str) -> Vec<ContextCommit> {
-    raw.split('\u{1e}')
+    let mut pieces: Vec<&str> = raw.split('\0').collect();
+    pieces.pop();
+    pieces
+        .chunks_exact(3)
         .filter_map(|record| {
-            let record = record.trim_start_matches('\n');
-            let mut parts = record.splitn(3, '\u{1f}');
-            let oid = parts.next()?.trim();
-            let subject = parts.next()?.trim();
-            let body = parts.next().unwrap_or("").trim();
-            // A commit body can hold the record and field separators, so a piece of one can
-            // look like a record. Only a full object id starts a real one.
+            let oid = record[0].trim_start_matches('\n').trim();
+            // Not needed for framing, but the short id is sliced from it, so be sure of it.
             if !is_oid(oid) {
                 return None;
             }
             Some(ContextCommit {
                 short_oid: oid[..7].to_owned(),
-                subject: subject.to_owned(),
-                body: first_chars(body, MAX_COMMIT_BODY_CHARS).to_owned(),
+                subject: record[1].trim().to_owned(),
+                body: first_chars(record[2].trim(), MAX_COMMIT_BODY_CHARS).to_owned(),
             })
         })
         .collect()
@@ -915,33 +918,39 @@ impl RepoSession {
         let focus_map = focus_map(&focus_inputs);
 
         // Commit messages, oldest first. A long branch keeps its oldest and newest commits.
-        let format = "--format=%H%x1f%s%x1f%b%x1e";
+        let format = "--format=%H%x00%s%x00%b%x00";
         let range = format!("{mb}..{head}");
         let total = plan.commit_count;
-        let commits_all = {
-            let (oldest, _) = git_cli::run_capped(
+        let half = MAX_COMMITS_SHOWN / 2;
+        let oldest = {
+            // A read that stops at the limit shows as fewer commits than the branch has.
+            let (raw, _) = git_cli::run_capped(
                 &self.path,
                 &["log", "--reverse", "-n", "100000", format, &range],
                 &[],
                 512 * 1024,
             )?;
-            parse_log(&String::from_utf8_lossy(&oldest))
+            parse_log(&String::from_utf8_lossy(&raw))
         };
-        let commits_raw =
-            if commits_all.len() > MAX_COMMITS_SHOWN || total as usize > MAX_COMMITS_SHOWN {
-                let half = MAX_COMMITS_SHOWN / 2;
-                let newest = git_cli::run(
-                    &self.path,
-                    &["log", "-n", &half.to_string(), format, &range],
-                )?;
-                let mut newest = parse_log(&newest);
-                newest.reverse();
-                let mut combined: Vec<ContextCommit> = commits_all.into_iter().take(half).collect();
-                combined.extend(newest);
-                combined
-            } else {
-                commits_all
-            };
+        let long_branch = total as usize > MAX_COMMITS_SHOWN;
+        let head_len = if long_branch {
+            half.min(oldest.len())
+        } else {
+            oldest.len()
+        };
+        // The newest commits are read whenever the first read did not reach them: a branch of
+        // more than 100 commits, or a read that was cut short by long commit messages.
+        let tail_len = (total as usize).saturating_sub(head_len).min(half);
+        let mut commits_raw: Vec<ContextCommit> = oldest.into_iter().take(head_len).collect();
+        if tail_len > 0 {
+            let newest = git_cli::run(
+                &self.path,
+                &["log", "-n", &tail_len.to_string(), format, &range],
+            )?;
+            let mut newest = parse_log(&newest);
+            newest.reverse();
+            commits_raw.extend(newest);
+        }
         let (commits, commits_omitted) = fit_commits(commits_raw, total);
 
         // Guidance, from the commit under review.
@@ -1101,7 +1110,7 @@ mod tests {
     #[test]
     fn the_log_is_parsed_and_long_commit_text_is_cut_to_the_limit() {
         let raw = format!(
-            "{a}\u{1f}Add login\u{1f}Body line\n\nmore\u{1e}\n{b}\u{1f}Fix it\u{1f}\u{1e}\n",
+            "{a}\0Add login\0Body line\n\nmore\0\n{b}\0Fix it\0\0\n",
             a = "a".repeat(40),
             b = "b".repeat(40)
         );
@@ -1109,6 +1118,7 @@ mod tests {
         assert_eq!(commits.len(), 2);
         assert_eq!(commits[0].short_oid, "aaaaaaa");
         assert_eq!(commits[0].body, "Body line\n\nmore");
+        assert_eq!(commits[1].subject, "Fix it");
         assert_eq!(commits[1].body, "");
 
         let many: Vec<ContextCommit> = (0..400)
@@ -1124,17 +1134,39 @@ mod tests {
     }
 
     #[test]
-    fn a_commit_body_that_imitates_the_log_format_cannot_make_a_fake_commit_or_panic() {
+    fn a_commit_body_cannot_forge_a_record_whatever_it_contains() {
         let real = "a".repeat(40);
-        let raw = format!(
-            "{real}\u{1f}Real commit\u{1f}Body\n\u{1e}éééé\u{1f}fake subject\u{1f}fake body\u{1e}\n\
-             \u{1e}{}\u{1f}uppercase hex is not an id\u{1f}\u{1e}",
-            "A".repeat(40)
+        let forged_oid = "f".repeat(40);
+        // A body that holds every separator an older format used, a valid-looking object id,
+        // and multi-byte text. None of it can end a field, because only a NUL can.
+        let body = format!(
+            "Real body\n\u{1e}{forged_oid}\u{1f}forged subject\u{1f}forged body\u{1e}\nééé"
         );
+        let raw = format!("{real}\0Real commit\0{body}\0\n");
         let commits = parse_log(&raw);
         assert_eq!(commits.len(), 1);
         assert_eq!(commits[0].subject, "Real commit");
+        assert!(
+            commits[0].body.contains("forged subject"),
+            "kept as plain body text"
+        );
         assert_eq!(commits[0].short_oid, "aaaaaaa");
+    }
+
+    #[test]
+    fn a_log_cut_short_keeps_only_the_commits_that_are_whole() {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        // The second commit's body was cut off: no NUL ends it.
+        let cut = format!("{a}\0One\0Body\0\n{b}\0Two\0A body that was cut off in the mi");
+        let commits = parse_log(&cut);
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].subject, "One");
+        // Cut after the subject, or after the oid.
+        assert_eq!(parse_log(&format!("{a}\0One\0Body\0\n{b}\0Two")).len(), 1);
+        assert_eq!(parse_log(&format!("{a}\0One\0Body\0\n{b}")).len(), 1);
+        assert!(parse_log("").is_empty() && parse_log("\0").is_empty());
+        // A record that is not an object id is dropped.
+        assert!(parse_log(&format!("{}\0S\0B\0", "A".repeat(40))).is_empty());
     }
 
     fn commit(n: usize, body_len: usize) -> ContextCommit {

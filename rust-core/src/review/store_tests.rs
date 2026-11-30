@@ -600,12 +600,12 @@ fn a_file_that_was_replaced_before_the_lock_was_taken_is_not_moved_aside() {
     // one there. The good one must stay.
     fs::write(&path, b"{ valid json now, replaced }").unwrap_or_default();
     fs::write(&path, br#"{"schema_version":1,"items":[]}"#).unwrap();
-    store.quarantine(&path, false);
+    store.quarantine::<ListFile<Comment>>(&path, false);
     assert!(path.exists(), "a good file was moved aside");
 
     // A file that is still damaged is moved, and kept.
     fs::write(&path, b"{ not json").unwrap();
-    store.quarantine(&path, false);
+    store.quarantine::<ListFile<Comment>>(&path, false);
     assert!(!path.exists());
     let kept = fs::read_dir(path.parent().unwrap())
         .unwrap()
@@ -1399,4 +1399,74 @@ fn separate_processes_do_not_lose_each_others_comments() {
     ids.sort();
     ids.dedup();
     assert_eq!(ids.len(), 45);
+}
+
+// ----- a file that is valid JSON but the wrong shape is damaged too -----
+
+#[test]
+fn a_file_of_the_wrong_shape_is_set_aside_so_the_review_can_be_used_again() {
+    let (dir, store) = store();
+    let review = make(&store);
+    let folder = review_dir(&dir, &review.id);
+    // Each of these parses as JSON, but not as what the file should hold.
+    for (file, text) in [
+        ("comments.json", r#"{"schema_version":1,"items":[{}]}"#),
+        ("runs.json", r#"{"schema_version":1,"items":"not a list"}"#),
+        ("instructions.json", r#"{"schema_version":1,"items":[7]}"#),
+    ] {
+        fs::write(folder.join(file), text).unwrap();
+        assert!(store.read_review(&review.id).is_err(), "{file}");
+        assert!(!folder.join(file).exists(), "{file} was not set aside");
+        assert!(
+            fs::read_dir(&folder).unwrap().flatten().any(|e| e
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!("{file}.corrupt-"))),
+            "{file} was not kept"
+        );
+        // The next read, and a write, work.
+        assert!(store.read_review(&review.id).is_ok(), "{file}");
+    }
+    store
+        .add_comment(&review.id, comment(CommentOrigin::Human, None))
+        .unwrap();
+}
+
+#[test]
+fn a_review_file_of_the_wrong_shape_is_set_aside_by_the_list_and_by_a_read() {
+    let (dir, store) = store();
+    let review = make(&store);
+    let path = review_dir(&dir, &review.id).join("review.json");
+    fs::write(&path, r#"{"schema_version":1,"id":42}"#).unwrap();
+    let list = store.list_reviews().unwrap();
+    assert!(matches!(
+        list[0].problem,
+        Some(ReviewProblem::Damaged { .. })
+    ));
+    assert!(!path.exists(), "the list left a damaged file in place");
+
+    let second = make(&store);
+    let path = review_dir(&dir, &second.id).join("review.json");
+    fs::write(&path, r#"{"schema_version":1,"id":"x"}"#).unwrap();
+    assert!(store.read_review(&second.id).is_err());
+    assert!(!path.exists(), "a read left a damaged file in place");
+}
+
+#[test]
+fn appending_to_a_long_conversation_does_not_misplace_the_line_break() {
+    let (dir, store) = store();
+    let review = make(&store);
+    for n in 0..200 {
+        store
+            .append_message(&review.id, message(&format!("message {n}")))
+            .unwrap();
+    }
+    let text = fs::read_to_string(review_dir(&dir, &review.id).join("conversation.jsonl")).unwrap();
+    assert_eq!(text.lines().count(), 200);
+    assert!(text.ends_with('\n') && !text.contains("\n\n"));
+    let conversation = store.read_review(&review.id).unwrap().conversation;
+    assert_eq!(
+        (conversation.messages.len(), conversation.dropped_lines),
+        (200, 0)
+    );
 }

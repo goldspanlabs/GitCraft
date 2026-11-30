@@ -611,6 +611,16 @@ P1 and P2 do not need a Mac. P0 and P5 to P10 verification does. The order can c
 - **A follow-up replays the substance of each comment** (explanation, the user's wording, suggested change, category), not just its title and place.
 - **A message keeps what it points at.** `build_follow_up_prompt` takes the new message as a `Message`, and a pointer to a comment or a file and lines is shown in the thread and on the new message.
 
+**Second round (Copilot's re-review, 7 more findings).** Again each was checked first, and each was real.
+
+- **The quarantine recheck uses the file's own type.** My first fix re-read a damaged file as generic JSON, so a file that was valid JSON but the wrong shape (`{"items":[{}]}`) was never set aside, and every later read failed. It now re-reads as the type the caller failed on.
+- **Commit messages are read with NUL framing.** Git forbids a NUL in a commit message, so `%H%x00%s%x00%b%x00` cannot be forged by any body, which checking the shape of an object id could not guarantee. A field or record cut short by the size limit is dropped.
+- **The newest commits are fetched whenever the first read did not reach them**, not only for branches over 100 commits. Thirty commits with 20 KiB bodies exceed the 512 KiB read, and used to lose the newest one.
+- **Exports are scoped to the head they name.** The default export includes only accepted comments made against `review.head_oid`, and says how many accepted ones from earlier commits were left out. A comment picked by id, or an export of all, may include older ones, and each says which commit it was made against.
+- **The prompt export quotes explanations and indents by the item number's width** (three spaces for 1 to 9, four from 10), so an unclosed fence in item 10 cannot swallow the items after it.
+- **A follow-up keeps the review's focus settings.** The security, tests, API, and scope lines are in its instruction, as in the first prompt.
+- **A conversation append reads only the last byte** of the file, not the whole file, so a long conversation does not cost a full read for each entry while the store lock is held.
+
 **A bug the tests found in this milestone.** `detect_references` sliced text at byte offsets and would have panicked on a Context containing a character like "é" at the wrong place. It is fixed, and a test with accented and emoji text covers it.
 
 **Not checked.** Everything ran on Linux with a recent git. The 2.39 behaviour of the generated-file rule follows from reading git's behaviour and the guarded test, and the `rust-oldest-git` CI job is what will exercise it.

@@ -418,3 +418,41 @@ fn a_message_that_points_at_a_comment_or_a_line_keeps_its_target() {
     assert!(plain.stdin.contains("[reviewer] Plain\n"));
     assert!(!plain.stdin.contains("(about"));
 }
+
+#[test]
+fn a_follow_up_keeps_the_focus_the_review_was_started_with() {
+    let mut context = ctx();
+    let plain = build_follow_up_prompt(
+        &context,
+        ReviewDepth::Standard,
+        &[],
+        &[],
+        &message(MessageRole::User, "Why?"),
+    );
+    assert!(!plain.instruction.contains("Pay particular attention"));
+    assert!(!plain.instruction.contains("scope creep"));
+
+    context.focus = FocusToggles {
+        security: true,
+        tests: false,
+        api: true,
+        scope: true,
+    };
+    let focused = build_follow_up_prompt(
+        &context,
+        ReviewDepth::Thorough,
+        &[],
+        &[],
+        &message(MessageRole::User, "Why?"),
+    );
+    for needle in [FOCUS_SECURITY, FOCUS_API, FOCUS_SCOPE, DEPTH_THOROUGH] {
+        assert!(focused.instruction.contains(needle), "{needle}");
+    }
+    assert!(!focused.instruction.contains(FOCUS_TESTS));
+    // The same lines the first prompt carried, and still none of the user's own text.
+    let first = build_review_prompt(&context, ReviewDepth::Thorough, &[]).instruction;
+    for needle in [FOCUS_SECURITY, FOCUS_API, FOCUS_SCOPE] {
+        assert!(first.contains(needle));
+    }
+    assert!(!focused.instruction.contains("feature"));
+}

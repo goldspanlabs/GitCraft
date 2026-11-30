@@ -7,7 +7,7 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     os::unix::io::AsRawFd,
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -250,8 +250,9 @@ impl ReviewStore {
     /// Moves a damaged file aside, but only if it is still damaged once the lock is held. A
     /// writer may have replaced it with a good file between the failed read and now, and that
     /// file must not be moved. `locked` says the caller already holds the lock, which cannot
-    /// be taken twice.
-    fn quarantine(&self, path: &Path, locked: bool) {
+    /// be taken twice. `T` is the type the caller failed to read the file as: a file that is
+    /// valid JSON but the wrong shape is damaged too, and must be judged the same way.
+    fn quarantine<T: DeserializeOwned>(&self, path: &Path, locked: bool) {
         let _guard = if locked {
             None
         } else {
@@ -260,7 +261,7 @@ impl ReviewStore {
                 Err(_) => return,
             }
         };
-        if let Err(FileProblem::Damaged(_)) = read_json::<serde_json::Value>(path) {
+        if let Err(FileProblem::Damaged(_)) = read_json::<T>(path) {
             set_aside(path);
         }
     }
@@ -277,7 +278,7 @@ impl ReviewStore {
                 Err(FileProblem::Damaged("the id does not match".into()).into_error("main file"))
             }
             Err(FileProblem::Damaged(reason)) => {
-                self.quarantine(&path, locked);
+                self.quarantine::<Review>(&path, locked);
                 Err(FileProblem::Damaged(reason).into_error("main file"))
             }
             Err(other) => Err(other.into_error("main file")),
@@ -299,7 +300,7 @@ impl ReviewStore {
             Ok(list) => Ok(list.items),
             Err(FileProblem::Missing) => Ok(Vec::new()),
             Err(FileProblem::Damaged(reason)) => {
-                self.quarantine(&path, locked);
+                self.quarantine::<ListFile<T>>(&path, locked);
                 Err(FileProblem::Damaged(reason).into_error(file))
             }
             Err(other) => Err(other.into_error(file)),
@@ -480,7 +481,7 @@ impl ReviewStore {
                             reason: "the main file is missing".into(),
                         },
                         Err(FileProblem::Damaged(reason)) => {
-                            self.quarantine(&path, false);
+                            self.quarantine::<Review>(&path, false);
                             ReviewProblem::Damaged { reason }
                         }
                     };
@@ -869,18 +870,25 @@ impl ReviewStore {
         let path = dir.join("conversation.jsonl");
         let mut line = serde_json::to_string(entry).map_err(GitCraftError::from_display)?;
         line.push('\n');
-        let needs_break = match fs::read(&path) {
-            Ok(bytes) => bytes.last().is_some_and(|b| *b != b'\n'),
-            Err(_) => false,
-        };
-        if needs_break {
-            line.insert(0, '\n');
-        }
+        // Reads and writes both work on this handle, and every write goes to the end. Only the
+        // last byte is looked at, so a long conversation does not cost a read of all of it
+        // for each new entry.
         let mut file = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(&path)
             .map_err(GitCraftError::from_display)?;
+        let length = file.metadata().map_err(GitCraftError::from_display)?.len();
+        if length > 0 {
+            let mut last = [0u8; 1];
+            let read = file
+                .seek(SeekFrom::End(-1))
+                .and_then(|_| file.read_exact(&mut last));
+            if read.is_ok() && last[0] != b'\n' {
+                line.insert(0, '\n');
+            }
+        }
         file.write_all(line.as_bytes())
             .and_then(|()| file.sync_data())
             .map_err(|e| GitCraftError::message(format!("Could not save the review: {e}")))

@@ -564,7 +564,10 @@ fn a_commit_message_that_imitates_the_log_format_does_not_break_the_bundle() {
         "-m",
         "Honest subject",
         "-m",
-        "Body\u{1e}éééé\u{1f}forged subject\u{1f}forged body",
+        &format!(
+            "Body\u{1e}{}\u{1f}éééé\u{1f}forged subject\u{1f}forged body",
+            "f".repeat(40)
+        ),
     ]);
     repo.git(&["checkout", "-q", "main"]);
     let context = repo
@@ -573,4 +576,46 @@ fn a_commit_message_that_imitates_the_log_format_does_not_break_the_bundle() {
         .unwrap();
     assert_eq!(context.commits.len(), 1);
     assert_eq!(context.commits[0].subject, "Honest subject");
+    assert!(context.commits[0].body.contains("forged subject"));
+}
+
+#[test]
+fn long_commit_messages_do_not_hide_the_newest_commits() {
+    let repo = Repo::new();
+    repo.git(&["checkout", "-q", "-b", "wordy"]);
+    // 30 commits with 20 KiB bodies: more than the first read can hold.
+    let body = "w".repeat(20 * 1024);
+    for n in 1..=30 {
+        repo.git(&[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            &format!("Step {n:03}"),
+            "-m",
+            &body,
+        ]);
+    }
+    repo.write("x.txt", "x\n");
+    repo.commit_all("Step 031");
+    repo.git(&["checkout", "-q", "main"]);
+    let context = repo
+        .session()
+        .build_review_context(&request("wordy", "main"))
+        .unwrap();
+    assert_eq!(context.commit_count, 31);
+    let subjects: Vec<&str> = context.commits.iter().map(|c| c.subject.as_str()).collect();
+    assert_eq!(subjects.first(), Some(&"Step 001"));
+    assert_eq!(
+        subjects.last(),
+        Some(&"Step 031"),
+        "the newest commit is kept"
+    );
+    // In order, with no commit twice, and the count of left-out ones is right.
+    let mut sorted = subjects.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted.len(), subjects.len());
+    assert!(subjects.windows(2).all(|w| w[0] < w[1]));
+    assert_eq!(context.commits.len() as u32 + context.commits_omitted, 31);
 }

@@ -280,8 +280,9 @@ pub fn build_follow_up_prompt(
     new_message: &Message,
 ) -> ReviewPrompt {
     let instruction = format!(
-        "{RULES}\n\n{}\n\nThe reviewer has sent a new message, in the last data block. Answer it. You may also propose changes to your own comments: \"revise\" (a new title, explanation, or severity), \"add\" (a new comment), or \"withdraw\". The reviewer accepts or rejects each proposal. You cannot change a comment the person wrote. Do not repeat points the reviewer dismissed.\n\nReply with only a JSON object that follows this schema, and nothing else:\n{FOLLOW_UP_SCHEMA}\n",
+        "{RULES}\n\n{}\n{}\nThe reviewer has sent a new message, in the last data block. Answer it. You may also propose changes to your own comments: \"revise\" (a new title, explanation, or severity), \"add\" (a new comment), or \"withdraw\". The reviewer accepts or rejects each proposal. You cannot change a comment the person wrote. Do not repeat points the reviewer dismissed.\n\nReply with only a JSON object that follows this schema, and nothing else:\n{FOLLOW_UP_SCHEMA}\n",
         depth_text(depth),
+        focus_lines(ctx),
     );
     let mut blocks = ctx.data_blocks();
     blocks.push(comments_block(comments));

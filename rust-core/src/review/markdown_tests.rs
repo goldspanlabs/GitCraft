@@ -228,9 +228,110 @@ fn the_prompt_names_the_branch_and_commit_and_numbers_the_points() {
     let second = comment("b", "src/b.rs", 9, 9, CommentStatus::Accepted);
     let prompt = review_as_prompt(&detail(vec![second, first]), Selection::Accepted);
     assert!(prompt.starts_with("Address the review comments below on branch `feature-x` (commit `0123456`, compared with `main`)."));
-    assert!(prompt
-        .contains("1. `src/a.rs:3-4` (High): Title a\n   Problem:\n   Line one.\n   Line two.\n"));
+    assert!(prompt.contains(
+        "1. `src/a.rs:3-4` (High): Title a\n   Problem:\n   > Line one.\n   > Line two.\n"
+    ));
     assert!(prompt
         .contains("   A possible change (check it before using):\n   ```\n   +check()\n   ```\n"));
     assert!(prompt.contains("2. `src/b.rs:9` (High): Title b\n"));
+}
+
+const OLD_HEAD: &str = "9999999999999999999999999999999999999999";
+
+fn earlier(mut c: Comment) -> Comment {
+    c.commit_oid = OLD_HEAD.into();
+    c
+}
+
+#[test]
+fn the_default_export_includes_only_comments_made_against_the_head_it_names() {
+    let d = detail(vec![
+        comment("now", "a.rs", 1, 1, CommentStatus::Accepted),
+        earlier(comment("old1", "a.rs", 2, 2, CommentStatus::Accepted)),
+        earlier(comment("old2", "gone.rs", 3, 3, CommentStatus::Accepted)),
+        earlier(comment(
+            "olddismissed",
+            "a.rs",
+            4,
+            4,
+            CommentStatus::Dismissed,
+        )),
+    ]);
+    let md = review_as_markdown(&d, Selection::Accepted);
+    assert!(md.contains("Title now") && !md.contains("Title old"));
+    assert!(md.contains("1 comment\n"));
+    assert!(md.contains("_2 accepted comments made against earlier commits are not included._"));
+    let prompt = review_as_prompt(&d, Selection::Accepted);
+    assert!(prompt.contains("Title now") && !prompt.contains("Title old"));
+    assert!(prompt.contains("2 accepted comments made against earlier commits are not included."));
+
+    // One earlier comment says "is", and there is no note when nothing was left out.
+    let one = detail(vec![earlier(comment(
+        "old",
+        "a.rs",
+        1,
+        1,
+        CommentStatus::Accepted,
+    ))]);
+    assert!(review_as_markdown(&one, Selection::Accepted)
+        .contains("_1 accepted comment made against earlier commits is not included._"));
+    let none = detail(vec![comment("now", "a.rs", 1, 1, CommentStatus::Accepted)]);
+    assert!(!review_as_markdown(&none, Selection::Accepted).contains("earlier commits"));
+}
+
+#[test]
+fn an_earlier_comment_that_is_picked_says_which_commit_it_was_made_against() {
+    let d = detail(vec![
+        comment("now", "a.rs", 1, 1, CommentStatus::Accepted),
+        earlier(comment("old", "a.rs", 2, 2, CommentStatus::Accepted)),
+    ]);
+    let ids = ["now".to_owned(), "old".to_owned()];
+    let md = review_as_markdown(&d, Selection::Ids(&ids));
+    assert!(md.contains("Title old"));
+    assert_eq!(
+        md.matches("made against an earlier commit, `9999999`, so its lines may have moved")
+            .count(),
+        1
+    );
+    let all = review_as_prompt(&d, Selection::All);
+    assert_eq!(
+        all.matches("(This comment was made against an earlier commit, `9999999`")
+            .count(),
+        1
+    );
+    assert!(!all.contains("not included"));
+}
+
+#[test]
+fn the_prompt_quotes_explanations_and_indents_by_the_width_of_the_item_number() {
+    let comments: Vec<Comment> = (1..=12)
+        .map(|n| {
+            let mut c = comment(&format!("c{n:02}"), "a.rs", n, n, CommentStatus::Accepted);
+            c.rationale = if n == 10 {
+                "Opens a fence\n```\nand never closes it\n# not a heading".into()
+            } else {
+                "Plain problem.".into()
+            };
+            c.suggested_patch = Some("+fix".into());
+            c
+        })
+        .collect();
+    let prompt = review_as_prompt(&detail(comments), Selection::Accepted);
+    // Items 1 to 9 continue at three spaces, items 10 and up at four.
+    assert!(prompt.contains("\n9. `a.rs:9`"));
+    assert!(prompt.contains("   Problem:\n   > Plain problem.\n   A possible change"));
+    assert!(prompt.contains("\n10. `a.rs:10`"));
+    assert!(prompt.contains(
+        "    Problem:\n    > Opens a fence\n    > ```\n    > and never closes it\n    > # not a heading\n    A possible change"
+    ));
+    assert!(prompt.contains("    ```\n    +fix\n    ```\n"));
+    // The next item after the hostile one starts as an item, outside the quote.
+    assert!(prompt.lines().any(|l| l.starts_with("11. `a.rs:11`")));
+    // No explanation line is left unquoted.
+    for line in prompt
+        .lines()
+        .filter(|l| l.contains("never closes") || l.contains("not a heading"))
+    {
+        assert!(line.trim_start().starts_with("> "), "{line}");
+    }
 }
