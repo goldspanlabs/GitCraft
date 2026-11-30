@@ -36,6 +36,7 @@ impl Adapter for FakeAdapter {
             args: vec![OsString::from(&request.prompt)],
             stdin: request.stdin_text.clone().into_bytes(),
             files: vec![],
+            env: Vec::new(),
         })
     }
 
@@ -140,6 +141,7 @@ fn request(script: &Path, prompt: &str) -> RunRequest {
         profile_env: vec![],
         secret_env: vec![],
         timeout_secs: 30,
+        work_dir: None,
     }
 }
 

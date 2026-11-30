@@ -1,6 +1,6 @@
 # Phase 2 implementation spec: single-branch AI review
 
-Status: in progress. P0 (the spike, section 15a), P1, and P2 are done. Nothing in the app calls the review code yet.
+Status: in progress. P0 (the spike, section 15a), P1, P2, and P3 are done. Nothing in the app calls the review code yet.
 
 This is the build spec for phase 2 of [`agent-review-design.md`](agent-review-design.md), and it follows [`agent-phase1-spec.md`](agent-phase1-spec.md), whose foundation it reuses. Read the design for the reasons behind the product. This document says what to build, in what order, and how to know it works. **Where it differs from the design, this spec wins.** Where it differs from phase 1, it says so and changes phase 1's code in a named milestone.
 
@@ -248,12 +248,12 @@ One detached worktree per run, at the exact `head_oid`.
 
 ### Lifecycle
 
-1. **Create** with the existing `add_worktree` (detached, start point the head oid) under `<git-dir>/gitcraft/worktrees/<run_id>/`. The folder is labeled so the sidebar's worktree list marks it *Review run* and does not offer it for the usual actions. The worktree is locked (`lock_worktree`) with the reason "GitCraft review run" so `git worktree prune` and the user's own cleanup leave it alone while it exists.
+1. **Create** with `git worktree add --detach --lock` at the head oid, with hooks and the file system monitor switched off, under `<git-dir>/gitcraft/worktrees/<run_id>/` in the shared Git directory. The lock reason "GitCraft review run" keeps `git worktree prune` and the user's own cleanup away from it while it exists. The sidebar's worktree list marks it *Review run* and does not offer it for the usual actions (P6).
 2. **Strip agent configuration** before the run: delete `.claude/`, `.mcp.json`, `.gemini/`, `.codex/`, `.agents/`, `.cursor/`, `.env` and `.env.*` (except names ending `.example`, `.sample`, or `.template`), and `.git` metadata files that point outside (the worktree's own `.git` file is kept). Deletion is by exact path under the worktree, never following a symbolic link out of it. What was removed is recorded in the run's start note.
-3. **Record a baseline**: the `HEAD` oid, the current value of every ref (`git for-each-ref`), the index tree, and the list of files in the worktree after stripping (names and sizes).
+3. **Record a baseline**: the worktree's `.git` file, its `HEAD`, its index entries, every file in it after stripping (mode, inode, size, and times), and every ref of the repository.
 4. **Run** the agent with `work_dir` set to the worktree (D6). Nothing is written into the worktree for the run: Codex's schema and result files go in a separate temporary folder and are passed as absolute paths, or the check in step 5 would fail every Codex run.
-5. **Verify** after the run, whatever its outcome: `git status --porcelain=v2 --untracked-files=all` in the worktree is clean apart from the stripped paths staying removed, `HEAD` is unchanged, and the ref list is identical to the baseline except for refs the user changed meanwhile (if a ref outside `refs/gitcraft/` changed while the run was going, the check compares only refs the run could have touched: it fails only if a ref moved **and** the reflog entry names the worktree). Any difference fails the run with state `tampered`, the comments it returned are **not stored**, the worktree is reset (`git checkout --force`, `git clean -fdx`) and the user is told which check failed.
-6. **Remove** the worktree when the run ends (success, failure, or cancel) unless a conversation is open (below). Removal is `unlock_worktree` then `remove_worktree(force)`.
+5. **Verify** after the run, whatever its outcome. First the worktree's folder and `.git` file are unchanged, before any Git command runs in it. Then its `HEAD`, its index, and every file in it (mode, inode, size, and times) are as in the baseline. A ref counts against the run only if its log names the run: the agent's environment sets Git's committer name to `gitcraft-review-<run_id>` and turns on logs for all refs. The same holds for the `HEAD` of each of the user's checkouts. Other ref changes are listed and are not a failure. Any failure marks the run `tampered`, the comments it returned are **not stored**, the worktree is removed, and the user is told which check failed.
+6. **Remove** the worktree when the run ends (success, failure, or cancel) unless a conversation is open (below). Removal unlocks it and runs `git worktree remove --force`, putting back or deleting what the run damaged first, without following a link.
 
 ### Kept while the conversation is open
 
@@ -336,7 +336,7 @@ codex exec --json --output-schema <tmp>/schema.json -o <tmp>/result.json \
 
 ### Adapter interface changes
 
-`Adapter::build_command` receives the request and the work folder, as now. Add `Adapter::supports(task) -> Result<(), String>` so an adapter can refuse `Review` with a reason (used for the Codex outcome above), and `Adapter::review_tools_note() -> &str` so the run's start note records which tools were allowed. Event parsing is reused: `Activity` events such as "Reading auth.swift" are what the Review tab shows while running.
+`Adapter::build_command` receives the request and a new, empty folder for the run's own files, which is also the working folder unless the request names one. `CommandSpec` gains `env`, variables that are set over the profile's. `Adapter::supports(task, version) -> Result<(), String>` lets an adapter refuse `Review` with a reason (a Codex too old for permission profiles), and `Adapter::review_tools_note() -> &str` is for the run's start note, so it records which tools were allowed. `parse_line` turns each agent's events into `Activity` lines such as "Reading auth.swift" (Claude Code) or "Running sed -n …" (Codex), which the Review tab shows while running.
 
 ### What `finish` returns
 
@@ -562,7 +562,7 @@ Small pull requests, each leaving the project building and the tests passing. Ea
 | P0 | Spike (needs a Mac with the real agents) | Section 9's **verify** items for both agents: read-only tool sets, path escape through `..` and symbolic links, no network, permission prompts in `-p` mode, whether `claude` and `codex` accept a worktree as the folder, the review schema accepted by `--json-schema` and `--output-schema` at the size in section 10, the activity event shapes for file reads, the resume commands, and what a review costs on a mid-size diff. Fixtures recorded under `rust-core/tests/fixtures/agents/review/`. The answers and the Codex yes or no go into this document as section 15a. **Done**: both agents, with changed commands. | The answers are written down. No product code. |
 | P1 | Model and store | `review/model.rs`, `store.rs`, `snapshot.rs`, the `flate2` and `serde` (derive) dependencies, the store API, tests. No UDL yet. **Done** (see "Built in P1" below). | Rust tests for storage, snapshots, corruption, locking (39 tests). fmt, clippy. |
 | P2 | Context and focus | `context.rs`, `focus.rs`, `prompt.rs`, `parse.rs`, `markdown.rs`, `anchor.rs`, `rows.rs` (the diff-row-with-path function, kept in `review/` and not in `diff.rs`), and a small refactor of `commit_message.rs` so the same code reads staged changes and a `merge_base..head` range. **Done** (see "Built in P2" below). | Rust tests for each (78 new). fmt, clippy. |
-| P3 | Worktree and run plumbing | `worktree_run.rs`, `RunRequest.work_dir`, the runner change, the task kinds, `tasks/review.rs`, adapter review commands and `supports`. Uses the P0 results. | Rust tests incl. the tamper cases and end-to-end runs with a stand-in agent. |
+| P3 | Worktree and run plumbing | `worktree_run.rs`, `RunRequest.work_dir`, the runner change, the task kinds, `tasks/review.rs`, adapter review commands and `supports`. Uses the P0 results. **Done** (see "Built in P3" below). | Rust tests incl. the tamper cases and end-to-end runs with a stand-in agent. |
 | P4 | UDL and bindings | The interface in section 11. `make bindings`. | `cargo build`, Rust tests, bindings generated. `make test-swift` on a Mac. |
 | P5 | Entry points and sheet | `ReviewStartSheet`, `plan_review` and preview, graph, sidebar, and menu entries, ⇧⌘R, preferences, privacy notice. Creates a review and writes the snapshot, no run yet. | Swift unit tests, manual check on a Mac. |
 | P6 | Review tab shell | `CommitPaneTab.review`, the tab, switcher, the reviews list, header, empty and error states, close and show, per-repository flag, maximize behaviour (D13). | Swift tests and UI tests. |
@@ -657,6 +657,24 @@ P1 and P2 do not need a Mac. P0 and P5 to P10 verification does. The order can c
 **A bug the tests found in this milestone.** `detect_references` sliced text at byte offsets and would have panicked on a Context containing a character like "é" at the wrong place. It is fixed, and a test with accented and emoji text covers it.
 
 **Not checked.** Everything ran on Linux with a recent git. The 2.39 behaviour of the generated-file rule follows from reading git's behaviour and the guarded test, and the `rust-oldest-git` CI job is what will exercise it.
+
+### Built in P3, and where it differs from the plan
+
+**What it does.** `RepoSession` makes, checks, and removes review worktrees, and lists and removes leftovers. `RunRequest.work_dir` names the folder an agent runs in, and the runner never writes to it or removes it. A review task is refused without one. `tasks/review.rs` builds the requests, with a time limit of 5, 10, or 20 minutes for Quick, Standard, and Thorough. Both adapters run the commands of section 9. A review may print 32 MiB and return a 1 MiB answer.
+
+**Differences from the plan.**
+
+- **The ref check attributes changes by name** (section 7, step 5), since a ref's log does not record which worktree moved it. It does not catch an agent that clears its environment, or a ref that was only deleted (its log goes with it). The sandbox of section 9 is what prevents both. A fetch, commit, branch, tag, switch, or delete by the user during a run is not a failure, and a test covers each.
+- **The check compares file states, not `git status`.** Each file's mode, inode, size, and times are compared, so a rewrite of the same size shows. `.DS_Store` is ignored, because opening the folder in Finder makes one. A user who edits the folder during a run does fail it.
+- **A tampered worktree is removed, not reset.** `git checkout --force` and `git clean` would run Git in a folder that has just failed its checks.
+- **The worktree is added with Git directly**, not `add_worktree`, so that hooks and the file system monitor can be switched off. It is locked as part of the same command.
+- **Agent configuration and `.env` files are removed at any depth and in any case**, as is any `.git` other than the worktree's own.
+- **Review worktrees live in the shared Git directory**, so every checkout of the repository sees them.
+- `CommandSpec.env` carries `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` and the run's Git name. Refs are logged through `GIT_CONFIG_PARAMETERS`, since Codex leaves out variables with `KEY` in their names.
+
+**Left for later.** Marking the worktree *Review run* in the sidebar (P6). Calling `verify_review_worktree` after each run, storing nothing from a tampered one, keeping the worktree while a conversation is open, and offering to remove leftovers (P7 and P9). `supports` is checked by the request builders only, so the interface of P4 must build review requests through them. A caller could give a review request any existing folder, so P4 should pass only a review worktree's path.
+
+**Checked.** The new Rust tests include stand-in agents that commit, move a branch, stash, write a file, and restore a removed one. One real review per agent ran through the supervisor on macOS (Quick, `haiku` and `gpt-6-luna`), both left the worktree clean, and Codex's shell had the run's Git name. The tests are `real_claude_reviews_a_branch` and `real_codex_reviews_a_branch_and_its_commands_carry_the_runs_name`, ignored by default. Not checked: git 2.39 (CI covers it) and Linux.
 
 ## 15a. Spike results
 

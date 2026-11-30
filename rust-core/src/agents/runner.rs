@@ -27,6 +27,9 @@ use super::{
     RunEventKind, RunRequest,
 };
 
+/// The most standard output a review may print. Its output repeats every file the agent reads.
+const REVIEW_STDOUT_CAP: usize = 32 * 1024 * 1024;
+
 /// The longest line passed to an adapter. A longer one is cut, since no adapter needs more.
 const MAX_LINE_BYTES: usize = 64 * 1024;
 
@@ -424,12 +427,14 @@ pub(crate) fn run_agent(
     let mut command = Command::new(&spec.program);
     command
         .args(&spec.args)
-        .current_dir(work.path())
+        // The caller's folder, if it gave one. The run's own files stay in `work`.
+        .current_dir(request.work_dir.as_deref().map_or(work.path(), Path::new))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
     child_env.apply(&mut command);
+    command.envs(spec.env.iter().map(|(name, value)| (name, value)));
     let spawned = spawn_retrying(&mut command);
     // The secrets are in the child now. Nothing here needs them again.
     drop(child_env);
@@ -459,11 +464,16 @@ pub(crate) fn run_agent(
         }
         return Ended::failed("The agent's output could not be read.");
     };
+    let stdout_cap = if request.task.is_review() {
+        limits.stdout_cap.max(REVIEW_STDOUT_CAP)
+    } else {
+        limits.stdout_cap
+    };
     let readers = [
         spawn_stdout_reader(
             stdout,
             flags.clone(),
-            limits.stdout_cap,
+            stdout_cap,
             Arc::clone(&adapter),
             Arc::clone(&sink),
         ),

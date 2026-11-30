@@ -14,7 +14,7 @@ use std::{
     sync::Arc,
 };
 
-use super::{AgentAdapter, RunRequest};
+use super::{AgentAdapter, AgentTaskKind, RunRequest};
 
 /// The most an adapter reads from a result file the agent wrote.
 pub(crate) const RESULT_FILE_MAX_BYTES: u64 = 1024 * 1024;
@@ -62,6 +62,8 @@ pub struct CommandSpec {
     /// Files to put in the working folder before starting, as (plain file name, contents).
     /// For example a schema the agent should follow, or a file it should write its answer to.
     pub files: Vec<(String, Vec<u8>)>,
+    /// Variables this command needs set, over anything a profile says.
+    pub env: Vec<(String, String)>,
 }
 
 /// Something worth telling the user, found on one line of the agent's output.
@@ -87,9 +89,32 @@ pub struct Finished {
     pub output_tokens: Option<u64>,
 }
 
+/// The variables a review command runs with: the ones that let GitCraft recognise anything
+/// the run did to a ref. The run is named after the folder it reads.
+fn review_environment(request: &RunRequest) -> Vec<(String, String)> {
+    request
+        .work_dir
+        .as_deref()
+        .and_then(|dir| Path::new(dir).file_name())
+        .map(|name| crate::review::worktree_run::run_environment(&name.to_string_lossy()))
+        .unwrap_or_default()
+}
+
 /// One agent's way of being started and read.
 pub trait Adapter: Send + Sync {
-    /// The command for `request`. `work_dir` is a new, empty folder the command runs in.
+    /// Whether this agent can do `task`, given what its program printed for `--version`. An
+    /// error says why not, for the user.
+    fn supports(&self, _task: AgentTaskKind, _version: Option<&str>) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// What a review run lets the agent do, for the run's start note.
+    fn review_tools_note(&self) -> &str {
+        ""
+    }
+
+    /// The command for `request`. `work_dir` is a new, empty folder for the run's own files.
+    /// The command runs there, unless the request names a folder of its own.
     fn build_command(&self, request: &RunRequest, work_dir: &Path) -> Result<CommandSpec, String>;
 
     /// Reads one line of standard output as it arrives. The default finds nothing.

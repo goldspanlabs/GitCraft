@@ -322,7 +322,9 @@ enum AgentAdapter {
 };
 
 enum AgentTaskKind {
-  "CommitMessage"
+  "CommitMessage",
+  "Review",
+  "ReviewFollowUp"
 };
 
 enum AgentFoundVia {
@@ -400,6 +402,7 @@ dictionary RunRequest {
   sequence<EnvVar> profile_env;
   sequence<EnvVar> secret_env;
   u32 timeout_secs;
+  string? work_dir = null;
 };
 
 dictionary RunEvent {

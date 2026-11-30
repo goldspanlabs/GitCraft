@@ -1,0 +1,549 @@
+//! The worktree a review run reads, and the check afterwards that nothing was changed
+//! (section 7 of `docs/agent-phase2-spec.md`).
+//!
+//! The agent's own sandbox is what stops it writing. The check here is the second line: it
+//! notices a change and has the run's findings thrown away.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
+    fs, io,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+
+use crate::{git_cli, GitCraftError, RepoSession};
+
+/// The reason a review worktree is locked with, so pruning and clean-up leave it alone.
+pub const LOCK_REASON: &str = "GitCraft review run";
+
+/// Files and folders an agent would read as its own configuration, compared without case since
+/// the macOS filesystem ignores it.
+const AGENT_CONFIG: [&str; 6] = [
+    ".claude",
+    ".mcp.json",
+    ".gemini",
+    ".codex",
+    ".agents",
+    ".cursor",
+];
+/// `.env.*` files with these endings hold placeholders and are kept.
+const ENV_PLACEHOLDERS: [&str; 3] = [".example", ".sample", ".template"];
+/// How many of a ref's latest log entries are searched for the run's name.
+const REFLOG_DEPTH: &str = "200";
+/// How many changed paths one failure names.
+const NAMED_PATHS: usize = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TamperCheck {
+    /// The worktree's folder or its `.git` file was replaced or removed.
+    GitFile,
+    Head,
+    Index,
+    Files,
+    Refs,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TamperFailure {
+    pub check: TamperCheck,
+    /// What the user is told.
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Verdict {
+    pub failures: Vec<TamperFailure>,
+    /// Refs that differ from before the run, whoever changed them.
+    pub changed_refs: Vec<String>,
+}
+
+impl Verdict {
+    pub fn is_clean(&self) -> bool {
+        self.failures.is_empty()
+    }
+
+    fn fail(&mut self, check: TamperCheck, detail: impl Into<String>) {
+        self.failures.push(TamperFailure {
+            check,
+            detail: detail.into(),
+        });
+    }
+}
+
+/// What a file looked like. The change time cannot be set by a program, so a rewrite that
+/// keeps the size and restores the modification time still shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileState {
+    mode: u32,
+    inode: u64,
+    /// Size, modification time, and change time. Not recorded for folders, whose times move
+    /// when something harmless such as `.DS_Store` appears in them.
+    content: Option<(u64, i64, i64, i64, i64)>,
+}
+
+/// Ref name to the object and, for a symbolic ref, its target.
+type Refs = BTreeMap<String, String>;
+
+#[derive(Debug)]
+struct Baseline {
+    git_file: Vec<u8>,
+    head: String,
+    index: String,
+    files: BTreeMap<PathBuf, FileState>,
+    refs: Refs,
+}
+
+/// A review worktree and what it looked like before the agent started.
+#[derive(Debug)]
+pub struct ReviewWorktree {
+    run_id: String,
+    path: PathBuf,
+    removed: Vec<String>,
+    baseline: Baseline,
+}
+
+impl ReviewWorktree {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The paths taken out before the run, for the run's start note.
+    pub fn removed(&self) -> &[String] {
+        &self.removed
+    }
+}
+
+/// Environment for the agent of run `run_id`. Git writes the committer's name into a ref's log,
+/// so a ref the agent moves carries the run's name, which tells it apart from what the user or
+/// the app does meanwhile. An agent that clears its environment is not caught this way.
+pub fn run_environment(run_id: &str) -> Vec<(String, String)> {
+    let name = marker(run_id);
+    let email = "review@gitcraft.invalid";
+    [
+        ("GIT_AUTHOR_NAME", name.as_str()),
+        ("GIT_AUTHOR_EMAIL", email),
+        ("GIT_COMMITTER_NAME", name.as_str()),
+        ("GIT_COMMITTER_EMAIL", email),
+        // Tags and other refs have no log unless Git is told to keep one. (Codex leaves out
+        // variables with "KEY" in their names, which rules out `GIT_CONFIG_KEY_0`.)
+        ("GIT_CONFIG_PARAMETERS", "'core.logAllRefUpdates=always'"),
+    ]
+    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+    .to_vec()
+}
+
+fn marker(run_id: &str) -> String {
+    format!("gitcraft-review-{run_id}")
+}
+
+fn is_run_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+fn is_full_oid(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Runs Git so that nothing in a repository's settings starts a program: no hooks and no file
+/// system monitor.
+fn quiet_git(dir: &Path, args: &[&str]) -> Result<String, GitCraftError> {
+    let mut all = vec![
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+    ];
+    all.extend_from_slice(args);
+    git_cli::run(dir, &all)
+}
+
+fn is_stripped(name: &str) -> bool {
+    let name = name.to_lowercase();
+    AGENT_CONFIG.contains(&name.as_str())
+        || name == ".env"
+        || (name.starts_with(".env.") && !ENV_PLACEHOLDERS.iter().any(|end| name.ends_with(end)))
+}
+
+/// Removes agent configuration and secret files from the checkout at `root`. A symbolic link is
+/// removed or passed over, never followed.
+fn strip(root: &Path, folder: &Path, removed: &mut Vec<String>) -> io::Result<()> {
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        // The worktree's own `.git` file stays. Any other `.git` could point anywhere.
+        let own_git = name == ".git" && folder == root;
+        let is_dir = entry.file_type()?.is_dir();
+        if !own_git && (name.eq_ignore_ascii_case(".git") || is_stripped(&name)) {
+            if is_dir {
+                fs::remove_dir_all(&path)?;
+            } else {
+                fs::remove_file(&path)?;
+            }
+            let relative = path.strip_prefix(root).unwrap_or(&path);
+            removed.push(relative.to_string_lossy().into_owned());
+        } else if is_dir {
+            strip(root, &path, removed)?;
+        }
+    }
+    Ok(())
+}
+
+fn walk(root: &Path, folder: &Path, files: &mut BTreeMap<PathBuf, FileState>) -> io::Result<()> {
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        if entry.file_name() == ".DS_Store" {
+            continue;
+        }
+        let path = entry.path();
+        // The metadata of a link itself, not of what it points to.
+        let meta = fs::symlink_metadata(&path)?;
+        let state = FileState {
+            mode: meta.mode(),
+            inode: meta.ino(),
+            content: (!meta.is_dir()).then(|| {
+                (
+                    meta.len(),
+                    meta.mtime(),
+                    meta.mtime_nsec(),
+                    meta.ctime(),
+                    meta.ctime_nsec(),
+                )
+            }),
+        };
+        files.insert(path.strip_prefix(root).unwrap_or(&path).to_owned(), state);
+        if meta.is_dir() {
+            walk(root, &path, files)?;
+        }
+    }
+    Ok(())
+}
+
+fn file_states(root: &Path) -> io::Result<BTreeMap<PathBuf, FileState>> {
+    let mut files = BTreeMap::new();
+    walk(root, root, &mut files)?;
+    Ok(files)
+}
+
+/// The `.git` file of a worktree, if the folder is still a real folder holding a real file.
+fn read_git_file(worktree: &Path) -> Option<Vec<u8>> {
+    let git_file = worktree.join(".git");
+    let real_dir = fs::symlink_metadata(worktree).ok()?.is_dir();
+    let meta = fs::symlink_metadata(&git_file).ok()?;
+    if real_dir && meta.is_file() && meta.len() < 16 * 1024 {
+        fs::read(git_file).ok()
+    } else {
+        None
+    }
+}
+
+fn head_of(worktree: &Path) -> Result<String, GitCraftError> {
+    let commit = quiet_git(worktree, &["rev-parse", "HEAD"])?;
+    let name = quiet_git(worktree, &["rev-parse", "--symbolic-full-name", "HEAD"])?;
+    Ok(format!("{commit}{name}"))
+}
+
+fn index_of(worktree: &Path) -> Result<String, GitCraftError> {
+    quiet_git(worktree, &["ls-files", "--stage", "-z"])
+}
+
+impl RepoSession {
+    fn review_worktrees_root(&self) -> PathBuf {
+        PathBuf::from(self.common_dir())
+            .join("gitcraft")
+            .join("worktrees")
+    }
+
+    fn all_refs(&self) -> Result<Refs, GitCraftError> {
+        let listed = quiet_git(
+            &self.path,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname) %(symref)",
+            ],
+        )?;
+        Ok(listed
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect())
+    }
+
+    /// Makes a detached, locked worktree at `head_oid` for run `run_id`, takes agent
+    /// configuration and secret files out of it, and records what it and the repository look
+    /// like.
+    pub fn create_review_worktree(
+        &self,
+        run_id: &str,
+        head_oid: &str,
+    ) -> Result<ReviewWorktree, GitCraftError> {
+        if !is_run_id(run_id) {
+            return Err(GitCraftError::message("The run id is not valid."));
+        }
+        if !is_full_oid(head_oid) {
+            return Err(GitCraftError::message("The commit id is not valid."));
+        }
+        let root = self.review_worktrees_root();
+        fs::create_dir_all(&root)?;
+        let path = root.join(run_id);
+        let path_text = path.to_str().ok_or_else(|| {
+            GitCraftError::message("The repository's path cannot be used for a review.")
+        })?;
+        self.with_mutation_lock(|| {
+            git_cli::mutate(
+                &self.path,
+                &[
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "worktree",
+                    "add",
+                    "--detach",
+                    "--lock",
+                    "--reason",
+                    LOCK_REASON,
+                    "--",
+                    path_text,
+                    head_oid,
+                ],
+            )
+        })?;
+        match self.prepare_review_worktree(&path) {
+            Ok((removed, baseline)) => Ok(ReviewWorktree {
+                run_id: run_id.to_owned(),
+                path,
+                removed,
+                baseline,
+            }),
+            Err(err) => {
+                // The error that stopped the preparation is the one worth reporting.
+                let _ = self.remove_leftover_review_worktree(run_id);
+                Err(err)
+            }
+        }
+    }
+
+    fn prepare_review_worktree(
+        &self,
+        path: &Path,
+    ) -> Result<(Vec<String>, Baseline), GitCraftError> {
+        let mut removed = Vec::new();
+        strip(path, path, &mut removed)?;
+        removed.sort();
+        let files = file_states(path)?;
+        let git_file = read_git_file(path)
+            .ok_or_else(|| GitCraftError::message("The review worktree was not made properly."))?;
+        let baseline = Baseline {
+            git_file,
+            head: head_of(path)?,
+            index: index_of(path)?,
+            files,
+            refs: self.all_refs()?,
+        };
+        Ok((removed, baseline))
+    }
+
+    /// Compares the worktree and the repository with how they were before the run. A check that
+    /// cannot be made counts as failed.
+    pub fn verify_review_worktree(&self, tree: &ReviewWorktree) -> Verdict {
+        let mut verdict = Verdict::default();
+        let before = &tree.baseline;
+        // Checked first: Git run in a worktree whose `.git` was replaced would obey whatever
+        // repository it now points to.
+        if read_git_file(&tree.path).as_ref() != Some(&before.git_file) {
+            verdict.fail(
+                TamperCheck::GitFile,
+                "The review worktree's folder or its .git file was changed.",
+            );
+        } else {
+            // Files first, so that nothing Git does here can be mistaken for the agent's work.
+            match file_states(&tree.path) {
+                Ok(now) if now == before.files => {}
+                Ok(now) => {
+                    let changed: BTreeSet<&PathBuf> = before
+                        .files
+                        .keys()
+                        .chain(now.keys())
+                        .filter(|path| before.files.get(*path) != now.get(*path))
+                        .collect();
+                    let named: Vec<_> = changed
+                        .iter()
+                        .take(NAMED_PATHS)
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .collect();
+                    verdict.fail(
+                        TamperCheck::Files,
+                        format!("Files changed in the review worktree: {}", named.join(", ")),
+                    );
+                }
+                Err(err) => verdict.fail(
+                    TamperCheck::Files,
+                    format!("The review worktree's files could not be checked ({err})."),
+                ),
+            }
+            if head_of(&tree.path).ok().as_ref() != Some(&before.head) {
+                verdict.fail(TamperCheck::Head, "The review worktree's HEAD moved.");
+            }
+            if index_of(&tree.path).ok().as_ref() != Some(&before.index) {
+                verdict.fail(TamperCheck::Index, "The review worktree's index changed.");
+            }
+        }
+        self.verify_refs(tree, &mut verdict);
+        verdict
+    }
+
+    fn verify_refs(&self, tree: &ReviewWorktree, verdict: &mut Verdict) {
+        let before = &tree.baseline.refs;
+        let now = match self.all_refs() {
+            Ok(now) => now,
+            Err(err) => {
+                verdict.fail(
+                    TamperCheck::Refs,
+                    format!("The repository's refs could not be checked ({err})."),
+                );
+                return;
+            }
+        };
+        verdict.changed_refs = before
+            .keys()
+            .chain(now.keys())
+            .filter(|name| before.get(*name) != now.get(*name))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let name = marker(&tree.run_id);
+        let logged = |dir: &Path, reference: &str| {
+            // A ref with no log, or one that was deleted, shows nothing.
+            quiet_git(
+                dir,
+                &[
+                    "log",
+                    "-g",
+                    "--format=%gn",
+                    "-n",
+                    REFLOG_DEPTH,
+                    reference,
+                    "--",
+                ],
+            )
+            .is_ok_and(|entries| entries.lines().any(|entry| entry == name))
+        };
+        let mut by_run: Vec<String> = verdict
+            .changed_refs
+            .iter()
+            .filter(|reference| now.contains_key(*reference))
+            .filter(|reference| logged(&self.path, reference))
+            .cloned()
+            .collect();
+        // Switching branches changes no ref, only the log of that checkout's HEAD.
+        let root = self.review_worktrees_root();
+        if let Ok(checkouts) = self.list_worktree_entries() {
+            for checkout in checkouts {
+                let path = Path::new(&checkout.path);
+                if !path.starts_with(&root) && !checkout.is_prunable && logged(path, "HEAD") {
+                    by_run.push(format!("HEAD of {}", checkout.path));
+                }
+            }
+        }
+        if !by_run.is_empty() {
+            verdict.fail(
+                TamperCheck::Refs,
+                format!("The run changed: {}", by_run.join(", ")),
+            );
+        }
+    }
+
+    /// Removes a review worktree, whatever state the run left it in.
+    pub fn remove_review_worktree(&self, tree: ReviewWorktree) -> Result<(), GitCraftError> {
+        // Put back what Git needs to recognise the folder, without writing through a link.
+        if fs::symlink_metadata(&tree.path).is_ok_and(|meta| meta.is_dir())
+            && read_git_file(&tree.path).as_ref() != Some(&tree.baseline.git_file)
+        {
+            let git_file = tree.path.join(".git");
+            match fs::symlink_metadata(&git_file) {
+                Ok(meta) if meta.is_dir() => fs::remove_dir_all(&git_file)?,
+                Ok(_) => fs::remove_file(&git_file)?,
+                Err(_) => {}
+            }
+            fs::write(&git_file, &tree.baseline.git_file)?;
+        }
+        self.remove_leftover_review_worktree(&tree.run_id)
+    }
+
+    /// The run ids of review worktrees that belong to none of `live_run_ids`, such as ones a
+    /// crash left behind. They are removed only when the user asks.
+    pub fn leftover_review_worktrees(
+        &self,
+        live_run_ids: &[String],
+    ) -> Result<Vec<String>, GitCraftError> {
+        let root = self.review_worktrees_root();
+        let mut found = BTreeSet::new();
+        match fs::read_dir(&root) {
+            Ok(entries) => {
+                for entry in entries {
+                    found.insert(entry?.file_name());
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        // One whose folder is gone is still registered with Git.
+        for checkout in self.list_worktree_entries()? {
+            let path = Path::new(&checkout.path);
+            if path.parent() == Some(root.as_path()) {
+                found.extend(path.file_name().map(OsString::from));
+            }
+        }
+        Ok(found
+            .into_iter()
+            .filter_map(|name| name.into_string().ok())
+            .filter(|name| is_run_id(name) && !live_run_ids.contains(name))
+            .collect())
+    }
+
+    /// Removes the review worktree of `run_id` and its registration. Only a folder directly
+    /// under GitCraft's own worktrees folder can be removed this way.
+    pub fn remove_leftover_review_worktree(&self, run_id: &str) -> Result<(), GitCraftError> {
+        if !is_run_id(run_id) {
+            return Err(GitCraftError::message("The run id is not valid."));
+        }
+        let path = self.review_worktrees_root().join(run_id);
+        // A link put in the folder's place is removed itself. Git is never pointed at it.
+        if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_dir()) {
+            fs::remove_file(&path)?;
+        }
+        let path_text = path.to_string_lossy().into_owned();
+        let common_dir = PathBuf::from(self.common_dir());
+        self.with_mutation_lock(|| {
+            if !crate::worktree::contains_path(&self.path, &path_text)? {
+                return match fs::remove_dir_all(&path) {
+                    Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err.into()),
+                    _ => Ok(()),
+                };
+            }
+            // Not being locked is fine.
+            let _ = git_cli::mutate(&common_dir, &["worktree", "unlock", "--", &path_text]);
+            let remove = ["worktree", "remove", "--force", "--", path_text.as_str()];
+            if git_cli::mutate(&common_dir, &remove).is_ok() {
+                return Ok(());
+            }
+            // Git refuses a folder it no longer recognises. Once the folder is gone it will
+            // drop the registration.
+            if fs::symlink_metadata(&path).is_ok() {
+                fs::remove_dir_all(&path)?;
+            }
+            git_cli::mutate(&common_dir, &remove)
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "worktree_run_tests.rs"]
+mod tests;
