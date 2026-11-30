@@ -413,6 +413,7 @@ private struct GenerateCommitMessageControls: View {
                 Button("Cancel") { tab.cancelCommitMessageGeneration() }
                     .buttonStyle(.link)
                     .font(.caption)
+                    .accessibilityIdentifier("cancel-commit-message")
             } else {
                 Button {
                     start(preset: nil)
