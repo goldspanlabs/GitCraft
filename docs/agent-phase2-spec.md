@@ -47,6 +47,8 @@ This is the build spec for phase 2 of [`agent-review-design.md`](agent-review-de
 | D13 | **The Review tab opens maximized**, and remembers the pane's previous size so closing the tab or leaving maximize restores it (the design says opening a review "expands the pane"). The tab visibility is stored per repository in `UserDefaults`, keyed by the repository's path. | Follows the design. |
 | D14 | **Review settings (agent, profile, model, effort, depth, focus toggles) default from Settings and the last choice for the repository**, stored in the app's `UserDefaults` keyed by repository path, not in the repository. | Personal choices stay out of `.git`. |
 | D15 | **The reviewer prompt asks for few, high-confidence findings**, with a hard cap of 30 accepted per run (extra items are dropped and counted). | Noise control from the design. A cap bounds the UI and the schema. |
+| D16 | **A review's branch and base ref are fixed once it is created.** Both are chosen in the start sheet and cannot be changed afterwards, in the UI or through the store API. To review the same branch against a different base, the user starts a new review (an archived or active review of the same branch does not block this). What can change between runs of one review is the **resolved commit** the base ref points to, because the base branch may advance: each run records its own `base_oid` and `merge_base_oid`, and *Review again* says when the base has moved. | A review is a record of comments against one diff. Changing the base changes the diff, so it would silently invalidate or re-anchor every comment, which is phase 5's job and not safe to do by accident. A new review keeps each record honest and is cheap, because the start sheet remembers the last choice. |
+| D17 | **The base picker lists local branches, remote-tracking branches, and tags, minus the branch under review**, and the last base chosen for a branch is remembered per branch (not per repository) in `UserDefaults`, keyed by repository path and branch. | Different branches usually target different bases (a hotfix against a release branch, a feature against main). |
 
 ## 3. Core layout (`rust-core/`)
 
@@ -86,8 +88,9 @@ Types are plain records. The UDL exposes them as dictionaries and enums (section
 Review {
   id, schema_version,
   repo_path_hint,                  // for display only, never used to open a repository
-  branch, branch_kind: local | remote,
-  base_ref, base_oid, merge_base_oid,
+  branch, branch_kind: local | remote,   // immutable after creation (D16)
+  base_ref,                        // immutable after creation (D16)
+  base_oid, merge_base_oid,        // as of the latest run, or creation; updated on each run
   head_oid,                        // the head of the latest run, or the head at creation
   created_at_ms, updated_at_ms, last_reviewed_at_ms,
   state: active | archived,
@@ -143,6 +146,7 @@ StandingInstruction { id, review_id, text, created_at_ms }
 Rules:
 
 - `phase` is derived, not stored independently: `needs_review` with no successful run or when the head is not the reviewed head, `reviewing` while a run is queued or running, `to_triage` when any comment is `suggested`, `changes_requested` when any comment is `accepted`, `ready` only when the user sets it and no comment is `accepted`. Setting `ready` is the only user-set phase.
+- `branch`, `branch_kind`, and `base_ref` are written once, by `create_review`. The store rejects any update that changes them with an error, so no caller can bypass the rule in D16. `update_review_settings` covers only the agent, profile, model, effort, depth, focus toggles, and Context text.
 - A comment with `origin = human` is never changed by a `Proposal`. A proposal against it is dropped at parse time and counted.
 - `edited_body` is the user's wording and is what Copy as Markdown and Copy as prompt use. The agent's `rationale` is kept beside it.
 - A `Comment` keeps the `commit_oid` it was made against. A review with runs at two heads has comments at two heads. The diff view shows the comments whose `commit_oid` matches the head being displayed.
@@ -188,7 +192,7 @@ Rules:
 list_reviews() -> [ReviewSummary]
 create_review(options) -> Review                      // writes the snapshot; no agent runs
 read_review(id) -> ReviewDetail                       // review, runs, comments, conversation
-update_review_settings(id, settings)
+update_review_settings(id, settings)                  // never branch or base (D16)
 set_review_state(id, archived|active)
 set_ready(id, bool)
 delete_review(id)                                      // the app confirms first
@@ -226,7 +230,11 @@ The design lists surrounding code and related files. In phase 2 the **agent read
 
 ### Branch and base choice
 
-- The base defaults to the branch's upstream, else `compare_default_branch()`, and can be changed. The merge base comes from the existing compare code (`compare.rs`).
+- **Default.** The base defaults, in order, to the base last chosen for this branch (D17), the branch's upstream, then `compare_default_branch()`. A remembered base that no longer exists is skipped. The merge base comes from the existing compare code (`compare.rs`).
+- **Picker contents.** Local branches, remote-tracking branches, and tags, minus the branch under review, grouped in that order, with a search field. A candidate whose merge base with the branch is the branch's own head (the branch adds nothing on top of it) is shown disabled with "No commits to review", and so is one with no merge base ("Unrelated history").
+- **Fixed once started (D16).** The picker is editable only in the start sheet. Pressing Start Review creates the review with that base, and from then on the base is shown as plain text in the Review tab header, with no picker and no menu entry that changes it. The same holds for the branch. The store enforces this (section 4), so a bug in the UI cannot change it.
+- **A different base means a new review.** The sheet opened for a branch that already has an active review shows a note, "This branch already has a review against <base>", with an *Open it* button, and still allows starting a second review. Two reviews of the same branch against different bases are normal. Two against the same base are allowed too, and the reviews list shows them separately.
+- **The base moves, the base ref does not.** If the base branch advances between runs, *Review again* resolves the base ref afresh, records the new `base_oid` and `merge_base_oid` on the run, and the header says "Base <ref> has moved since the last review" before the user confirms. The comments of earlier runs keep their own `commit_oid`, and the diff view for an earlier run reads that run's snapshot.
 - The sheet shows the merge-base short id, the commit count, and the diff stats. A diff over 40 files or 200 KiB of patch shows a warning, and over 150 files or 1 MiB the Start button asks for confirmation and the bundle's exclusions are shown first.
 - A branch with no commits beyond the merge base, or one equal to the base, cannot be reviewed: the sheet says so.
 
@@ -444,7 +452,7 @@ The design's UX section is the source. This section settles what it left open an
 
 ### The start sheet
 
-Fields: branch (fixed), base picker with merge-base and commit count, diff size and warning, agent and profile with their probe status, model and effort with Quick / Standard / Thorough, focus toggles, the Context field (shown large, with no expand button), "What will be sent" (a disclosure, closed by default), and the line "The review runs in a separate copy of the code. Your working files and checked-out branch are not touched."
+Fields: branch (fixed), base picker (D16, D17) with merge-base and commit count, diff size and warning, agent and profile with their probe status, model and effort with Quick / Standard / Thorough, focus toggles, the Context field (shown large, with no expand button), "What will be sent" (a disclosure, closed by default), and the line "The review runs in a separate copy of the code. Your working files and checked-out branch are not touched."
 
 - **Start Review** is disabled with a reason until the agent is *Ready* or *Using key or endpoint*, the diff is non-empty, and the Context is under its limit. The reason is shown beside the button.
 - First use with no agent ready leads with **Set up an agent**, which opens the Agents settings tab.
@@ -455,7 +463,7 @@ Fields: branch (fixed), base picker with merge-base and commit count, diff size 
 ### The Review tab
 
 - `CommitPaneTab` gains `review`. `BottomPaneBar` shows the tab only when the repository's Review-tab flag is on (D13), with a close button on it that hides the tab and deletes nothing. The tab keeps its review while the graph selection changes.
-- Header: switcher, base, stats, status chip (`phase`), and a primary button: *Start review* (no run yet), *Cancel* (running), *Review again* (head moved or finished).
+- Header: switcher, base (read-only text, D16), stats, status chip (`phase`), and a primary button: *Start review* (no run yet), *Cancel* (running), *Review again* (head moved or finished).
 - **Files** (left): focus-map order, a marker for files with comments, the count per file, a risk badge from the focus map. Toggle *All changes* / *By commit*.
 - **Diff** (middle): the existing table with the marker gutter (below).
 - **Right column:** counts by severity and status, the comment list, then the conversation and its composer. Below about 900 pt wide the right column becomes a drawer.
@@ -509,6 +517,8 @@ Fields: branch (fixed), base picker with merge-base and commit count, diff size 
 
 ### Rust
 
+- **Base and branch fixed (D16):** `update_review_settings` and every other store call reject a change to `branch`, `branch_kind`, or `base_ref`, and a hand-edited `review.json` with a changed value is not used to change the running state. A second review of the same branch against another base is created independently. A new run after the base ref advances records a new `base_oid` and `merge_base_oid` and leaves the earlier run's values alone.
+- **Base picker (D17):** lists local, remote, and tag candidates, excludes the branch itself, disables a candidate with no commits to review or no merge base, skips a remembered base that was deleted, and remembers the choice per branch.
 - **Store:** create, read, list, archive, reopen, delete; atomic write (a write interrupted by a simulated failure leaves the old file); a torn last conversation line; a newer `schema_version` is left untouched; a corrupt file is renamed and the others load; two stores writing at once through the lock; ids are never derived from names; path checks reject `..` and separators in ids; `git status` is clean after a review is made.
 - **Snapshots:** round trip, a file over the size limit is listed as *not stored*, a review opens from its snapshot after the branch is deleted and the commits are made unreachable and pruned.
 - **Context:** inclusion and exclusion with reasons (secret-looking files, lockfiles, generated paths, binaries, the size limits), truncation notice, guidance read from Git objects and not from disk, delimiter collision handling, the preview matches what the prompt contains exactly.
@@ -522,7 +532,7 @@ Fields: branch (fixed), base picker with merge-base and commit count, diff size 
 
 ### Swift unit tests (macOS)
 
-`ReviewStateTests` (run lifecycle, polling, cancel on tab close, queued message delivery), `ReviewPreferencesTests`, `ReviewDiffMarkerTests` (rows to markers, and a regression test that the existing diff callers render the same rows), `ReviewTriageTests` (accept, dismiss with reason, edit, undo, J and K), `ReviewStartSheetTests` (enable and disable reasons), `ReviewCommandsTests`.
+`ReviewStateTests` (run lifecycle, polling, cancel on tab close, queued message delivery), `ReviewPreferencesTests`, `ReviewDiffMarkerTests` (rows to markers, and a regression test that the existing diff callers render the same rows), `ReviewTriageTests` (accept, dismiss with reason, edit, undo, J and K), `ReviewStartSheetTests` (enable and disable reasons, base picker contents and defaults, the "already has a review" note), a test that the Review tab header offers no control that changes the base or branch, `ReviewCommandsTests`.
 
 ### UI tests (macOS, under `run-ui-tests`)
 
@@ -555,6 +565,7 @@ P1 and P2 do not need a Mac. P0 and P5 to P10 verification does. The order can c
 ## 16. Acceptance criteria for phase 2
 
 - From the graph, the sidebar, and ⇧⌘R, choosing Review opens the sheet. Cancel creates no review and no files.
+- The base is chosen in the start sheet from local branches, remote-tracking branches, and tags. After Start Review neither the branch nor the base can be changed in the app or through the store. Reviewing the same branch against another base is a new review.
 - With a ready agent, Start Review creates a review, opens the Review tab maximized, shows live activity, and ends with comments anchored to lines of the diff. Running it never changes the working files, the checked-out branch, the index, or any ref (checked by tests and by `git status` and the ref list before and after).
 - A run that changes anything in its worktree or the repository is marked `tampered`, stores none of its comments, and tells the user.
 - Cancelling or timing out, closing the tab, or quitting the app leaves no agent process and no review worktree (leftovers after a crash are offered for removal at the next start).
