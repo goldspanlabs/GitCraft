@@ -609,9 +609,11 @@ pub(crate) fn parse_patch(input: &str) -> io::Result<Vec<DiffRow>> {
 /// Diffs longer than this are cut off so a huge generated file can't stall the UI.
 const MAX_DIFF_ROWS: usize = 20_000;
 
-/// Diffs with at least this many rows across multiple hunks highlight hunks in parallel.
+/// Diffs with at least this many rows across multiple files highlight files in parallel.
 const PARALLEL_HIGHLIGHT_MIN_ROWS: usize = 128;
 
+/// The code rows of one file. Its hunks share a highlighter, so a comment or string opened
+/// in one is still open in the next.
 struct HighlightRange<'a> {
     start: usize,
     end: usize,
@@ -687,7 +689,6 @@ fn parse_with_ext(input: &str, default_ext: Option<&str>) -> io::Result<Vec<Diff
         }
 
         if line.starts_with("@@") {
-            close_range(&mut ranges, &mut range_start, rows.len(), current_ext);
             if let Some(hunk) = parse_hunk_start(line) {
                 old_line = hunk.old_start;
                 new_line = hunk.new_start;
@@ -871,6 +872,56 @@ fn parse_hunk_start(line: &str) -> Option<HunkHeader> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spans_of(rows: &[DiffRow], text: &str) -> Vec<(u32, u32, u32)> {
+        rows.iter()
+            .find(|r| r.text == text)
+            .unwrap()
+            .spans
+            .iter()
+            .map(|s| (s.start_utf16, s.len_utf16, s.foreground))
+            .collect()
+    }
+
+    #[test]
+    fn a_comment_opened_in_one_hunk_stays_open_in_the_next_hunk_of_the_file() {
+        // Enough rows in two files to take the parallel path as well.
+        let filler = "+let y = 2;\n".repeat(PARALLEL_HIGHLIGHT_MIN_ROWS);
+        for second_file in [String::new(), filler] {
+            let mut patch = concat!(
+                "diff --git a/a.rs b/a.rs\n",
+                "--- a/a.rs\n",
+                "+++ b/a.rs\n",
+                "@@ -1 +1 @@\n",
+                "+/*\n",
+                "@@ -9 +9 @@\n",
+                "+let x = 1;\n",
+            )
+            .to_owned();
+            if !second_file.is_empty() {
+                let count = second_file.lines().count();
+                patch.push_str(&format!(
+                    "diff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n@@ -0,0 +1,{count} @@\n{second_file}"
+                ));
+            }
+            let rows = parse(&patch).unwrap();
+            let contiguous =
+                parse("diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ -0,0 +1,2 @@\n+/*\n+let x = 1;\n")
+                    .unwrap();
+            assert_eq!(
+                spans_of(&rows, "+let x = 1;"),
+                spans_of(&contiguous, "+let x = 1;")
+            );
+            if !second_file.is_empty() {
+                // The open comment must not leak into the next file.
+                let plain = parse("+++ b/b.rs\n@@ -0,0 +1 @@\n+let y = 2;\n").unwrap();
+                assert_eq!(
+                    spans_of(&rows, "+let y = 2;"),
+                    spans_of(&plain, "+let y = 2;")
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_quoted_file_header_is_a_header_and_not_an_added_line() {

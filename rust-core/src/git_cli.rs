@@ -4,6 +4,7 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
@@ -435,7 +436,11 @@ fn resolve_git(path_env: &OsStr) -> Option<PathBuf> {
     std::env::split_paths(path_env)
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join("git"))
-        .find(|candidate| candidate.is_file() && is_executable(candidate))
+        .find(|candidate| can_run(candidate))
+}
+
+fn can_run(candidate: &Path) -> bool {
+    candidate.is_file() && is_executable(candidate)
 }
 
 /// Asks the system whether the effective user may execute `path`. The mode bits alone
@@ -449,7 +454,8 @@ pub(crate) fn is_executable(path: &Path) -> bool {
 }
 
 /// Cached `(raw_path_env, augmented_path, resolved_git)` so repeated git invocations don't
-/// re-split `PATH` and `faccessat` every entry. Invalidated automatically if `PATH` changes.
+/// re-split `PATH` and `faccessat` every entry. Searched again if `PATH` changes or the cached
+/// executable can no longer run.
 struct CachedGitLookup {
     raw_path: Option<OsString>,
     augmented: OsString,
@@ -457,21 +463,26 @@ struct CachedGitLookup {
 }
 
 fn cached_git_and_path() -> Option<(PathBuf, OsString)> {
-    use std::sync::{Mutex, OnceLock};
+    static CACHE: Mutex<Option<CachedGitLookup>> = Mutex::new(None);
+    lookup_git(&CACHE, std::env::var_os("PATH"), augmented_path)
+}
 
-    static CACHE: OnceLock<Mutex<Option<CachedGitLookup>>> = OnceLock::new();
-    let raw_path = std::env::var_os("PATH");
-    let mutex = CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = mutex.lock() {
+fn lookup_git(
+    cache: &Mutex<Option<CachedGitLookup>>,
+    raw_path: Option<OsString>,
+    augment: impl FnOnce() -> OsString,
+) -> Option<(PathBuf, OsString)> {
+    if let Ok(guard) = cache.lock() {
         if let Some(entry) = guard.as_ref() {
-            if entry.raw_path == raw_path {
+            // An uninstalled or no longer executable git falls through to a fresh search.
+            if entry.raw_path == raw_path && can_run(&entry.git) {
                 return Some((entry.git.clone(), entry.augmented.clone()));
             }
         }
     }
-    let augmented = augmented_path();
+    let augmented = augment();
     let git = resolve_git(&augmented)?;
-    if let Ok(mut guard) = mutex.lock() {
+    if let Ok(mut guard) = cache.lock() {
         *guard = Some(CachedGitLookup {
             raw_path,
             augmented: augmented.clone(),
@@ -500,6 +511,27 @@ pub(crate) fn augmented_path() -> OsString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cached_git_that_can_no_longer_run_is_looked_up_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let [first, second] = [0, 1].map(|i| {
+            let git = dirs[i].path().join("git");
+            std::fs::write(&git, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+            git
+        });
+        let path = std::env::join_paths(dirs.iter().map(|d| d.path())).unwrap();
+        let cache = Mutex::new(None);
+        let found = || lookup_git(&cache, Some(path.clone()), || path.clone()).map(|f| f.0);
+
+        assert_eq!(found(), Some(first.clone()));
+        std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(found(), Some(second.clone()));
+        std::fs::remove_file(&second).unwrap();
+        assert_eq!(found(), None);
+    }
 
     #[test]
     fn a_capped_read_keeps_only_the_start_and_says_so() {
