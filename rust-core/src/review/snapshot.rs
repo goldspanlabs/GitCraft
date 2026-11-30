@@ -84,11 +84,20 @@ fn existing_snapshot(path: &Path) -> Existing {
     // Reading the file and decoding it are kept apart. A failure to read the bytes says
     // nothing about what they hold, so that file is left alone. Once the bytes are in hand,
     // anything that goes wrong in decoding means they are not a snapshot.
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
+    //
+    // Only the start of the file is read. The header is the first line, and a compressed
+    // header is no longer than the header, so a file whose first `MAX_HEADER_BYTES` do not
+    // hold one is not a snapshot, however large the rest of it is. A snapshot can be tens of
+    // megabytes, and a damaged file can be any size, so the whole file is never read here.
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Existing::Nothing,
         Err(_) => return Existing::Unreadable,
     };
+    let mut bytes = Vec::new();
+    if file.take(MAX_HEADER_BYTES).read_to_end(&mut bytes).is_err() {
+        return Existing::Unreadable;
+    }
     let mut line = String::new();
     let mut reader = BufReader::new(GzDecoder::new(bytes.as_slice()).take(MAX_HEADER_BYTES));
     // A header line ends with a line break. One that does not was cut off by the limit or by
@@ -368,5 +377,57 @@ mod tests {
                 .collect();
             assert!(kept.contains(&damaged), "the damaged file was not kept");
         }
+    }
+
+    #[test]
+    fn a_huge_damaged_file_is_judged_from_its_start_without_being_read_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{MB}_{HEAD}.patch.gz"));
+        // A 2 GiB file that takes no disk space. Read whole, it would need 2 GiB of memory.
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(2 * 1024 * 1024 * 1024).unwrap();
+        drop(file);
+        assert!(matches!(existing_snapshot(&path), Existing::Damaged));
+
+        let started = std::time::Instant::now();
+        write_snapshot(dir.path(), &header(), "fresh").unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(read_snapshot(dir.path(), MB, HEAD).unwrap().1, "fresh");
+        // The huge file was kept, under another name, and not changed.
+        let kept: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].metadata().unwrap().len(), 2 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn a_large_newer_snapshot_is_still_recognised_from_its_start_and_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        // About 20 MiB of text that does not compress well, so the file is larger than the
+        // part that is read for the header.
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut patch = String::with_capacity(20 * 1024 * 1024);
+        while patch.len() < 20 * 1024 * 1024 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            patch.push_str(&format!("{state:016x}"));
+        }
+        let newer = format!(
+            r#"{{"schema_version":{},"head_oid":"{HEAD}"}}"#,
+            SCHEMA_VERSION + 1
+        );
+        write_raw_snapshot(dir.path(), &newer, &patch);
+        let path = dir.path().join(format!("{MB}_{HEAD}.patch.gz"));
+        assert!(std::fs::metadata(&path).unwrap().len() > MAX_HEADER_BYTES);
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            matches!(existing_snapshot(&path), Existing::Version(v) if v == SCHEMA_VERSION + 1)
+        );
+        assert!(write_snapshot(dir.path(), &header(), "older").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }
