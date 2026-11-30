@@ -387,18 +387,20 @@ New and changed files:
 | `Agents/AgentSettings.swift` | `Codable` model for `agents.json`: version, the AI switch, a choice per agent (path, profile, model, effort), profiles, the commit message agent, style and custom prompt. A setting missing from an older file takes its default. No secrets. |
 | `Agents/AgentKeychain.swift` | Store, read, and delete secret values in the macOS Keychain (service `GitCraft.agent-secrets`, account `<profile id>/<variable name>`). Tests use a real Keychain under services of their own, and are skipped where none can be written. |
 | `Agents/AgentModel.swift` | App-level `ObservableObject` that owns the `AgentSupervisor` and the discovery results, and polls a run (about every 250 ms) while it is active. |
-| `Agents/AgentsSettingsView.swift` | The Agents pane, described below. |
-| `Settings/SettingsView.swift` | A `TabView` with **General** and **Agents** tabs. |
+| `Agents/AgentsSettingsView.swift`, `AgentRow.swift`, `ProfilesSheet.swift` | The Agents pane, an agent's row, and the profiles sheet, described below. |
+| `Settings/SettingsView.swift` | A `TabView` with **General**, **Git** and **Agents** tabs. |
 | `State/RepoTab+CommitMessage.swift` | `generateCommitMessage()` and `cancelCommitMessageGeneration()`, with the progress in `CommitMessageGeneration`. Builds the input off the main actor, starts the run, polls it, then sets the draft. |
 | `Inspector/InspectorView.swift` | The Generate button and style menu beside the commit summary. |
 
-**Agents pane** (per agent row):
+**Agents pane:** while AI features are off it shows only the switch and its explanation, and no agent is checked. With them on it shows the commit message agent and style, one row per agent, and **Advanced ▸ Environment profiles ▸ Manage…**, which opens the profiles in a sheet. Agent rows start collapsed and show the name and state badge; the rest appears when a row is expanded.
+
+Per agent row:
 
 - Name, state badge (*Ready*, *Signed out*, *Not installed*, *Using key or endpoint*, *Can't tell*), the found path and version, and where it was found.
 - A custom path field with a Browse button. *Not installed* also shows the install command with a Copy button.
 - *Signed out:* the sign-in command (`claude auth login` or `codex login`) with a Copy button, and a Re-check button.
 - Test agent: starts a tiny run through the selected profile and shows success, an authentication error, or an unreachable endpoint, with secrets redacted.
-- Profiles: a name, a table of variables with a **secret** toggle (secret values go to the Keychain and show masked), and a default profile choice.
+- Profiles (in the sheet): a name and a table of variables with a **secret** toggle (secret values go to the Keychain and show masked). Each agent row picks its profile, once one exists.
 - Defaults: model and effort for commit messages (model: Agent default, presets, or a custom field; effort: Default, Low, Medium, High, Max).
 - Switch: **Enable AI features**, off until the user turns it on. Turning it on shows a one-time notice naming which agent will receive staged diffs.
 
