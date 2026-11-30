@@ -182,6 +182,7 @@ final class ShortcutUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["LOCAL BRANCHES"].waitForNonExistence(timeout: 10))
 
         app.typeKey(",", modifierFlags: .command)
+        selectSettingsTab("General")
         let appearance = app.staticTexts["Appearance"].firstMatch
         XCTAssertTrue(appearance.waitForExistence(timeout: 10), "Settings is open")
 
@@ -196,14 +197,22 @@ final class ShortcutUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["LOCAL BRANCHES"].waitForNonExistence(timeout: 10))
 
         app.typeKey(",", modifierFlags: .command)
-        XCTAssertTrue(app.staticTexts["Appearance"].firstMatch.waitForExistence(timeout: 10), "General is first")
+        selectSettingsTab("General")
+        XCTAssertTrue(app.staticTexts["Appearance"].firstMatch.waitForExistence(timeout: 10))
 
-        app.toolbars.buttons["Git"].firstMatch.click()
+        selectSettingsTab("Git")
         XCTAssertTrue(app.staticTexts["When pulling"].firstMatch.waitForExistence(timeout: 10))
 
         // Whether AI features are on depends on this machine, so only the switch is looked for.
-        app.toolbars.buttons["Agents"].firstMatch.click()
+        selectSettingsTab("Agents")
         XCTAssertTrue(app.element("agents-enable").waitForExistence(timeout: 10))
+    }
+
+    /// macOS reopens Settings on the tab last used, which another test may have chosen.
+    private func selectSettingsTab(_ name: String) {
+        let tab = app.toolbars.buttons[name].firstMatch
+        XCTAssertTrue(tab.waitForExistence(timeout: 10), "Settings has a \(name) tab")
+        tab.click()
     }
 
     func testEscapeClosesTheExpandedDescription() throws {
