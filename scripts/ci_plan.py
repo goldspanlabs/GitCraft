@@ -46,7 +46,7 @@ RUST_FFI_FILES = {
     "rust-core/build.rs",
 }
 # A change to the CI plumbing itself must exercise everything.
-CI_FILES = {".github/workflows/ci.yml", "scripts/ci_plan.py"}
+CI_FILES = {".github/workflows/ci.yml", "scripts/ci_plan.py", "rust-toolchain.toml"}
 
 
 def ignored(path):

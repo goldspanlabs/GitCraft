@@ -38,12 +38,15 @@ append_line() {
   printf '%s\n' "$line" >> "$file"
 }
 
+# Keep in sync with tool: in .github/workflows/coverage.yml.
+CARGO_LLVM_COV_VERSION="0.9.2"
+
 install_cargo_llvm_cov() {
   local target="$1"
   local tmp_dir
   tmp_dir="$(mktemp -d "$HOME/.local/bin/.cargo-llvm-cov.tmp.XXXXXX")"
   trap 'rm -rf "$tmp_dir"' RETURN
-  if curl -fsSL "https://github.com/taiki-e/cargo-llvm-cov/releases/latest/download/cargo-llvm-cov-${target}.tar.gz" | tar -xz -C "$tmp_dir" \
+  if curl -fsSL "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v${CARGO_LLVM_COV_VERSION}/cargo-llvm-cov-${target}.tar.gz" | tar -xz -C "$tmp_dir" \
     && [ -x "$tmp_dir/cargo-llvm-cov" ]; then
     mv -f "$tmp_dir/cargo-llvm-cov" "$HOME/.local/bin/cargo-llvm-cov"
   else
@@ -63,11 +66,15 @@ if [ -n "${CLAUDE_ENV_FILE:-}" ]; then
   append_line "$CLAUDE_ENV_FILE" "$PATH_EXPORT"
 fi
 
+# Run from the repo root so rustup picks up rust-toolchain.toml (the version CI uses).
+cd "$REPO_ROOT"
+
 if command -v rustup >/dev/null 2>&1; then
+  rustup show active-toolchain >/dev/null 2>&1 || rustup toolchain install --profile minimal
   rustup component add rustfmt clippy llvm-tools-preview
 fi
 
-if ! command -v cargo-llvm-cov >/dev/null 2>&1; then
+if ! cargo llvm-cov --version 2>/dev/null | grep -qF "$CARGO_LLVM_COV_VERSION"; then
   os="$(uname -s)"
   arch="$(uname -m)"
   case "$os-$arch" in
