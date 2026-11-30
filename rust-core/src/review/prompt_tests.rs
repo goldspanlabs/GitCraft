@@ -79,6 +79,7 @@ fn comment(id: &str, origin: CommentOrigin, status: CommentStatus) -> Comment {
         status,
         resolved_by: None,
         reopened_at_ms: None,
+        checks: vec![],
         created_at_ms: 0,
         updated_at_ms: 0,
     }
@@ -228,6 +229,18 @@ fn both_schemas_are_valid_json_and_say_what_the_parser_expects() {
         review["properties"]["findings"]["items"]["properties"]["title"]["maxLength"],
         120
     );
+    assert_eq!(review["properties"]["summary"]["maxLength"], 300);
+    let prior = &review["properties"]["prior"];
+    assert_eq!(prior["maxItems"], 500);
+    assert_eq!(
+        prior["items"]["required"],
+        serde_json::json!(["id", "report", "path", "line_start", "line_end", "reason"])
+    );
+    assert!(review["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r == "prior"));
     let follow: serde_json::Value = serde_json::from_str(FOLLOW_UP_SCHEMA).unwrap();
     assert!(follow["properties"]["proposals"]["items"]["properties"]["new_comment"].is_object());
 }

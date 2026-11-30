@@ -26,7 +26,7 @@ fn answer(findings: Vec<serde_json::Value>) -> String {
 }
 
 fn review(findings: Vec<serde_json::Value>) -> ParsedReview {
-    parse_review_result(&answer(findings), &files(), false)
+    parse_review_result(&answer(findings), &files(), false, &[])
 }
 
 fn comment(id: &str, origin: CommentOrigin) -> Comment {
@@ -87,7 +87,7 @@ fn an_answer_in_a_code_fence_or_with_words_around_it_is_still_read() {
         format!("Here is my review:\n{body}\nHope that helps!"),
         format!("   {body}   "),
     ] {
-        let parsed = parse_review_result(&text, &files(), false);
+        let parsed = parse_review_result(&text, &files(), false, &[]);
         assert_eq!(parsed.findings.len(), 1, "{text}");
     }
 }
@@ -101,7 +101,7 @@ fn an_answer_that_is_not_json_is_kept_as_raw_text_and_is_not_an_error() {
         "[1,2,3]",
         "null",
     ] {
-        let parsed = parse_review_result(text, &files(), false);
+        let parsed = parse_review_result(text, &files(), false, &[]);
         assert!(parsed.findings.is_empty(), "{text}");
         assert_eq!(
             parsed.unparsed_text.as_deref(),
@@ -114,16 +114,16 @@ fn an_answer_that_is_not_json_is_kept_as_raw_text_and_is_not_an_error() {
 
 #[test]
 fn raw_text_has_terminal_escapes_removed_and_is_capped() {
-    let parsed = parse_review_result("\u{1b}[31mred\u{1b}[0m\u{7}", &files(), false);
+    let parsed = parse_review_result("\u{1b}[31mred\u{1b}[0m\u{7}", &files(), false, &[]);
     assert_eq!(parsed.unparsed_text.as_deref(), Some("[31mred[0m"));
     let long = "x".repeat(MAX_RAW_CHARS + 500);
-    let parsed = parse_review_result(&long, &files(), false);
+    let parsed = parse_review_result(&long, &files(), false, &[]);
     assert_eq!(parsed.unparsed_text.unwrap().chars().count(), MAX_RAW_CHARS);
 }
 
 #[test]
 fn an_answer_with_no_findings_key_has_none_and_nothing_dropped() {
-    let parsed = parse_review_result(r#"{"summary":"All good."}"#, &files(), false);
+    let parsed = parse_review_result(r#"{"summary":"All good."}"#, &files(), false, &[]);
     assert!(parsed.findings.is_empty());
     assert_eq!(parsed.dropped_items, 0);
     assert_eq!(parsed.summary, "All good.");
@@ -286,13 +286,13 @@ fn an_absurd_number_of_items_is_not_all_examined() {
 #[test]
 fn the_intent_is_the_users_only_when_the_user_gave_context() {
     let text = json!({"intent": {"text": "Make login faster", "source": "user"}}).to_string();
-    let with = parse_review_result(&text, &files(), true);
+    let with = parse_review_result(&text, &files(), true, &[]);
     assert_eq!(with.intent.unwrap().source, IntentSource::User);
-    let without = parse_review_result(&text, &files(), false);
+    let without = parse_review_result(&text, &files(), false, &[]);
     assert_eq!(without.intent.unwrap().source, IntentSource::Inferred);
     let inferred = json!({"intent": {"text": "x", "source": "inferred"}}).to_string();
     assert_eq!(
-        parse_review_result(&inferred, &files(), true)
+        parse_review_result(&inferred, &files(), true, &[])
             .intent
             .unwrap()
             .source,
@@ -303,14 +303,14 @@ fn the_intent_is_the_users_only_when_the_user_gave_context() {
 #[test]
 fn an_unreadable_intent_or_verdict_is_left_out() {
     let text = json!({"intent": {"text": "  "}, "suggested_verdict": "merge it now"}).to_string();
-    let parsed = parse_review_result(&text, &files(), true);
+    let parsed = parse_review_result(&text, &files(), true, &[]);
     assert_eq!(parsed.intent, None);
     assert_eq!(parsed.suggested_verdict, None);
     let text = json!({"intent": {"text": "x".repeat(MAX_SUMMARY_CHARS + 1)}}).to_string();
-    assert_eq!(parse_review_result(&text, &files(), true).intent, None);
+    assert_eq!(parse_review_result(&text, &files(), true, &[]).intent, None);
     let text = json!({"suggested_verdict": " Request_Changes "}).to_string();
     assert_eq!(
-        parse_review_result(&text, &files(), true)
+        parse_review_result(&text, &files(), true, &[])
             .suggested_verdict
             .as_deref(),
         Some("request_changes")
@@ -439,4 +439,88 @@ fn repeats_of_equal_rank_keep_the_one_given_first() {
     ]);
     assert_eq!(parsed.findings.len(), 1);
     assert_eq!(parsed.findings[0].line_start, 1);
+}
+
+// ----- reports on earlier comments -----
+
+fn prior(
+    id: &str,
+    report: &str,
+    path: serde_json::Value,
+    line: serde_json::Value,
+) -> serde_json::Value {
+    json!({"id": id, "report": report, "path": path, "line_start": line, "line_end": line, "reason": "r"})
+}
+
+#[test]
+fn every_open_comment_gets_exactly_one_report() {
+    let open = [
+        comment("a", CommentOrigin::Agent),
+        comment("b", CommentOrigin::Human),
+        comment("c", CommentOrigin::Agent),
+        comment("d", CommentOrigin::Agent),
+    ];
+    let text = json!({"summary": "s", "intent": null, "suggested_verdict": null, "findings": [], "prior": [
+        prior("a", "fixed", json!(null), json!(null)),
+        prior("a", "unknown", json!(null), json!(null)),
+        prior("b", "still_present", json!("src/a.rs"), json!(7)),
+        prior("c", "still_present", json!("../etc"), json!(1)),
+        prior("zz", "fixed", json!(null), json!(null)),
+    ]})
+    .to_string();
+    let parsed = parse_review_result(&text, &files(), false, &open);
+    let got: Vec<_> = parsed
+        .checks
+        .iter()
+        .map(|c| (c.comment_id.as_str(), c.report))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("a", Report::Fixed),
+            ("b", Report::StillPresent),
+            ("c", Report::Unknown),
+            ("d", Report::Unknown)
+        ]
+    );
+    assert_eq!(
+        parsed.checks[1].anchor,
+        Some(Anchor {
+            path: "src/a.rs".into(),
+            line_start: 7,
+            line_end: 7
+        })
+    );
+    assert_eq!(parsed.dropped_items, 3); // the repeat, the bad path, the unknown id
+}
+
+#[test]
+fn a_finding_that_repeats_an_open_comment_is_dropped() {
+    let open = [comment("a", CommentOrigin::Agent)]; // src/a.rs:1, title "t"
+    let text = json!({"summary": "s", "intent": null, "suggested_verdict": null,
+        "findings": [finding("src/a.rs", 7, 7, "low", "T")],
+        "prior": [prior("a", "still_present", json!("src/a.rs"), json!(7))]})
+    .to_string();
+    let parsed = parse_review_result(&text, &files(), false, &open);
+    assert!(parsed.findings.is_empty());
+    assert_eq!(parsed.dropped_items, 1);
+}
+
+#[test]
+fn a_summary_is_cut_to_three_hundred_characters() {
+    let text = json!({"summary": "x".repeat(400), "findings": []}).to_string();
+    assert_eq!(
+        parse_review_result(&text, &files(), false, &[])
+            .summary
+            .chars()
+            .count(),
+        300
+    );
+}
+
+#[test]
+fn an_unreadable_answer_reports_every_open_comment_as_unknown() {
+    let open = [comment("a", CommentOrigin::Agent)];
+    let parsed = parse_review_result("not json", &files(), false, &open);
+    assert_eq!(parsed.checks[0].report, Report::Unknown);
 }

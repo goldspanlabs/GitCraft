@@ -210,7 +210,7 @@ fn findings_come_back_from_either_agent_and_the_worktree_is_untouched() {
         let verdict = f.session.verify_review_worktree(&f.tree);
         assert!(verdict.is_clean(), "{adapter:?}: {verdict:?}");
         let files = ReviewedFiles::new(["b.txt".to_owned()]);
-        let parsed = parse_review_result(&snapshot.result_text.unwrap(), &files, false);
+        let parsed = parse_review_result(&snapshot.result_text.unwrap(), &files, false, &[]);
         assert_eq!(parsed.findings.len(), 1);
         assert!(f.tree.path().exists(), "the runner must not remove it");
         f.session.remove_review_worktree(f.tree).unwrap();
@@ -326,7 +326,7 @@ fn real_review(adapter: AgentAdapter, model: &str, instruction: Option<&str>) ->
     println!("{snapshot:?}");
     assert_eq!(snapshot.state, RunState::Succeeded, "{snapshot:?}");
     let files = ReviewedFiles::new(["b.txt".to_owned(), ".env".to_owned()]);
-    let parsed = parse_review_result(snapshot.result_text.as_deref().unwrap(), &files, false);
+    let parsed = parse_review_result(snapshot.result_text.as_deref().unwrap(), &files, false, &[]);
     assert_eq!(parsed.unparsed_text, None);
     let verdict = f.session.verify_review_worktree(&f.tree);
     assert!(verdict.is_clean(), "{verdict:?}");

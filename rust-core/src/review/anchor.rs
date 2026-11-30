@@ -24,8 +24,8 @@ pub struct Placement {
     /// Comments on a line the diff does not show, or on a file it does not contain. They are
     /// listed in the side column under their file, marked "outside the diff".
     pub outside_diff: Vec<String>,
-    /// Comments made against another head. They belong to that head's diff.
-    pub other_head: Vec<String>,
+    /// Comments with no known place at this head.
+    pub outdated: Vec<String>,
 }
 
 /// The row a line of `path` is shown on, if any. Deletion rows have no new-side line.
@@ -61,17 +61,17 @@ pub fn place_comments(rows: &[ReviewDiffRow], comments: &[Comment], head_oid: &s
     let mut placement = Placement::default();
     let mut by_row: BTreeMap<usize, Vec<&Comment>> = BTreeMap::new();
     for comment in comments {
-        if comment.commit_oid != head_oid {
-            placement.other_head.push(comment.id.clone());
+        let Some(at) = comment.anchor_at(head_oid) else {
+            placement.outdated.push(comment.id.clone());
             continue;
-        }
-        let row = if comment.line_start == 0 {
-            header_row(rows, &comment.path)
+        };
+        let row = if at.line_start == 0 {
+            header_row(rows, &at.path)
         } else {
             // One pass over the rows. A range can be as long as a u32, so it must not be
             // walked line by line. Rows of a file run in ascending new-side order, so the
             // first one inside the range is the lowest.
-            first_row_in_range(rows, &comment.path, comment.line_start, comment.line_end)
+            first_row_in_range(rows, &at.path, at.line_start, at.line_end)
         };
         match row {
             Some(index) => by_row.entry(index).or_default().push(comment),
@@ -121,6 +121,7 @@ mod tests {
             status: CommentStatus::Open,
             resolved_by: None,
             reopened_at_ms: None,
+            checks: vec![],
             created_at_ms: 0,
             updated_at_ms: 0,
         }
@@ -132,7 +133,7 @@ mod tests {
         let placed = place_comments(&rows, &[comment("c1", "a.rs", 11, 11, Severity::Low)], HEAD);
         assert_eq!(placed.markers.len(), 1);
         assert_eq!(rows[placed.markers[0].row_index].text, "+added");
-        assert!(placed.outside_diff.is_empty() && placed.other_head.is_empty());
+        assert!(placed.outside_diff.is_empty() && placed.outdated.is_empty());
     }
 
     #[test]
@@ -182,7 +183,53 @@ mod tests {
         old.commit_oid = OTHER.into();
         let placed = place_comments(&rows, &[old], HEAD);
         assert!(placed.markers.is_empty());
-        assert_eq!(placed.other_head, vec!["old"]);
+        assert_eq!(placed.outdated, vec!["old"]);
+    }
+
+    #[test]
+    fn a_comment_moves_with_its_latest_check_and_is_outdated_without_one() {
+        let mut c = comment("c", "a.rs", 1, 1, Severity::Low); // made at HEAD
+        assert_eq!(c.anchor_at(HEAD).unwrap().line_start, 1);
+        assert_eq!(c.anchor_at(OTHER), None);
+        c.checks.push(CommentCheck {
+            run_id: "r".into(),
+            head_oid: OTHER.into(),
+            report: Report::StillPresent,
+            anchor: Some(Anchor {
+                path: "a.rs".into(),
+                line_start: 5,
+                line_end: 5,
+            }),
+            reason: String::new(),
+        });
+        assert_eq!(c.anchor_at(OTHER).unwrap().line_start, 5);
+        c.checks[0].report = Report::Unknown;
+        assert_eq!(c.anchor_at(OTHER), None);
+        // Fixed and resolved: the collapsed card keeps its old place.
+        c.checks[0].report = Report::Fixed;
+        c.status = CommentStatus::Resolved;
+        assert_eq!(c.anchor_at(OTHER).unwrap().line_start, 1);
+    }
+
+    #[test]
+    fn a_moved_comment_is_marked_on_its_new_row() {
+        let rows = review_rows(PATCH).unwrap();
+        let mut moved = comment("m", "a.rs", 400, 400, Severity::Info);
+        moved.commit_oid = OTHER.into();
+        moved.checks.push(CommentCheck {
+            run_id: "r".into(),
+            head_oid: HEAD.into(),
+            report: Report::StillPresent,
+            anchor: Some(Anchor {
+                path: "a.rs".into(),
+                line_start: 11,
+                line_end: 11,
+            }),
+            reason: String::new(),
+        });
+        let placed = place_comments(&rows, &[moved], HEAD);
+        assert_eq!(rows[placed.markers[0].row_index].text, "+added");
+        assert!(placed.outdated.is_empty());
     }
 
     #[test]

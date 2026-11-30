@@ -218,6 +218,34 @@ pub enum Resolver {
     Agent,
 }
 
+/// What a later review run said about a comment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Report {
+    StillPresent,
+    Fixed,
+    Unknown,
+}
+
+/// A place in a file, as new-side lines. Both 0 for the whole file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Anchor {
+    pub path: String,
+    pub line_start: u32,
+    pub line_end: u32,
+}
+
+/// One later run's report on a comment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentCheck {
+    pub run_id: String,
+    pub head_oid: String,
+    pub report: Report,
+    /// Where the comment is at `head_oid`, for `StillPresent`.
+    pub anchor: Option<Anchor>,
+    pub reason: String,
+}
+
 /// A finding, or a comment the user wrote.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Comment {
@@ -244,8 +272,30 @@ pub struct Comment {
     /// When the user last reopened it. A review run that started before this must not resolve
     /// it.
     pub reopened_at_ms: Option<u64>,
+    /// What later runs reported, oldest first. The fields above keep the original place.
+    #[serde(default)]
+    pub checks: Vec<CommentCheck>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+}
+
+impl Comment {
+    /// Where the comment is in the diff at `head_oid`, or `None` if it is outdated there.
+    pub fn anchor_at(&self, head_oid: &str) -> Option<Anchor> {
+        let original = || Anchor {
+            path: self.path.clone(),
+            line_start: self.line_start,
+            line_end: self.line_end,
+        };
+        let check = self.checks.iter().rev().find(|c| c.head_oid == head_oid);
+        match check.map(|c| (c.report, c.anchor.clone())) {
+            Some((Report::StillPresent, Some(anchor))) => Some(anchor),
+            // Its collapsed card keeps the old place.
+            Some((Report::Fixed, _)) if self.status == CommentStatus::Resolved => Some(original()),
+            // The lines it was made against are still the lines of this commit.
+            _ => (self.commit_oid == head_oid).then(original),
+        }
+    }
 }
 
 /// What the user can change on a comment they wrote. `None` leaves a field alone.

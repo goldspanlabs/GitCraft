@@ -11,8 +11,8 @@ use serde_json::Value;
 
 use super::{
     model::{
-        Comment, CommentOrigin, CommentStatus, Intent, IntentSource, Proposal, ProposalKind,
-        ProposalState, Severity,
+        Anchor, Comment, CommentOrigin, CommentStatus, Intent, IntentSource, Proposal,
+        ProposalKind, ProposalState, Report, Severity,
     },
     store::is_plain_relative_path,
 };
@@ -21,7 +21,10 @@ pub const MAX_FINDINGS: usize = 30;
 /// The follow-up schema allows this many proposals, and the parser holds to it too.
 pub const MAX_PROPOSALS: usize = 30;
 const MAX_ITEMS_CONSIDERED: usize = 500;
+/// The review's one-sentence summary.
+const MAX_REVIEW_SUMMARY_CHARS: usize = 300;
 const MAX_SUMMARY_CHARS: usize = 2000;
+const MAX_REASON_CHARS: usize = 500;
 const MAX_TITLE_CHARS: usize = 120;
 const MAX_CATEGORY_CHARS: usize = 40;
 const MAX_RATIONALE_CHARS: usize = 2000;
@@ -88,6 +91,7 @@ impl ParsedFinding {
             status: CommentStatus::Open,
             resolved_by: None,
             reopened_at_ms: None,
+            checks: Vec::new(),
             created_at_ms: 0,
             updated_at_ms: 0,
         }
@@ -96,6 +100,8 @@ impl ParsedFinding {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParsedReview {
+    /// Exactly one for each open comment that was asked about, in the order given.
+    pub checks: Vec<ParsedCheck>,
     pub summary: String,
     pub intent: Option<Intent>,
     /// `approve`, `comment`, or `request_changes`. Shown as a suggestion, and never acted on.
@@ -107,6 +113,15 @@ pub struct ParsedReview {
     pub dropped_for_cap: u32,
     /// The agent's text, when it could not be read as an answer at all.
     pub unparsed_text: Option<String>,
+}
+
+/// What the agent said about one earlier comment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedCheck {
+    pub comment_id: String,
+    pub report: Report,
+    pub anchor: Option<Anchor>,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -209,9 +224,8 @@ fn line_field(item: &serde_json::Map<String, Value>, name: &str) -> Option<u32> 
     u32::try_from(number).ok()
 }
 
-/// One finding, or why not. Used for the findings of a review and for an added comment.
-fn parse_finding(item: &Value, files: &ReviewedFiles) -> Option<ParsedFinding> {
-    let item = item.as_object()?;
+/// A file of the diff and lines in it, if the item names a real one.
+fn parse_anchor(item: &serde_json::Map<String, Value>, files: &ReviewedFiles) -> Option<Anchor> {
     let path = string_field(item, "path")?;
     if !is_plain_relative_path(path) {
         return None;
@@ -232,6 +246,103 @@ fn parse_finding(item: &Value, files: &ReviewedFiles) -> Option<ParsedFinding> {
             }
         }
     }
+    Some(Anchor {
+        path: path.to_owned(),
+        line_start,
+        line_end,
+    })
+}
+
+/// The reports on the open comments. A comment with no usable report is `Unknown`. Returns the
+/// reports and how many items were dropped.
+fn parse_checks(
+    items: Option<&Value>,
+    files: &ReviewedFiles,
+    open: &[Comment],
+) -> (Vec<ParsedCheck>, u32) {
+    let mut dropped = 0u32;
+    let mut found: HashMap<&str, ParsedCheck> = HashMap::new();
+    let items = match items.map(Value::as_array) {
+        Some(Some(items)) => items.as_slice(),
+        Some(None) => {
+            dropped += 1;
+            &[]
+        }
+        None => &[],
+    };
+    dropped += items.len().saturating_sub(MAX_ITEMS_CONSIDERED) as u32;
+    for item in items.iter().take(MAX_ITEMS_CONSIDERED) {
+        let known = item.as_object().and_then(|item| {
+            let id = string_field(item, "id")?;
+            let comment = open.iter().find(|c| c.id == id)?;
+            let report = match string_field(item, "report")? {
+                "still_present" => Report::StillPresent,
+                "fixed" => Report::Fixed,
+                "unknown" => Report::Unknown,
+                _ => return None,
+            };
+            Some((item, comment.id.as_str(), report))
+        });
+        let Some((item, id, mut report)) = known else {
+            dropped += 1;
+            continue;
+        };
+        if found.contains_key(id) {
+            dropped += 1;
+            continue;
+        }
+        let mut anchor = None;
+        if report == Report::StillPresent {
+            anchor = parse_anchor(item, files);
+            if anchor.is_none() {
+                report = Report::Unknown;
+                dropped += 1;
+            }
+        }
+        let reason = clean(string_field(item, "reason").unwrap_or(""));
+        found.insert(
+            id,
+            ParsedCheck {
+                comment_id: id.to_owned(),
+                report,
+                anchor,
+                reason: first_chars(reason.trim(), MAX_REASON_CHARS),
+            },
+        );
+    }
+    let checks = open
+        .iter()
+        .map(|c| {
+            found.remove(c.id.as_str()).unwrap_or_else(|| ParsedCheck {
+                comment_id: c.id.clone(),
+                report: Report::Unknown,
+                anchor: None,
+                reason: String::new(),
+            })
+        })
+        .collect();
+    (checks, dropped)
+}
+
+/// Whether a finding says again what an open comment already says, where it is now.
+fn repeats_open(finding: &ParsedFinding, comment: &Comment, check: &ParsedCheck) -> bool {
+    let (path, start, end) = match &check.anchor {
+        Some(a) => (&a.path, a.line_start, a.line_end),
+        None => (&comment.path, comment.line_start, comment.line_end),
+    };
+    finding.path == *path
+        && ranges_overlap(finding.line_start, finding.line_end, start, end)
+        && same_title(&finding.title, &comment.title)
+}
+
+/// One finding, or why not. Used for the findings of a review and for an added comment.
+fn parse_finding(item: &Value, files: &ReviewedFiles) -> Option<ParsedFinding> {
+    let item = item.as_object()?;
+    let Anchor {
+        path,
+        line_start,
+        line_end,
+    } = parse_anchor(item, files)?;
     let severity = severity_from(string_field(item, "severity")?)?;
     let category = clean(string_field(item, "category")?).trim().to_owned();
     let title = clean(string_field(item, "title")?).trim().to_owned();
@@ -263,7 +374,7 @@ fn parse_finding(item: &Value, files: &ReviewedFiles) -> Option<ParsedFinding> {
         Some(value) => Some(value.as_f64()?.clamp(0.0, 1.0) as f32),
     };
     Some(ParsedFinding {
-        path: path.to_owned(),
+        path,
         line_start,
         line_end,
         severity,
@@ -276,10 +387,14 @@ fn parse_finding(item: &Value, files: &ReviewedFiles) -> Option<ParsedFinding> {
 }
 
 fn overlaps(a: &ParsedFinding, b: &ParsedFinding) -> bool {
-    if a.line_start == 0 || b.line_start == 0 {
-        return a.line_start == b.line_start; // two whole-file comments
+    ranges_overlap(a.line_start, a.line_end, b.line_start, b.line_end)
+}
+
+fn ranges_overlap(a_start: u32, a_end: u32, b_start: u32, b_end: u32) -> bool {
+    if a_start == 0 || b_start == 0 {
+        return a_start == b_start; // two whole-file comments
     }
-    a.line_start <= b.line_end && b.line_start <= a.line_end
+    a_start <= b_end && b_start <= a_end
 }
 
 fn same_title(a: &str, b: &str) -> bool {
@@ -330,9 +445,16 @@ fn drop_duplicates(ranked: Vec<ParsedFinding>) -> (Vec<ParsedFinding>, u32) {
 
 /// Reads the answer of a review run. `context_given` says whether the user wrote any Context,
 /// which decides whether the intent the agent reports may be called the user's.
-pub fn parse_review_result(text: &str, files: &ReviewedFiles, context_given: bool) -> ParsedReview {
+/// `open` are the comments the agent was asked to report on.
+pub fn parse_review_result(
+    text: &str,
+    files: &ReviewedFiles,
+    context_given: bool,
+    open: &[Comment],
+) -> ParsedReview {
     let Some(object) = extract_object(text) else {
         return ParsedReview {
+            checks: parse_checks(None, files, open).0,
             summary: "The agent's answer could not be read as findings.".to_owned(),
             intent: None,
             suggested_verdict: None,
@@ -362,6 +484,16 @@ pub fn parse_review_result(text: &str, files: &ReviewedFiles, context_given: boo
     rank_best_first(&mut valid);
     let (mut findings, duplicates) = drop_duplicates(valid);
     dropped_items += duplicates;
+    let (checks, dropped_reports) = parse_checks(object.get("prior"), files, open);
+    dropped_items += dropped_reports;
+    let before = findings.len();
+    findings.retain(|finding| {
+        !open
+            .iter()
+            .zip(&checks)
+            .any(|(c, check)| check.report != Report::Fixed && repeats_open(finding, c, check))
+    });
+    dropped_items += (before - findings.len()) as u32;
     let dropped_for_cap = findings.len().saturating_sub(MAX_FINDINGS) as u32;
     findings.truncate(MAX_FINDINGS);
 
@@ -389,9 +521,10 @@ pub fn parse_review_result(text: &str, files: &ReviewedFiles, context_given: boo
         .filter(|v| matches!(v.as_str(), "approve" | "comment" | "request_changes"));
     let summary = first_chars(
         clean(string_field(&object, "summary").unwrap_or("")).trim(),
-        MAX_SUMMARY_CHARS,
+        MAX_REVIEW_SUMMARY_CHARS,
     );
     ParsedReview {
+        checks,
         summary,
         intent,
         suggested_verdict,

@@ -55,6 +55,7 @@ fn comment(id: &str, path: &str, start: u32, end: u32, status: CommentStatus) ->
         status,
         resolved_by: None,
         reopened_at_ms: None,
+        checks: vec![],
         created_at_ms: 0,
         updated_at_ms: 0,
     }

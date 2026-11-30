@@ -107,6 +107,7 @@ fn comment(origin: CommentOrigin, run_id: Option<&str>) -> Comment {
         status: CommentStatus::Open,
         resolved_by: None,
         reopened_at_ms: None,
+        checks: vec![],
         created_at_ms: 0,
         updated_at_ms: 0,
     }
