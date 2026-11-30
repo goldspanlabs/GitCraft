@@ -53,17 +53,16 @@ struct AgentRow: View {
                 Text(testResult).font(.caption).frame(maxWidth: .infinity, alignment: .leading)
             }
         } label: {
-            // The identifier is on the label, since on the group it would replace the controls' own.
             HStack {
+                // On the name: an id on the whole row would replace the ids of its controls.
                 Text(agentDisplayName(adapter: adapter))
+                    .accessibilityIdentifier(identifier)
                 Spacer()
                 if model.probing.contains(key) { ProgressView().controlSize(.small) }
                 Text(statusText).foregroundStyle(statusColor)
             }
             .contentShape(Rectangle())
             .onTapGesture { withAnimation { isExpanded.toggle() } }
-            .accessibilityElement(children: .combine)
-            .accessibilityIdentifier(identifier)
         }
     }
 
