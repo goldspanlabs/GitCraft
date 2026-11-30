@@ -955,6 +955,38 @@ impl ReviewStore {
         Ok(done)
     }
 
+    /// Fails the active runs whose owner is not alive. A run whose result was saved is not
+    /// one of them: it is completed from what was saved. Returns how many were failed.
+    pub fn fail_abandoned_runs(
+        &self,
+        id: &str,
+        alive: &dyn Fn(&str) -> bool,
+    ) -> Result<u32, GitCraftError> {
+        let dir = self.review_dir(id)?;
+        let runs: Vec<ReviewRun> = self.read_list_with(&dir, "runs.json", false)?;
+        // Looked at first, so that opening a review does not count as changing it.
+        if !runs.iter().any(|r| r.state.is_active()) {
+            return Ok(0);
+        }
+        self.mutate(id, |store, dir, _| {
+            let mut runs: Vec<ReviewRun> = store.read_list(dir, "runs.json")?;
+            let mut failed = 0;
+            for run in runs.iter_mut().filter(|r| r.state.is_active()) {
+                if run.owner.as_deref().is_some_and(alive) {
+                    continue;
+                }
+                run.state = RunOutcome::Failed;
+                run.error = Some("GitCraft quit while this review was running.".into());
+                run.finished_at_ms = Some(now_ms());
+                failed += 1;
+            }
+            if failed > 0 {
+                store.write_list(dir, "runs.json", runs)?;
+            }
+            Ok(failed)
+        })
+    }
+
     // ----- comments -----
 
     /// Adds a comment. The store sets the id, the review, and the times.

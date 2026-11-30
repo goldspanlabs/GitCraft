@@ -1,11 +1,11 @@
 //! A review from start to finish: creating it from a repository, preparing a run, and saving
 //! what the run found. The app starts and watches the agent itself, with the supervisor.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::{
     context::{PlanProblem, RefChoice, ReviewPlan},
-    BranchKind, NewReview, Review, ReviewSettings, ReviewStore,
+    owner, BranchKind, NewReview, Review, ReviewDetail, ReviewSettings, ReviewStore,
 };
 use crate::{GitCraftError, RepoSession};
 
@@ -24,6 +24,19 @@ impl RepoSession {
     /// The store of this repository's reviews, shared by its linked worktrees.
     pub fn review_store(&self) -> ReviewStore {
         ReviewStore::open(Path::new(&self.common_dir()))
+    }
+
+    /// GitCraft's own folder in the repository.
+    fn review_root(&self) -> PathBuf {
+        PathBuf::from(self.common_dir()).join("gitcraft")
+    }
+
+    /// Reads a review, first failing any run that was left behind by a GitCraft that quit.
+    pub fn open_review(&self, id: &str) -> Result<ReviewDetail, GitCraftError> {
+        let store = self.review_store();
+        let root = self.review_root();
+        store.fail_abandoned_runs(id, &|owner| owner::is_alive(&root, owner))?;
+        store.read_review(id)
     }
 
     /// Makes a review of `branch` against `base` and keeps the diff as it is now. No agent

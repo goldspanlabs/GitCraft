@@ -240,6 +240,12 @@ pub struct ReviewRun {
     pub suggested_verdict: Option<String>,
     #[serde(default)]
     pub counts: Option<ReviewCounts>,
+    /// Which running GitCraft started the run (see `owner`).
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// An answer that could not be read, to show the user.
+    #[serde(default)]
+    pub raw_output: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -633,6 +639,8 @@ mod phase_tests {
             summary: None,
             suggested_verdict: None,
             counts: None,
+            owner: None,
+            raw_output: None,
         }
     }
 

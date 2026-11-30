@@ -86,6 +86,8 @@ fn run(kind: RunKind, state: RunOutcome, head: &str) -> ReviewRun {
         summary: None,
         suggested_verdict: None,
         counts: None,
+        owner: None,
+        raw_output: None,
     }
 }
 
@@ -2099,4 +2101,54 @@ fn only_applying_a_result_can_mark_a_review_run_succeeded() {
     store
         .apply_review_result(&review.id, finished(run), parsed(vec![], 0), &[])
         .unwrap();
+}
+
+// ----- runs nobody owns -----
+
+const QUIT: &str = "GitCraft quit while this review was running.";
+
+#[test]
+fn only_a_run_whose_owner_is_gone_is_failed() {
+    let (_d, store) = store();
+    let review = make(&store);
+    let mut running = run(RunKind::Review, RunOutcome::Running, HEAD);
+    running.owner = Some("a".repeat(32));
+    store.record_run(&review.id, running).unwrap();
+    assert_eq!(store.fail_abandoned_runs(&review.id, &|_| true).unwrap(), 0);
+    assert_eq!(
+        store.fail_abandoned_runs(&review.id, &|_| false).unwrap(),
+        1
+    );
+    let run = &store.read_review(&review.id).unwrap().runs[0];
+    assert_eq!(run.state, RunOutcome::Failed);
+    assert_eq!(run.error.as_deref(), Some(QUIT));
+    assert!(run.finished_at_ms.is_some());
+    assert_eq!(
+        store.fail_abandoned_runs(&review.id, &|_| false).unwrap(),
+        0
+    );
+}
+
+#[test]
+fn a_run_with_no_owner_is_abandoned() {
+    let (_d, store) = store();
+    let review = make(&store);
+    started(&store, &review);
+    assert_eq!(store.fail_abandoned_runs(&review.id, &|_| true).unwrap(), 1);
+}
+
+#[test]
+fn a_saved_result_is_recovered_not_failed() {
+    let (_d, store) = store();
+    let review = make(&store);
+    let run = started(&store, &review);
+    apply_and_stop(&store, &review, &run, &parsed(vec![], 1), &[]);
+    assert_eq!(
+        store.fail_abandoned_runs(&review.id, &|_| false).unwrap(),
+        0
+    );
+    assert_eq!(
+        store.read_review(&review.id).unwrap().runs[0].state,
+        RunOutcome::Succeeded
+    );
 }

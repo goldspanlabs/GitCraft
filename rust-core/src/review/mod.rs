@@ -13,6 +13,7 @@ pub mod focus;
 pub mod lifecycle;
 pub mod markdown;
 pub mod model;
+pub mod owner;
 pub mod parse;
 pub mod prompt;
 pub mod rows;

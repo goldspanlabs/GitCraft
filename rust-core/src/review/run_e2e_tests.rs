@@ -373,6 +373,8 @@ fn a_report_that_a_comment_is_fixed_resolves_it_in_the_store() {
                 summary: None,
                 suggested_verdict: None,
                 counts: None,
+                owner: None,
+                raw_output: None,
             },
         )
         .unwrap();
