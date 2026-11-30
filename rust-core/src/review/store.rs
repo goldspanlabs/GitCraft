@@ -18,6 +18,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use super::{
     model::*,
+    parse::ParsedReview,
     snapshot::{self, is_oid, SnapshotHeader},
 };
 use crate::GitCraftError;
@@ -663,38 +664,165 @@ impl ReviewStore {
 
     /// Replaces a run's record. A run that has finished cannot be changed again.
     pub fn update_run(&self, id: &str, run: ReviewRun) -> Result<(), GitCraftError> {
+        self.mutate(id, |store, dir, review| store.replace_run(dir, review, run))
+    }
+
+    /// For callers inside `mutate`: replaces an active run's record.
+    fn replace_run(
+        &self,
+        dir: &Path,
+        review: &mut Review,
+        run: ReviewRun,
+    ) -> Result<(), GitCraftError> {
+        let mut runs: Vec<ReviewRun> = self.read_list(dir, "runs.json")?;
+        let slot = runs
+            .iter_mut()
+            .find(|r| r.id == run.id)
+            .ok_or_else(|| GitCraftError::message("That run is not part of this review."))?;
+        let incoming = ReviewRun {
+            review_id: review.id.clone(),
+            ..run
+        };
+        if !slot.state.is_active() {
+            // A run that has ended is a record of what happened. Sending exactly the same
+            // record again is harmless, such as a retry after a lost reply. Anything else
+            // is refused, whatever its outcome says.
+            return if *slot == incoming {
+                Ok(())
+            } else {
+                Err(GitCraftError::message("That run has already finished."))
+            };
+        }
+        if incoming.kind == RunKind::Review && incoming.state == RunOutcome::Succeeded {
+            review.last_reviewed_at_ms = Some(incoming.finished_at_ms.unwrap_or_else(now_ms));
+        }
+        *slot = incoming;
+        self.write_list(dir, "runs.json", runs)
+    }
+
+    /// Stores a review run that succeeded: what it said about the comments in `sent`, its new
+    /// findings, and the run's record. Applying the same run again changes nothing.
+    pub fn apply_review_result(
+        &self,
+        id: &str,
+        run: ReviewRun,
+        parsed: ParsedReview,
+        sent: &[String],
+    ) -> Result<ReviewRun, GitCraftError> {
+        if run.kind != RunKind::Review || run.state != RunOutcome::Succeeded {
+            return Err(GitCraftError::message(
+                "Only a review run that succeeded has a result to save.",
+            ));
+        }
         self.mutate(id, |store, dir, review| {
-            let mut runs: Vec<ReviewRun> = store.read_list(dir, "runs.json")?;
-            let slot = runs
-                .iter_mut()
+            let runs: Vec<ReviewRun> = store.read_list(dir, "runs.json")?;
+            let stored = runs
+                .into_iter()
                 .find(|r| r.id == run.id)
                 .ok_or_else(|| GitCraftError::message("That run is not part of this review."))?;
-            let incoming = ReviewRun {
-                review_id: id.to_owned(),
-                ..run.clone()
-            };
-            if !slot.state.is_active() {
-                // A run that has ended is a record of what happened. Sending exactly the same
-                // record again is harmless, such as a retry after a lost reply. Anything else
-                // is refused, whatever its outcome says.
-                return if *slot == incoming {
-                    Ok(())
+            if !stored.state.is_active() {
+                let applied = store.read_applied(dir, "comments.json");
+                return if applied.contains(&stored.id) {
+                    Ok(stored)
                 } else {
                     Err(GitCraftError::message("That run has already finished."))
                 };
             }
-            if run.kind == RunKind::Review
-                && run.state == RunOutcome::Succeeded
-                && slot.state != RunOutcome::Succeeded
-            {
-                review.last_reviewed_at_ms = Some(run.finished_at_ms.unwrap_or_else(now_ms));
+            if stored.kind != RunKind::Review {
+                return Err(GitCraftError::message("That run was not a review."));
             }
-            *slot = ReviewRun {
+            // The commits and the start are the ones recorded when the run began.
+            let mut done = ReviewRun {
                 review_id: id.to_owned(),
+                kind: stored.kind,
+                head_oid: stored.head_oid,
+                base_oid: stored.base_oid,
+                merge_base_oid: stored.merge_base_oid,
+                started_at_ms: stored.started_at_ms,
                 ..run
             };
-            store.write_list(dir, "runs.json", runs)
+            done.counts = Some(store.apply_to_comments(dir, id, &done, &parsed, sent)?);
+            done.summary = Some(parsed.summary.clone());
+            done.suggested_verdict = parsed.suggested_verdict.clone();
+            done.dropped_items = parsed.dropped_items.saturating_add(parsed.dropped_for_cap);
+            review.intent = parsed.intent.clone();
+            store.replace_run(dir, review, done.clone())?;
+            Ok(done)
         })
+    }
+
+    /// The comment half of `apply_review_result`, in one file write. The run is noted in the
+    /// same write, so if the app stops before the run's record is saved, finishing the job
+    /// does not add the findings twice. For callers inside `mutate`.
+    fn apply_to_comments(
+        &self,
+        dir: &Path,
+        id: &str,
+        run: &ReviewRun,
+        parsed: &ParsedReview,
+        sent: &[String],
+    ) -> Result<ReviewCounts, GitCraftError> {
+        let mut comments: Vec<Comment> = self.read_list(dir, "comments.json")?;
+        let mut applied = self.read_applied(dir, "comments.json");
+        if !applied.contains(&run.id) {
+            let now = now_ms();
+            for check in parsed
+                .checks
+                .iter()
+                .filter(|c| sent.contains(&c.comment_id))
+            {
+                // The user may have removed their comment while the agent was working.
+                let Some(comment) = comments.iter_mut().find(|c| c.id == check.comment_id) else {
+                    continue;
+                };
+                comment.checks.push(CommentCheck {
+                    run_id: run.id.clone(),
+                    head_oid: run.head_oid.clone(),
+                    report: check.report,
+                    anchor: check.anchor.clone(),
+                    reason: check.reason.clone(),
+                });
+                // A choice the user made after the run began stands.
+                let reopened_since = comment
+                    .reopened_at_ms
+                    .is_some_and(|at| at > run.started_at_ms.unwrap_or(0));
+                if check.report == Report::Fixed
+                    && comment.status == CommentStatus::Open
+                    && !reopened_since
+                {
+                    comment.status = CommentStatus::Resolved;
+                    comment.resolved_by = Some(Resolver::Agent);
+                }
+                comment.updated_at_ms = now;
+            }
+            for finding in parsed.findings.iter().cloned() {
+                let mut comment = finding.into_comment(&run.id, &run.head_oid);
+                validate_comment(&comment)?;
+                comment.id = new_id()?;
+                comment.review_id = id.to_owned();
+                comment.created_at_ms = now;
+                comment.updated_at_ms = now;
+                comments.push(comment);
+            }
+            applied.push(run.id.clone());
+            self.write_list_applied(dir, "comments.json", comments.clone(), applied)?;
+        }
+        let mut counts = ReviewCounts::default();
+        for comment in &comments {
+            if comment.run_id.as_deref() == Some(run.id.as_str()) {
+                counts.new += 1;
+            }
+            let Some(check) = comment.checks.iter().find(|c| c.run_id == run.id) else {
+                continue;
+            };
+            if comment.status == CommentStatus::Open {
+                counts.still_open += 1;
+            } else if check.report == Report::Fixed && comment.resolved_by == Some(Resolver::Agent)
+            {
+                counts.fixed += 1;
+            }
+        }
+        Ok(counts)
     }
 
     // ----- comments -----

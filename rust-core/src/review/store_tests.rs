@@ -85,6 +85,7 @@ fn run(kind: RunKind, state: RunOutcome, head: &str) -> ReviewRun {
         dropped_items: 0,
         summary: None,
         suggested_verdict: None,
+        counts: None,
     }
 }
 
@@ -1652,4 +1653,231 @@ fn message_on(comment_id: &str, text: &str) -> Message {
         line_end: None,
     });
     message
+}
+
+// ----- applying a finished run -----
+
+use crate::review::parse::{ParsedCheck, ParsedFinding, ParsedReview};
+
+fn started(store: &ReviewStore, review: &Review) -> ReviewRun {
+    store
+        .record_run(
+            &review.id,
+            run(RunKind::Review, RunOutcome::Running, NEW_HEAD),
+        )
+        .unwrap()
+}
+
+fn finished(mut run: ReviewRun) -> ReviewRun {
+    run.state = RunOutcome::Succeeded;
+    run.finished_at_ms = Some(2);
+    run
+}
+
+fn parsed(checks: Vec<ParsedCheck>, findings: u32) -> ParsedReview {
+    ParsedReview {
+        checks,
+        summary: "One sentence.".into(),
+        intent: None,
+        suggested_verdict: Some("comment".into()),
+        findings: (0..findings)
+            .map(|n| ParsedFinding {
+                path: "a.rs".into(),
+                line_start: n + 1,
+                line_end: n + 1,
+                severity: Severity::Low,
+                category: "c".into(),
+                title: format!("Finding {n}"),
+                rationale: String::new(),
+                suggested_patch: None,
+                confidence: None,
+            })
+            .collect(),
+        dropped_items: 1,
+        dropped_for_cap: 2,
+        unparsed_text: None,
+    }
+}
+
+fn check(id: &str, report: Report) -> ParsedCheck {
+    ParsedCheck {
+        comment_id: id.into(),
+        report,
+        anchor: None,
+        reason: "why".into(),
+    }
+}
+
+fn mine(store: &ReviewStore, review: &Review) -> Comment {
+    store
+        .add_comment(&review.id, comment(CommentOrigin::Human, None))
+        .unwrap()
+}
+
+#[test]
+fn fixed_resolves_and_the_counts_match() {
+    let (_d, store) = store();
+    let review = make(&store);
+    let a = mine(&store, &review);
+    let b = mine(&store, &review);
+    let run = started(&store, &review);
+    let late = mine(&store, &review);
+    let result = parsed(
+        vec![check(&a.id, Report::Fixed), check(&b.id, Report::Unknown)],
+        2,
+    );
+    let ids = [a.id.clone(), b.id.clone()];
+    let done = store
+        .apply_review_result(&review.id, finished(run.clone()), result.clone(), &ids)
+        .unwrap();
+    assert_eq!(
+        done.counts,
+        Some(ReviewCounts {
+            fixed: 1,
+            still_open: 1,
+            new: 2
+        })
+    );
+    assert_eq!(done.summary.as_deref(), Some("One sentence."));
+    assert_eq!(done.dropped_items, 3);
+    let detail = store.read_review(&review.id).unwrap();
+    let get = |id: &str| detail.comments.iter().find(|c| c.id == id).unwrap();
+    assert_eq!(get(&a.id).resolved_by, Some(Resolver::Agent));
+    assert_eq!(get(&a.id).checks[0].reason, "why");
+    assert_eq!(get(&a.id).checks[0].head_oid, NEW_HEAD);
+    assert_eq!(get(&b.id).status, CommentStatus::Open);
+    assert!(get(&late.id).checks.is_empty() && get(&late.id).status == CommentStatus::Open);
+    assert_eq!(detail.review.last_reviewed_at_ms, Some(2));
+    // Applying again changes nothing.
+    let again = store
+        .apply_review_result(&review.id, finished(run), result, &ids)
+        .unwrap();
+    assert_eq!(again, done);
+    assert_eq!(
+        store.read_review(&review.id).unwrap().comments.len(),
+        detail.comments.len()
+    );
+}
+
+#[test]
+fn a_comment_reopened_during_the_run_stays_open() {
+    let (_d, store) = store();
+    let review = make(&store);
+    let c = mine(&store, &review);
+    let run = started(&store, &review); // started_at_ms: Some(1)
+    for status in [CommentStatus::Resolved, CommentStatus::Open] {
+        store.set_comment_status(&review.id, &c.id, status).unwrap();
+    }
+    let done = store
+        .apply_review_result(
+            &review.id,
+            finished(run),
+            parsed(vec![check(&c.id, Report::Fixed)], 0),
+            std::slice::from_ref(&c.id),
+        )
+        .unwrap();
+    assert_eq!(
+        done.counts,
+        Some(ReviewCounts {
+            fixed: 0,
+            still_open: 1,
+            new: 0
+        })
+    );
+}
+
+#[test]
+fn a_comment_the_user_resolved_during_the_run_keeps_the_user_as_resolver() {
+    let (_d, store) = store();
+    let review = make(&store);
+    let c = mine(&store, &review);
+    let run = started(&store, &review);
+    store
+        .set_comment_status(&review.id, &c.id, CommentStatus::Resolved)
+        .unwrap();
+    let done = store
+        .apply_review_result(
+            &review.id,
+            finished(run),
+            parsed(vec![check(&c.id, Report::Fixed)], 0),
+            std::slice::from_ref(&c.id),
+        )
+        .unwrap();
+    assert_eq!(
+        done.counts,
+        Some(ReviewCounts {
+            fixed: 0,
+            still_open: 0,
+            new: 0
+        })
+    );
+    assert_eq!(
+        store.read_review(&review.id).unwrap().comments[0].resolved_by,
+        Some(Resolver::User)
+    );
+}
+
+#[test]
+fn an_interrupted_apply_can_be_finished() {
+    let (_d, store) = store();
+    let review = make(&store);
+    let c = mine(&store, &review);
+    let run = started(&store, &review);
+    let result = parsed(vec![check(&c.id, Report::Fixed)], 2);
+    let ids = [c.id.clone()];
+    // The comments are saved, and the app stops before the run's record is.
+    store
+        .mutate(&review.id, |store, dir, _| {
+            store.apply_to_comments(dir, &review.id, &finished(run.clone()), &result, &ids)
+        })
+        .unwrap();
+    let done = store
+        .apply_review_result(&review.id, finished(run), result, &ids)
+        .unwrap();
+    assert_eq!(done.state, RunOutcome::Succeeded);
+    assert_eq!(
+        done.counts,
+        Some(ReviewCounts {
+            fixed: 1,
+            still_open: 0,
+            new: 2
+        })
+    );
+    let detail = store.read_review(&review.id).unwrap();
+    assert_eq!(detail.comments.len(), 3);
+    assert_eq!(detail.comments[0].checks.len(), 1);
+}
+
+#[test]
+fn only_an_active_review_run_that_succeeded_can_be_applied() {
+    let (_d, store) = store();
+    let review = make(&store);
+    let run = started(&store, &review);
+    assert!(store
+        .apply_review_result(&review.id, run.clone(), parsed(vec![], 0), &[])
+        .is_err());
+    let mut failed = run.clone();
+    failed.state = RunOutcome::Failed;
+    store.update_run(&review.id, failed).unwrap();
+    assert!(store
+        .apply_review_result(&review.id, finished(run), parsed(vec![], 1), &[])
+        .is_err());
+    assert!(store.read_review(&review.id).unwrap().comments.is_empty());
+}
+
+#[test]
+fn a_follow_up_run_cannot_be_applied_as_a_review() {
+    let (_d, store) = store();
+    let review = make(&store);
+    let mut run = store
+        .record_run(
+            &review.id,
+            run(RunKind::FollowUp, RunOutcome::Running, HEAD),
+        )
+        .unwrap();
+    run.kind = RunKind::Review;
+    assert!(store
+        .apply_review_result(&review.id, finished(run), parsed(vec![], 1), &[])
+        .is_err());
+    assert!(store.read_review(&review.id).unwrap().comments.is_empty());
 }

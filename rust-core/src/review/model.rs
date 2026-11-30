@@ -164,6 +164,18 @@ impl RunOutcome {
     }
 }
 
+/// What a review run did to the comments, as shown in its summary. Fixed when the run is
+/// stored, and not changed afterwards.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewCounts {
+    /// Comments this run resolved.
+    pub fixed: u32,
+    /// Comments asked about that are still open.
+    pub still_open: u32,
+    /// Comments this run added.
+    pub new: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReviewRun {
     pub id: String,
@@ -184,6 +196,8 @@ pub struct ReviewRun {
     pub dropped_items: u32,
     pub summary: Option<String>,
     pub suggested_verdict: Option<String>,
+    #[serde(default)]
+    pub counts: Option<ReviewCounts>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -535,6 +549,7 @@ mod phase_tests {
             dropped_items: 0,
             summary: None,
             suggested_verdict: None,
+            counts: None,
         }
     }
 
