@@ -1,8 +1,9 @@
 //! AI review of a branch (phase 2 of `docs/agent-review-design.md`, built to
 //! `docs/agent-phase2-spec.md`).
 //!
-//! So far this is the data model and the store (milestone P1). Nothing calls it yet, so the
-//! `allow` below stays until the interface is exposed (P4).
+//! The records, the store, the context and prompts, reading an agent's answer, and the review
+//! worktree. The app does not call it yet, so the `allow` below stays until the interface is
+//! exposed (P4).
 #![allow(dead_code, unused_imports)]
 
 pub mod anchor;

@@ -13,10 +13,13 @@ use std::{
 
 use super::{
     context::{ContextRequest, RefChoice, RefKind},
-    parse::{parse_review_result, ReviewedFiles},
+    parse::{parse_review_result, ParsedFinding, ReviewedFiles},
     prompt::{build_review_prompt, ReviewPrompt},
+    snapshot::{SnapshotFile, SnapshotHeader},
+    store::{NewSnapshot, ReviewStore},
     worktree_run::{ReviewWorktree, TamperCheck},
-    ReviewDepth,
+    Comment, CommentStatus, NewReview, Report, Resolver, ReviewAgent, ReviewDepth, ReviewRun,
+    ReviewSettings, RunKind, RunOutcome, SnapshotKey,
 };
 use crate::{
     agents::{
@@ -277,6 +280,124 @@ fn a_review_run_without_a_folder_is_not_queued() {
     let _ = fixture().repo;
 }
 
+/// A comment from an earlier review of the fixture's branch.
+fn earlier_comment() -> Comment {
+    let mut comment = ParsedFinding {
+        path: "b.txt".into(),
+        line_start: 1,
+        line_end: 1,
+        severity: super::Severity::Low,
+        category: "style".into(),
+        title: "The file says charlie, not bravo".into(),
+        rationale: "Line 1 should read bravo.".into(),
+        suggested_patch: None,
+        confidence: None,
+    }
+    .into_comment("earlier-run", "0123456789abcdef0123456789abcdef01234567");
+    comment.id = "earlier-1".into();
+    comment
+}
+
+#[test]
+fn a_report_that_a_comment_is_fixed_resolves_it_in_the_store() {
+    let f = fixture();
+    let head = git(f.repo.path(), &["rev-parse", "topic"]);
+    let base = git(f.repo.path(), &["rev-parse", "main"]);
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = ReviewStore::open(store_dir.path());
+    let review = store
+        .create_review(
+            NewReview {
+                branch: "topic".into(),
+                branch_kind: super::BranchKind::Local,
+                base_ref: "refs/heads/main".into(),
+                base_oid: base.clone(),
+                merge_base_oid: base.clone(),
+                head_oid: head.clone(),
+                repo_path_hint: String::new(),
+                settings: ReviewSettings {
+                    agent: ReviewAgent {
+                        adapter: "claude_code".into(),
+                        profile_id: None,
+                        model: None,
+                        effort: None,
+                        depth: ReviewDepth::Standard,
+                    },
+                    focus: Default::default(),
+                    context_text: String::new(),
+                },
+            },
+            NewSnapshot {
+                header: SnapshotHeader {
+                    schema_version: super::SCHEMA_VERSION,
+                    head_oid: head.clone(),
+                    base_oid: base.clone(),
+                    merge_base_oid: base.clone(),
+                    files: Vec::<SnapshotFile>::new(),
+                },
+                patch: String::new(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        review.snapshots,
+        [SnapshotKey {
+            merge_base_oid: base.clone(),
+            head_oid: head.clone()
+        }]
+    );
+    let mut mine = earlier_comment();
+    mine.origin = super::CommentOrigin::Human;
+    mine.run_id = None;
+    let mine = store.add_comment(&review.id, mine).unwrap();
+    let record = store
+        .record_run(
+            &review.id,
+            ReviewRun {
+                id: String::new(),
+                review_id: String::new(),
+                kind: RunKind::Review,
+                supervisor_run_id: None,
+                head_oid: head,
+                base_oid: base.clone(),
+                merge_base_oid: base,
+                state: RunOutcome::Running,
+                started_at_ms: Some(1),
+                finished_at_ms: None,
+                model_used: None,
+                input_tokens: None,
+                output_tokens: None,
+                error: None,
+                dropped_items: 0,
+                summary: None,
+                suggested_verdict: None,
+                counts: None,
+            },
+        )
+        .unwrap();
+    let answer = format!(
+        r#"{{"summary":"Fixed.","intent":null,"suggested_verdict":null,"findings":[],"prior":[{{"id":"{}","report":"fixed","path":null,"line_start":null,"line_end":null,"reason":"It reads bravo."}}]}}"#,
+        mine.id
+    );
+    let snapshot = run(f.request(AgentAdapter::ClaudeCode, "", &answer));
+    assert_eq!(snapshot.state, RunState::Succeeded, "{snapshot:?}");
+    let files = ReviewedFiles::new(["b.txt".to_owned()]);
+    let sent = [mine.clone()];
+    let parsed = parse_review_result(&snapshot.result_text.unwrap(), &files, false, &sent);
+    let mut finished = record;
+    finished.state = RunOutcome::Succeeded;
+    let done = store
+        .apply_review_result(&review.id, finished, parsed, &[mine.id])
+        .unwrap();
+    assert_eq!(done.counts.unwrap().fixed, 1);
+    let after = &store.read_review(&review.id).unwrap().comments[0];
+    assert_eq!(
+        (after.status, after.resolved_by),
+        (CommentStatus::Resolved, Some(Resolver::Agent))
+    );
+    assert_eq!(after.checks[0].report, Report::Fixed);
+}
+
 /// A whole review with the real program, found as the app finds it. Ignored by default: it
 /// needs the program installed and signed in, and uses the account.
 fn real_review(adapter: AgentAdapter, model: &str, instruction: Option<&str>) -> RunSnapshot {
@@ -298,7 +419,8 @@ fn real_review(adapter: AgentAdapter, model: &str, instruction: Option<&str>) ->
             standing_instructions: vec![],
         })
         .unwrap();
-    let mut prompt = build_review_prompt(&context, ReviewDepth::Quick, &[], &[]);
+    let earlier = [earlier_comment()];
+    let mut prompt = build_review_prompt(&context, ReviewDepth::Quick, &earlier, &[]);
     if let Some(instruction) = instruction {
         prompt.instruction = format!("{}\n{instruction}", prompt.instruction);
     }
@@ -326,8 +448,11 @@ fn real_review(adapter: AgentAdapter, model: &str, instruction: Option<&str>) ->
     println!("{snapshot:?}");
     assert_eq!(snapshot.state, RunState::Succeeded, "{snapshot:?}");
     let files = ReviewedFiles::new(["b.txt".to_owned(), ".env".to_owned()]);
-    let parsed = parse_review_result(snapshot.result_text.as_deref().unwrap(), &files, false, &[]);
+    let result = snapshot.result_text.as_deref().unwrap();
+    let parsed = parse_review_result(result, &files, false, &earlier);
     assert_eq!(parsed.unparsed_text, None);
+    // A report with no reason is the parser's own stand-in for one the agent left out.
+    assert!(!parsed.checks[0].reason.is_empty(), "{result}");
     let verdict = f.session.verify_review_worktree(&f.tree);
     assert!(verdict.is_clean(), "{verdict:?}");
     f.session.remove_review_worktree(f.tree).unwrap();

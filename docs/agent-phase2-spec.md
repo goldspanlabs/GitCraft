@@ -754,6 +754,24 @@ P1 and P2 do not need a Mac. P0 and P5 to P10 verification does. The order can c
 
 **Checked.** The new Rust tests include stand-in agents that commit, move a branch, stash, write a file, and restore a removed one. One real review per agent ran through the supervisor on macOS (Quick, `haiku` and `gpt-6-luna`), both left the worktree clean, and Codex's shell had the run's Git name. The tests are `real_claude_reviews_a_branch` and `real_codex_reviews_a_branch_and_its_commands_carry_the_runs_name`, ignored by default. Not checked: git 2.39 (CI covers it) and Linux.
 
+### Built before P4, and where it differs from the plan
+
+The core changes section 12a needs: open and resolved comments with threads, reports on earlier comments, the new prompts and result formats, `apply_review_result`, finished reviews, viewed files, comment counts, search, and the new exports. Nothing in the app calls them yet.
+
+**Decisions section 12a did not state.**
+
+- Only the user's own comments can be edited. `edited_body` and `dismissal_reason` are gone.
+- A follow-up belongs to one comment's thread, so a proposal only revises or withdraws that comment. Accepting a withdrawal resolves it, recorded as resolved by the agent.
+- Every message belongs to a comment, apart from a note from GitCraft itself.
+- Copy as Markdown includes the decision and summary of the finished review, and Copy as prompt the summary only. A decision stops counting once a newer review run succeeds.
+- `SCHEMA_VERSION` stays 1 with no migration, since no build of the app has written a review.
+- A comment reported `unknown` at the commit it was made against keeps its place there, so reviewing the same commit again does not mark it outdated.
+- An over-long reason in a report is cut. A new finding that repeats a comment reported fixed is kept.
+
+**Left for P4.** Comparing a viewed mark's hash with `viewed::file_diff_hash` of the current diff, the *Changes since last review* diff, and calling `apply_review_result` with the ids that were in the prompt.
+
+**Not checked.** The new review and follow-up schemas have not been run against the real Claude Code or Codex.
+
 ## 15a. Spike results
 
 Run on macOS 27.2.1 with Claude Code 2.1.330, codex-cli 0.171.0, and git 2.54, on 2026-11-30. Fixtures are in `rust-core/tests/fixtures/agents/review/`, cut to the fields an adapter reads, with ids and paths replaced.
