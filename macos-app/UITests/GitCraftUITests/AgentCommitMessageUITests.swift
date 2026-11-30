@@ -72,12 +72,13 @@ final class AgentCommitMessageUITests: XCTestCase {
         XCTAssertFalse(agent.hasRun)
 
         clickGenerate()
-        let replace = app.buttons["Replace"].firstMatch
+        // Looked for in the dialog: the Touch Bar repeats its buttons, and can't be clicked.
+        let replace = app.sheets.buttons["Replace"].firstMatch
         XCTAssertTrue(replace.waitForExistence(timeout: 10))
         replace.click()
         XCTAssertTrue(wait(for: summary, toSatisfy: "value == %@", argument: AgentStandIn.summary, timeout: 30))
 
-        let restore = app.buttons["Restore"].firstMatch
+        let restore = app.windows.buttons["Restore"].firstMatch
         XCTAssertTrue(restore.waitForExistence(timeout: 10))
         restore.click()
         XCTAssertTrue(wait(for: summary, toSatisfy: "value == %@", argument: "My own words", timeout: 10))
