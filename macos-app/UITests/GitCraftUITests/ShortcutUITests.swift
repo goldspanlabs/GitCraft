@@ -189,6 +189,23 @@ final class ShortcutUITests: XCTestCase {
         XCTAssertTrue(appearance.waitForNonExistence(timeout: 10), "⌘W closes Settings")
     }
 
+    func testSettingsHasGeneralGitAndAgentsTabs() throws {
+        try launch(fixture: FixtureRepository.make())
+
+        app.typeKey("w", modifierFlags: .command)
+        XCTAssertTrue(app.staticTexts["LOCAL BRANCHES"].waitForNonExistence(timeout: 10))
+
+        app.typeKey(",", modifierFlags: .command)
+        XCTAssertTrue(app.staticTexts["Appearance"].firstMatch.waitForExistence(timeout: 10), "General is first")
+
+        app.toolbars.buttons["Git"].firstMatch.click()
+        XCTAssertTrue(app.staticTexts["When pulling"].firstMatch.waitForExistence(timeout: 10))
+
+        // Whether AI features are on depends on this machine, so only the switch is looked for.
+        app.toolbars.buttons["Agents"].firstMatch.click()
+        XCTAssertTrue(app.element("agents-enable").waitForExistence(timeout: 10))
+    }
+
     func testEscapeClosesTheExpandedDescription() throws {
         try launch(fixture: FixtureRepository.make(stagedChange: true))
         let expand = app.element("expand-description")

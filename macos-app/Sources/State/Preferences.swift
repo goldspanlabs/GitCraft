@@ -15,7 +15,7 @@ extension UserDefaultsEnum {
     }
 }
 
-/// UserDefaults key for the "show avatars" preference (Settings ▸ Commits).
+/// UserDefaults key for the "show avatars" preference (Settings ▸ General).
 let showAvatarsStorageKey = "showAvatars"
 
 /// Author avatars are fetched from Gravatar and GitHub, so they are off until the person turns
@@ -58,14 +58,6 @@ enum AppearancePreference: String, UserDefaultsEnum {
         case .system: return "System"
         case .light: return "Light"
         case .dark: return "Dark"
-        }
-    }
-
-    var detail: String {
-        switch self {
-        case .system: return "Matches the appearance set in System Settings."
-        case .light: return "Always uses the light appearance."
-        case .dark: return "Always uses the dark appearance."
         }
     }
 
