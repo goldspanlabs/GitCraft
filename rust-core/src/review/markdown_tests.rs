@@ -33,6 +33,8 @@ fn review() -> Review {
         intent: None,
         snapshots: vec![],
         size_bytes: 0,
+        open_comments: 0,
+        resolved_comments: 0,
     }
 }
 
@@ -83,6 +85,7 @@ fn detail(comments: Vec<Comment>) -> ReviewDetail {
             ..Conversation::default()
         },
         instructions: vec![],
+        viewed: vec![],
     }
 }
 

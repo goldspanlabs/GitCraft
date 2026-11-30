@@ -377,6 +377,12 @@ impl ReviewStore {
         let _guard = self.lock()?;
         let mut review = self.load_review(id)?;
         let result = change(self, &dir, &mut review)?;
+        // A comments file that cannot be read leaves the last counts as they were.
+        if let Ok(list) = read_json::<ListFile<Comment>>(&dir.join("comments.json")) {
+            let count = |status| list.items.iter().filter(|c| c.status == status).count() as u32;
+            review.open_comments = count(CommentStatus::Open);
+            review.resolved_comments = count(CommentStatus::Resolved);
+        }
         review.updated_at_ms = now_ms();
         review.size_bytes = dir_size(&dir);
         write_json(&dir.join("review.json"), &review)?;
@@ -441,6 +447,8 @@ impl ReviewStore {
                 head_oid: new.head_oid.clone(),
             }],
             size_bytes: 0,
+            open_comments: 0,
+            resolved_comments: 0,
         };
 
         let _guard = self.lock()?;
@@ -485,6 +493,8 @@ impl ReviewStore {
                     updated_at_ms: r.updated_at_ms,
                     agent_adapter: r.settings.agent.adapter,
                     size_bytes: r.size_bytes,
+                    open_comments: r.open_comments,
+                    resolved_comments: r.resolved_comments,
                     problem: None,
                 },
                 other => {
@@ -510,6 +520,8 @@ impl ReviewStore {
                         updated_at_ms: 0,
                         agent_adapter: String::new(),
                         size_bytes: dir_size(&entry.path()),
+                        open_comments: 0,
+                        resolved_comments: 0,
                         problem: Some(problem),
                     }
                 }
@@ -524,6 +536,34 @@ impl ReviewStore {
         Ok(out)
     }
 
+    /// The ids of the reviews whose branch, comments, or conversation mention `query`,
+    /// ignoring case, in list order. A review that cannot be read is left out.
+    pub fn search_reviews(&self, query: &str) -> Result<Vec<String>, GitCraftError> {
+        let query = query.trim().to_lowercase();
+        let mentions = |text: &str| text.to_lowercase().contains(&query);
+        Ok(self
+            .list_reviews()?
+            .into_iter()
+            .filter(|summary| summary.problem.is_none())
+            .filter(|summary| {
+                query.is_empty()
+                    || mentions(&summary.branch)
+                    || self.read_review(&summary.id).is_ok_and(|detail| {
+                        detail
+                            .comments
+                            .iter()
+                            .any(|c| mentions(&c.title) || mentions(&c.rationale))
+                            || detail
+                                .conversation
+                                .messages
+                                .iter()
+                                .any(|m| mentions(&m.text))
+                    })
+            })
+            .map(|summary| summary.id)
+            .collect())
+    }
+
     pub fn read_review(&self, id: &str) -> Result<ReviewDetail, GitCraftError> {
         let dir = self.review_dir(id)?;
         let review = self.load_review_with(id, false)?;
@@ -532,6 +572,7 @@ impl ReviewStore {
         let instructions: Vec<StandingInstruction> =
             self.read_list_with(&dir, "instructions.json", false)?;
         let conversation = self.read_conversation(&dir)?;
+        let viewed: Vec<ViewedFile> = self.read_list_with(&dir, "viewed.json", false)?;
         // A run and the review's own file are two writes. If the app stopped between them, the
         // run is on disk and the review still names the previous head. The newest review run
         // is the truth, so the review follows it, and a success at an older head cannot make
@@ -549,6 +590,7 @@ impl ReviewStore {
             comments,
             conversation,
             instructions,
+            viewed,
             phase,
         })
     }
@@ -936,6 +978,30 @@ impl ReviewStore {
             }
             comments.remove(index);
             store.write_list(dir, "comments.json", comments)
+        })
+    }
+
+    // ----- viewed files -----
+
+    /// Marks a file as viewed, or takes the mark away. There is one mark for each path. The
+    /// caller counts it only while its hash is still the file's.
+    pub fn set_viewed(
+        &self,
+        id: &str,
+        file: ViewedFile,
+        viewed: bool,
+    ) -> Result<(), GitCraftError> {
+        if !is_plain_relative_path(&file.path) {
+            return Err(GitCraftError::message("The file path is not valid."));
+        }
+        check_text("hash", &file.diff_hash, MAX_TITLE_BYTES)?;
+        self.mutate(id, |store, dir, _| {
+            let mut list: Vec<ViewedFile> = store.read_list(dir, "viewed.json")?;
+            list.retain(|v| v.path != file.path);
+            if viewed {
+                list.push(file);
+            }
+            store.write_list(dir, "viewed.json", list)
         })
     }
 

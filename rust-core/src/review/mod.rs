@@ -17,6 +17,7 @@ pub mod rows;
 mod run_e2e_tests;
 pub mod snapshot;
 pub mod store;
+pub mod viewed;
 pub mod worktree_run;
 
 pub use model::*;

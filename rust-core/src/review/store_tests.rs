@@ -1930,3 +1930,65 @@ fn the_decision_sets_the_phase_until_the_next_review() {
         4
     );
 }
+
+// ----- viewed files, counts and search -----
+
+#[test]
+fn viewed_is_saved_and_removed() {
+    let (_d, store) = store();
+    let review = make(&store);
+    let file = ViewedFile {
+        path: "a.rs".into(),
+        diff_hash: "00ff".into(),
+    };
+    let viewed = || store.read_review(&review.id).unwrap().viewed;
+    store.set_viewed(&review.id, file.clone(), true).unwrap();
+    assert_eq!(viewed(), std::slice::from_ref(&file));
+    // Marking it again after it changed replaces the old mark.
+    let changed = ViewedFile {
+        diff_hash: "11aa".into(),
+        ..file.clone()
+    };
+    store.set_viewed(&review.id, changed.clone(), true).unwrap();
+    assert_eq!(viewed(), [changed]);
+    store.set_viewed(&review.id, file, false).unwrap();
+    assert!(viewed().is_empty());
+    let outside = ViewedFile {
+        path: "../a".into(),
+        diff_hash: "00".into(),
+    };
+    assert!(store.set_viewed(&review.id, outside, true).is_err());
+}
+
+#[test]
+fn the_list_counts_comments_and_search_finds_them() {
+    let (_d, store) = store();
+    let review = make(&store);
+    let c = mine(&store, &review);
+    mine(&store, &review);
+    store
+        .set_comment_status(&review.id, &c.id, CommentStatus::Resolved)
+        .unwrap();
+    store
+        .append_message(&review.id, message_on(&c.id, "About the pagination"))
+        .unwrap();
+    let row = &store.list_reviews().unwrap()[0];
+    assert_eq!((row.open_comments, row.resolved_comments), (1, 1));
+    for query in [
+        "CONSTANT-TIME",
+        "feature",
+        "pagination",
+        "",
+        "token compared",
+    ] {
+        assert_eq!(
+            store.search_reviews(query).unwrap(),
+            std::slice::from_ref(&review.id),
+            "{query}"
+        );
+    }
+    assert!(store
+        .search_reviews("nothing like this")
+        .unwrap()
+        .is_empty());
+}

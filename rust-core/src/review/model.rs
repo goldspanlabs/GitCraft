@@ -120,6 +120,11 @@ pub struct Review {
     /// branch can advance while the head stays put, which is a different diff.
     pub snapshots: Vec<SnapshotKey>,
     pub size_bytes: u64,
+    /// Counts for the reviews list, kept here so the list reads one file per review.
+    #[serde(default)]
+    pub open_comments: u32,
+    #[serde(default)]
+    pub resolved_comments: u32,
 }
 
 /// The user's verdict when finishing a review. Nothing is posted anywhere.
@@ -464,6 +469,13 @@ pub struct Conversation {
     pub dropped_lines: u32,
 }
 
+/// A file the user has looked at, and the hash of its changes at that time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewedFile {
+    pub path: String,
+    pub diff_hash: String,
+}
+
 /// What `read_review` returns.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReviewDetail {
@@ -472,6 +484,7 @@ pub struct ReviewDetail {
     pub comments: Vec<Comment>,
     pub conversation: Conversation,
     pub instructions: Vec<StandingInstruction>,
+    pub viewed: Vec<ViewedFile>,
     pub phase: ReviewPhase,
 }
 
@@ -486,6 +499,8 @@ pub struct ReviewSummary {
     pub updated_at_ms: u64,
     pub agent_adapter: String,
     pub size_bytes: u64,
+    pub open_comments: u32,
+    pub resolved_comments: u32,
     /// Set when the review cannot be opened, and why.
     pub problem: Option<ReviewProblem>,
 }
@@ -568,6 +583,8 @@ mod phase_tests {
             intent: None,
             snapshots: vec![],
             size_bytes: 0,
+            open_comments: 0,
+            resolved_comments: 0,
         }
     }
 
