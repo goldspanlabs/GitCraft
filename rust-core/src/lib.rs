@@ -16,8 +16,7 @@ mod watcher;
 mod worktree;
 
 pub use agents::interface::{
-    agent_binary_name, agent_display_name, agent_effort_levels, agent_install_hint,
-    agent_model_families, agent_offered_families, agent_offered_tiers, agent_sign_in_command,
+    agent_binary_name, agent_display_name, agent_install_hint, agent_sign_in_command,
     build_commit_message_request, commit_message_presets, parse_commit_message_result, probe_agent,
     resolve_agent_model, stop_agent_probes,
 };

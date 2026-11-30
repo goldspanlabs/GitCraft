@@ -3,34 +3,19 @@ import XCTest
 
 /// What an agent's card in Settings ▸ Agents shows.
 final class AgentCardTextTests: XCTestCase {
-    private let presets = ["sonnet", "opus"]
-
-    func testModelSelectionFollowsTheSavedName() {
-        func selection(_ model: String?, choseCustom: Bool = false) -> AgentModelSelection {
-            .of(tier: nil, model: model, families: presets, choseCustom: choseCustom)
-        }
-        XCTAssertEqual(selection(nil), .standard)
-        XCTAssertEqual(selection(""), .standard)
-        XCTAssertEqual(selection("opus"), .family("opus"))
-        XCTAssertEqual(selection("gpt-x"), .custom)
-        XCTAssertEqual(selection(nil, choseCustom: true), .custom)
-        // Typing a name that spells a preset keeps the field being typed in.
-        XCTAssertEqual(selection("opus", choseCustom: true), .custom)
-    }
-
-    func testASavedTierIsSelectedWhateverElseIsSaved() {
-        XCTAssertEqual(
-            AgentModelSelection.of(tier: .balance, model: "gpt-x", families: presets, choseCustom: true),
-            .tier(.balance))
-    }
-
-    func testTierIsSavedByNameAndAnUnknownNameIsIgnored() throws {
+    func testTierIsSavedByName() {
         var choice = AgentChoice()
         choice.modelTier = .intelligence
         XCTAssertEqual(choice.tier, "intelligence")
-        let saved = try JSONDecoder().decode(AgentChoice.self, from: Data(#"{"tier":"turbo","model":"opus"}"#.utf8))
-        XCTAssertNil(saved.modelTier)
-        XCTAssertEqual(saved.model, "opus")
+        XCTAssertEqual(choice.modelTier, .intelligence)
+    }
+
+    func testBalanceIsUsedWhenNoKnownTierIsSaved() throws {
+        XCTAssertEqual(AgentChoice().modelTier, .balance)
+        // A file from before tiers, with a model and effort of its own.
+        let saved = try JSONDecoder().decode(
+            AgentChoice.self, from: Data(#"{"tier":"turbo","model":"opus","effort":"max"}"#.utf8))
+        XCTAssertEqual(saved.modelTier, .balance)
     }
 
     func testTheCardSaysWhichModelCouldNotBeFound() {

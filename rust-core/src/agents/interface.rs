@@ -63,51 +63,13 @@ pub fn agent_install_hint(adapter: AgentAdapter) -> String {
     .to_owned()
 }
 
-/// The model families offered for an agent, whether or not they can be offered now.
-pub fn agent_model_families(adapter: AgentAdapter) -> Vec<String> {
-    models::model_families(adapter).map(str::to_owned).to_vec()
-}
-
-/// The families that can be offered, given what a probe listed.
-pub fn agent_offered_families(
-    adapter: AgentAdapter,
-    available: Vec<AgentListedModel>,
-) -> Vec<String> {
-    models::offered_families(adapter, &available)
-}
-
-/// The tiers that can be offered, given what a probe listed.
-pub fn agent_offered_tiers(
-    adapter: AgentAdapter,
-    available: Vec<AgentListedModel>,
-) -> Vec<AgentModelTier> {
-    models::offered_tiers(adapter, &available)
-}
-
-/// The model and effort a saved choice runs. See [`models::resolve_model`].
+/// The model and effort a tier runs. See [`models::resolve_model`].
 pub fn resolve_agent_model(
     adapter: AgentAdapter,
-    tier: Option<AgentModelTier>,
-    model: Option<String>,
-    effort: Option<String>,
+    tier: AgentModelTier,
     available: Vec<AgentListedModel>,
 ) -> AgentModelSetting {
-    models::resolve_model(
-        adapter,
-        tier,
-        model.as_deref(),
-        effort.as_deref(),
-        &available,
-    )
-}
-
-/// Effort levels worth offering. A level the model does not support is refused by the agent.
-pub fn agent_effort_levels(adapter: AgentAdapter) -> Vec<String> {
-    let levels: &[&str] = match adapter {
-        AgentAdapter::ClaudeCode => &["low", "medium", "high", "xhigh", "max"],
-        AgentAdapter::Codex => &["low", "medium", "high", "xhigh", "max"],
-    };
-    levels.iter().map(|level| (*level).to_owned()).collect()
+    models::resolve_model(adapter, tier, &available)
 }
 
 /// The built-in prompts for a commit message.
@@ -160,33 +122,9 @@ mod tests {
             assert!(!agent_binary_name(adapter).is_empty());
             assert!(!agent_sign_in_command(adapter).is_empty());
             assert!(agent_install_hint(adapter).starts_with("brew install"));
-            assert!(!agent_effort_levels(adapter).is_empty());
         }
         assert_eq!(agent_binary_name(AgentAdapter::ClaudeCode), "claude");
         assert_eq!(agent_sign_in_command(AgentAdapter::Codex), "codex login");
-        assert_eq!(
-            agent_model_families(AgentAdapter::ClaudeCode),
-            ["haiku", "sonnet", "opus"]
-        );
-        assert_eq!(
-            agent_model_families(AgentAdapter::Codex),
-            ["luna", "sol", "astra"]
-        );
-    }
-
-    #[test]
-    fn every_offered_model_and_effort_passes_request_validation() {
-        for adapter in AgentAdapter::ALL {
-            for value in agent_model_families(adapter)
-                .into_iter()
-                .chain(agent_effort_levels(adapter))
-            {
-                assert!(
-                    crate::agents::is_valid_model_or_effort(&value),
-                    "{value} is offered but would be refused"
-                );
-            }
-        }
     }
 
     #[test]
