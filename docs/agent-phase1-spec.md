@@ -476,6 +476,19 @@ Every command was run with the environment the app builds (empty, plus the base 
 
 The layout (generic password, service `GitCraft.agent-secrets`, account `<profile id>/<variable>`) is suitable. A stable signing identity would remove the prompt after updates.
 
+### Gaps still open
+
+The findings above are recorded, but the spike is not fully closed. Each gap is either checked on a Mac, or accepted as a known gap in the pull request that ships the feature.
+
+| Gap | Needs | Status |
+|---|---|---|
+| Wording of the real Keychain permission prompt | Mac, ad-hoc build, after an update (item 6) | Not checked |
+| Deleting a Keychain item with prompts allowed | Mac (item 6) | Not checked |
+| Claude Code version that added `--safe-mode` and `--strict-mcp-config` | Claude Code release notes or a run against older versions | Partly checked: both flags are in `claude --help` for 2.1.330 (the spike's version). The earliest version that has them is not checked, and older versions fail every run |
+| Codex MCP servers in `config.toml` still start, and a custom provider may reach their tools directly | Re-check when Codex updates, or `--ignore-user-config` | Accepted gap, documented under "Codex could act" |
+| Claude on Bedrock, Vertex, and admin-managed settings | Those accounts | Not checked |
+| Real gateway through `ANTHROPIC_BASE_URL` (a LiteLLM-style gateway, set in the user's shell) | A gateway test account. The app does not inherit shell variables, so the profile or **Import from my shell** must carry the value | Deferred (stashed). Tested only against a stand-in gateway. The Codex `config.toml` provider path is not configured by the app either |
+
 ## 13. Tests
 
 **Rust (runs on Linux in CI):**
@@ -501,7 +514,7 @@ Small pull requests, each leaving the project building and the existing tests pa
 
 | # | Milestone | Contents | How to verify |
 |---|---|---|---|
-| M0 | Spike | Section 12. Fixtures and findings recorded. | The answers are written into this document. |
+| M0 | Spike | Section 12. Fixtures and findings recorded. **Findings done; gate open** until the gaps listed under "Gaps still open" are checked or accepted. | The answers are written into this document. |
 | M1 | Types and environment | `agents/types.rs`, `env.rs`, `error.rs`, request validation, and redaction. **Done** (no new dependencies). | Rust tests: environment, redaction, and validation (24 tests). fmt and clippy clean. |
 | M2 | Discovery and status | `quick.rs` (short commands with a time limit, in their own process group), `discovery.rs`, `status.rs`, `probe.rs`, the shared `augmented_path`, and the `serde_json` dependency. **Done.** Caching of probe results and the UDL wrapper `probe_agent` (which uses `DiscoveryEnv::from_process()`) come in M5 and M6. | Rust tests: discovery, status, probe, and quick commands (42 tests). |
 | M3 | Supervisor | `adapters/mod.rs` (the `Adapter` trait and registry), `runner.rs`, `supervisor.rs`, `supervisor_tests.rs`, and two follow-ups from review of M2: an unfinished last line is dropped when a reader is stopped before its pipe closes, and a Codex status printed to standard error is read. **Done.** | Rust tests: supervisor (40 tests), including process groups, timeouts, SIGTERM-ignoring agents, cancel at every point, the cap, output limits, redaction, and shutdown. |
