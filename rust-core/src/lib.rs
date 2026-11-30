@@ -10,6 +10,7 @@ mod highlight;
 mod markdown;
 mod models;
 mod ops;
+mod review;
 mod status;
 mod validation;
 mod watcher;
