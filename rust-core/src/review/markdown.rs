@@ -25,10 +25,10 @@ struct Placed<'a> {
     outdated: bool,
 }
 
-/// Both exports name the review's current head. A comment with no known place there keeps its
+/// Both exports name the commit that was last reviewed. A comment with no known place there keeps its
 /// original one and says which commit that was.
 fn selected<'a>(detail: &'a ReviewDetail, selection: Selection<'_>) -> Vec<Placed<'a>> {
-    let head = detail.review.head_oid.as_str();
+    let head = detail.reviewed_head();
     let mut placed: Vec<Placed<'a>> = detail
         .comments
         .iter()
@@ -183,7 +183,7 @@ pub fn review_as_markdown(detail: &ReviewDetail, selection: Selection<'_>) -> St
         "# Review of {} against {}\n\nCommit {} · {} · {} comment{}\n\n",
         inline_code(&review.branch),
         inline_code(base_name(&review.base_ref)),
-        inline_code(short(&review.head_oid)),
+        inline_code(short(detail.reviewed_head())),
         date_from_ms(when),
         comments.len(),
         if comments.len() == 1 { "" } else { "s" },
@@ -251,7 +251,7 @@ pub fn review_as_prompt(detail: &ReviewDetail, selection: Selection<'_>) -> Stri
         "Address the review comments below on branch {} (commit {}, compared with {}). \
          Make the smallest change that fixes each point, and change nothing else.\n\n",
         inline_code(&review.branch),
-        inline_code(short(&review.head_oid)),
+        inline_code(short(detail.reviewed_head())),
         inline_code(base_name(&review.base_ref)),
     );
     if let Some(summary) = finished(detail)

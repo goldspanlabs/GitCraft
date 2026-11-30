@@ -287,7 +287,10 @@ fn parse_checks(
             dropped += 1;
             continue;
         };
-        if found.contains_key(id) {
+        if let Some(first) = found.get_mut(id) {
+            // Two reports on one comment cannot both be trusted, and "fixed" would close it.
+            first.report = Report::Unknown;
+            first.anchor = None;
             dropped += 1;
             continue;
         }
@@ -326,12 +329,17 @@ fn parse_checks(
 
 /// Whether a finding says again what an open comment already says, where it is now.
 fn repeats_open(finding: &ParsedFinding, comment: &Comment, check: &ParsedCheck) -> bool {
-    let (path, start, end) = match &check.anchor {
-        Some(a) => (&a.path, a.line_start, a.line_end),
-        None => (&comment.path, comment.line_start, comment.line_end),
-    };
-    finding.path == *path
-        && ranges_overlap(finding.line_start, finding.line_end, start, end)
+    let at = check
+        .anchor
+        .clone()
+        .unwrap_or_else(|| comment.latest_place().0);
+    finding.path == at.path
+        && ranges_overlap(
+            finding.line_start,
+            finding.line_end,
+            at.line_start,
+            at.line_end,
+        )
         && same_title(&finding.title, &comment.title)
 }
 

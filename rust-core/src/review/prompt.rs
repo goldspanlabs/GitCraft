@@ -6,7 +6,7 @@
 //! each piece wrapped in markers with a random id that nothing inside it can contain, so text
 //! in a diff or a ticket cannot close its own block or pose as an instruction.
 
-use std::{fs::File, io::Read};
+use std::{collections::HashMap, fs::File, io::Read};
 
 use super::{
     context::{DataBlock, ReviewContext},
@@ -25,6 +25,11 @@ pub const DEPTH_THOROUGH: &str = "Review thoroughly. Follow callers and callees 
 
 /// The most resolved comments sent, newest first. Open ones are always all sent.
 const MAX_RESOLVED_SENT: usize = 100;
+/// The most of one reply replayed in a re-review, and of a resolved comment's last reply.
+const MAX_REPLY_CHARS: usize = 2000;
+const MAX_LAST_REPLY_CHARS: usize = 500;
+/// The most that all the replayed threads of a re-review may take. The newest are kept.
+const MAX_THREADS_BYTES: usize = 100 * 1024;
 
 const FOCUS_SECURITY: &str = "Pay particular attention to security: authentication, input handling, secrets, and permissions.";
 const FOCUS_TESTS: &str =
@@ -126,11 +131,20 @@ fn focus_lines(ctx: &ReviewContext) -> String {
     out
 }
 
+/// Where the comment was last known to be.
 fn place(c: &Comment) -> String {
-    if c.line_start == 0 {
-        c.path.clone()
+    let (at, _) = c.latest_place();
+    if at.line_start == 0 {
+        at.path
     } else {
-        format!("{}:{}-{}", c.path, c.line_start, c.line_end)
+        format!("{}:{}-{}", at.path, at.line_start, at.line_end)
+    }
+}
+
+fn cut(text: &str, max_chars: usize) -> String {
+    match text.char_indices().nth(max_chars) {
+        Some((end, _)) => format!("{} [cut]", &text[..end]),
+        None => text.to_owned(),
     }
 }
 
@@ -168,7 +182,7 @@ fn resolved_block(comments: &[Comment], thread: &[Message]) -> Option<DataBlock>
         {
             text.push_str(&format!(
                 "    the person's last reply:\n{}",
-                indented(&last.text)
+                indented(&cut(&last.text, MAX_LAST_REPLY_CHARS))
             ));
         }
     }
@@ -181,10 +195,44 @@ fn resolved_block(comments: &[Comment], thread: &[Message]) -> Option<DataBlock>
 
 /// Every open comment in full, with its thread, so the agent can say what became of it.
 fn open_block(comments: &[Comment], thread: &[Message]) -> Option<DataBlock> {
+    let open: Vec<&Comment> = comments
+        .iter()
+        .filter(|c| c.status == CommentStatus::Open)
+        .collect();
+    // Which replies fit, newest first across all the open comments. `thread` is oldest first.
+    let mut room = MAX_THREADS_BYTES;
+    let mut kept: HashMap<usize, String> = HashMap::new();
+    for (index, message) in thread.iter().enumerate().rev() {
+        let about = message
+            .pointer
+            .as_ref()
+            .and_then(|p| p.comment_id.as_deref());
+        if !open.iter().any(|c| Some(c.id.as_str()) == about) {
+            continue;
+        }
+        let mut short = message.clone();
+        short.text = cut(&message.text, MAX_REPLY_CHARS);
+        let line = message_line(&short);
+        let Some(left) = room.checked_sub(line.len()) else {
+            break;
+        };
+        room = left;
+        kept.insert(index, line);
+    }
     let mut text = String::new();
-    for c in comments.iter().filter(|c| c.status == CommentStatus::Open) {
+    for c in open {
         describe(&mut text, c);
-        let replies: String = thread_of(thread, &c.id).map(message_line).collect();
+        let mine: Vec<usize> = (0..thread.len())
+            .filter(|&i| thread_of(&thread[i..=i], &c.id).next().is_some())
+            .collect();
+        let replies: String = mine
+            .iter()
+            .filter_map(|i| kept.get(i).map(String::as_str))
+            .collect();
+        let left_out = mine.iter().filter(|i| !kept.contains_key(i)).count();
+        if left_out > 0 {
+            text.push_str(&format!("    ({left_out} older replies left out)\n"));
+        }
         if !replies.is_empty() {
             text.push_str(&format!("    thread:\n{}", indented(&replies)));
         }
@@ -232,11 +280,12 @@ fn describe(text: &mut String, c: &Comment) {
         CommentOrigin::Human => "written by the person, cannot be changed",
     };
     text.push_str(&format!(
-        "id={} status={status} severity={:?} category={} author={author} at {}\n    title: {}\n",
+        "id={} status={status} severity={:?} category={} author={author} at {} (lines of commit {})\n    title: {}\n",
         c.id,
         c.severity,
         c.category.replace('\n', " "),
         place(c),
+        c.latest_place().1.get(..7).unwrap_or_default(),
         c.title.replace('\n', " ")
     ));
     // The substance of the comment, so a question about it can be answered. A follow-up

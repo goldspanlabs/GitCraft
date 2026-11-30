@@ -496,3 +496,84 @@ fn a_follow_up_replays_only_its_own_thread() {
     assert!(p.stdin.contains("mine") && p.stdin.contains("why?"));
     assert!(!p.stdin.contains("OTHER THREAD"));
 }
+
+fn moved(id: &str) -> Comment {
+    let mut c = comment(id, CommentOrigin::Agent, CommentStatus::Open);
+    c.checks.push(CommentCheck {
+        run_id: "second".into(),
+        head_oid: "d".repeat(40),
+        report: Report::StillPresent,
+        anchor: Some(Anchor {
+            path: "src/b.rs".into(),
+            line_start: 40,
+            line_end: 41,
+        }),
+        reason: String::new(),
+    });
+    // A later run that could not tell keeps the last place that was known.
+    c.checks.push(CommentCheck {
+        run_id: "third".into(),
+        head_oid: "e".repeat(40),
+        report: Report::Unknown,
+        anchor: None,
+        reason: String::new(),
+    });
+    c
+}
+
+#[test]
+fn a_comment_that_moved_is_sent_with_its_latest_place_and_that_commit() {
+    let prompt = build_review_prompt(&ctx(), ReviewDepth::Standard, &[moved("m")], &[]);
+    assert!(
+        prompt
+            .stdin
+            .contains("at src/b.rs:40-41 (lines of commit ddddddd)"),
+        "{}",
+        prompt.stdin
+    );
+    assert!(!prompt.stdin.contains("src/a.rs:3-4"));
+    let mut done = moved("m");
+    done.status = CommentStatus::Resolved;
+    let prompt = build_review_prompt(&ctx(), ReviewDepth::Standard, &[done], &[]);
+    assert!(prompt.stdin.contains("- src/b.rs:40-41: Title of m"));
+}
+
+// ----- a long history stays a bounded prompt -----
+
+#[test]
+fn long_threads_are_cut_and_the_oldest_replies_left_out_but_every_comment_is_sent() {
+    let comments: Vec<Comment> = (0..80)
+        .map(|i| {
+            comment(
+                &format!("c{i:02}"),
+                CommentOrigin::Agent,
+                CommentStatus::Open,
+            )
+        })
+        .collect();
+    let thread: Vec<Message> = (0..400)
+        .map(|i| {
+            message_on(
+                &format!("c{:02}", i % 80),
+                &format!("reply {i:03} {}", "y".repeat(50_000)),
+            )
+        })
+        .collect();
+    let p = build_review_prompt(&ctx(), ReviewDepth::Standard, &comments, &thread);
+    assert!(p.stdin.len() < 300 * 1024, "{}", p.stdin.len());
+    for i in 0..80 {
+        assert!(p.stdin.contains(&format!("id=c{i:02} ")), "c{i:02}");
+    }
+    assert!(p.stdin.contains("reply 399") && !p.stdin.contains("reply 000"));
+    assert!(p.stdin.contains("[cut]"));
+    assert!(p.stdin.contains("older replies left out"));
+}
+
+#[test]
+fn a_long_last_reply_on_a_resolved_comment_is_cut() {
+    let done = comment("d", CommentOrigin::Agent, CommentStatus::Resolved);
+    let thread = [message_on("d", &"z".repeat(50_000))];
+    let p = build_review_prompt(&ctx(), ReviewDepth::Standard, &[done], &thread);
+    assert!(p.stdin.contains("[cut]"));
+    assert!(!p.stdin.contains(&"z".repeat(501)));
+}

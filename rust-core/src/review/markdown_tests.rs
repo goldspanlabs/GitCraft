@@ -354,3 +354,24 @@ fn the_prompt_quotes_explanations_and_indents_by_the_width_of_the_item_number() 
         assert!(line.trim_start().starts_with("> "), "{line}");
     }
 }
+
+#[test]
+fn a_review_that_has_not_succeeded_does_not_make_comments_outdated() {
+    let mut d = detail(vec![comment("a", "a.rs", 3, 3, CommentStatus::Open)]);
+    let mut failed = reviewed("second");
+    failed.head_oid = "7".repeat(40);
+    failed.state = RunOutcome::Failed;
+    d.runs = vec![reviewed("run"), failed];
+    // The store moves the review's head to the newest run, whatever became of it.
+    d.review.head_oid = "7".repeat(40);
+    for out in [
+        review_as_markdown(&d, Selection::Open),
+        review_as_prompt(&d, Selection::Open),
+    ] {
+        assert!(!out.contains("outdated"), "{out}");
+        assert!(
+            out.contains("`0123456`") && !out.contains("7777777"),
+            "{out}"
+        );
+    }
+}

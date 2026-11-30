@@ -1,6 +1,7 @@
 use serde_json::json;
 
 use super::*;
+use crate::review::model::CommentCheck;
 
 fn files() -> ReviewedFiles {
     ReviewedFiles::new([
@@ -476,7 +477,7 @@ fn every_open_comment_gets_exactly_one_report() {
     assert_eq!(
         got,
         [
-            ("a", Report::Fixed),
+            ("a", Report::Unknown), // reported twice
             ("b", Report::StillPresent),
             ("c", Report::Unknown),
             ("d", Report::Unknown)
@@ -540,4 +541,49 @@ fn a_proposal_about_another_agent_comment_is_dropped() {
     let parsed = follow_up(vec![json!({"kind": "withdraw", "target_comment_id": "c2"})]);
     assert!(parsed.proposals.is_empty());
     assert_eq!(parsed.dropped_items, 1);
+}
+
+#[test]
+fn a_finding_repeating_a_moved_comment_is_dropped_even_when_its_report_is_unknown() {
+    let mut moved = comment("a", CommentOrigin::Agent); // made at src/a.rs:1
+    moved.checks.push(CommentCheck {
+        run_id: "second".into(),
+        head_oid: "d".repeat(40),
+        report: Report::StillPresent,
+        anchor: Some(Anchor {
+            path: "src/a.rs".into(),
+            line_start: 40,
+            line_end: 40,
+        }),
+        reason: String::new(),
+    });
+    let text = json!({"summary": "s", "findings": [finding("src/a.rs", 40, 40, "low", "t")],
+        "prior": [prior("a", "unknown", json!(null), json!(null))]})
+    .to_string();
+    let parsed = parse_review_result(&text, &files(), false, &[moved]);
+    assert!(parsed.findings.is_empty());
+}
+
+// 3: contradicting reports never resolve anything
+#[test]
+fn a_comment_reported_twice_is_unknown_in_either_order() {
+    for reports in [
+        ["fixed", "unknown"],
+        ["unknown", "fixed"],
+        ["fixed", "fixed"],
+    ] {
+        let items: Vec<_> = reports
+            .iter()
+            .map(|r| prior("a", r, json!(null), json!(null)))
+            .collect();
+        let text = json!({"summary": "s", "findings": [], "prior": items}).to_string();
+        let parsed = parse_review_result(
+            &text,
+            &files(),
+            false,
+            &[comment("a", CommentOrigin::Agent)],
+        );
+        assert_eq!(parsed.checks[0].report, Report::Unknown, "{reports:?}");
+        assert_eq!(parsed.dropped_items, 1);
+    }
 }

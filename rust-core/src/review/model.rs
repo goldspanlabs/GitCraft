@@ -336,6 +336,23 @@ pub struct Comment {
 }
 
 impl Comment {
+    /// The newest place the comment is known to have been, and the commit those lines are
+    /// of. A later report that could not place it does not take that away.
+    pub fn latest_place(&self) -> (Anchor, &str) {
+        self.checks
+            .iter()
+            .rev()
+            .find_map(|c| Some((c.anchor.clone()?, c.head_oid.as_str())))
+            .unwrap_or_else(|| {
+                let original = Anchor {
+                    path: self.path.clone(),
+                    line_start: self.line_start,
+                    line_end: self.line_end,
+                };
+                (original, self.commit_oid.as_str())
+            })
+    }
+
     /// Where the comment is in the diff at `head_oid`, or `None` if it is outdated there.
     pub fn anchor_at(&self, head_oid: &str) -> Option<Anchor> {
         let original = || Anchor {
@@ -486,6 +503,14 @@ pub struct ReviewDetail {
     pub instructions: Vec<StandingInstruction>,
     pub viewed: Vec<ViewedFile>,
     pub phase: ReviewPhase,
+}
+
+impl ReviewDetail {
+    /// The commit the comments were last reviewed at. `review.head_oid` moves as soon as a
+    /// run starts, and stays there if it fails, so it says less than this.
+    pub fn reviewed_head(&self) -> &str {
+        latest_review(&self.runs).map_or(&self.review.head_oid, |run| &run.head_oid)
+    }
 }
 
 /// A row of the reviews list, read from one small file per review.

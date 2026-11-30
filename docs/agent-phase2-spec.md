@@ -768,6 +768,13 @@ The core changes section 12a needs: open and resolved comments with threads, rep
 - A comment reported `unknown` at the commit it was made against keeps its place there, so reviewing the same commit again does not mark it outdated.
 - An over-long reason in a report is cut. A new finding that repeats a comment reported fixed is kept.
 
+**Changed after the review of this work.**
+
+- Exports place comments at, and name, the commit of the latest *successful* review run. A re-review that is running, failed, or was cancelled no longer marks every comment outdated. P4 must pass `ReviewDetail::reviewed_head()`, not `review.head_oid`, to `place_comments`.
+- A comment is sent to the agent, and checked for duplicates, at its latest known place, with the commit those lines are of.
+- A comment reported more than once in an answer is `unknown`, so contradicting reports never resolve it.
+- A re-review replays at most 2,000 characters of each reply, 500 of a resolved comment's last reply, and 100 KiB of open threads, keeping the newest. Every open comment's own text is still sent whole.
+
 **Left for P4.** Comparing a viewed mark's hash with `viewed::file_diff_hash` of the current diff, the *Changes since last review* diff, and calling `apply_review_result` with the ids that were in the prompt.
 
 **Not checked.** The new review and follow-up schemas have not been run against the real Claude Code or Codex.
