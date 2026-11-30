@@ -13,8 +13,11 @@ pub mod model;
 pub mod parse;
 pub mod prompt;
 pub mod rows;
+#[cfg(test)]
+mod run_e2e_tests;
 pub mod snapshot;
 pub mod store;
+pub mod worktree_run;
 
 pub use model::*;
 pub use rows::ReviewDiffRow;

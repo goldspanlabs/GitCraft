@@ -188,6 +188,7 @@ pub fn build_commit_message_request(
         profile_env,
         secret_env,
         timeout_secs,
+        work_dir: None,
     }
 }
 

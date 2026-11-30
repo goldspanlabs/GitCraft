@@ -1,0 +1,23 @@
+{
+  "answer": "ok",
+  "proposals": [
+    {
+      "kind": "add",
+      "target_comment_id": null,
+      "new_title": null,
+      "new_rationale": null,
+      "new_severity": null,
+      "new_comment": {
+        "path": "README.md",
+        "line_start": 1,
+        "line_end": 1,
+        "severity": "low",
+        "category": "test",
+        "title": "Test",
+        "rationale": "Test",
+        "suggested_patch": null,
+        "confidence": 1
+      }
+    }
+  ]
+}

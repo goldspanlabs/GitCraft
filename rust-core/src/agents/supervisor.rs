@@ -32,6 +32,8 @@ const MAX_CONCURRENT_RUNS: u32 = 8;
 const MAX_EVENT_CHARS: usize = 500;
 /// The result and error text kept in a snapshot are cut to this many bytes.
 const MAX_RESULT_BYTES: usize = 256 * 1024;
+/// A review's answer holds many findings, and a cut one cannot be read at all.
+const MAX_REVIEW_RESULT_BYTES: usize = 1024 * 1024;
 const MAX_STDERR_SNAPSHOT_BYTES: usize = 8 * 1024;
 
 fn now_ms() -> u64 {
@@ -293,9 +295,14 @@ fn finish(
         }
         let (new_state, summary) = match outcome {
             Outcome::Succeeded(finished) => {
+                let max_result = if run.snapshot.task.is_review() {
+                    MAX_REVIEW_RESULT_BYTES
+                } else {
+                    MAX_RESULT_BYTES
+                };
                 run.snapshot.result_text = Some(truncate_bytes(
                     &redactor.redact(&finished.result_text),
-                    MAX_RESULT_BYTES,
+                    max_result,
                 ));
                 run.snapshot.model_used = finished
                     .model_used

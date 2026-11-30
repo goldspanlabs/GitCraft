@@ -14,7 +14,7 @@ use std::{
     sync::Arc,
 };
 
-use super::{AgentAdapter, RunRequest};
+use super::{AgentAdapter, AgentTaskKind, RunRequest};
 
 /// The most an adapter reads from a result file the agent wrote.
 pub(crate) const RESULT_FILE_MAX_BYTES: u64 = 1024 * 1024;
@@ -62,6 +62,8 @@ pub struct CommandSpec {
     /// Files to put in the working folder before starting, as (plain file name, contents).
     /// For example a schema the agent should follow, or a file it should write its answer to.
     pub files: Vec<(String, Vec<u8>)>,
+    /// Variables this command needs set, over anything a profile says.
+    pub env: Vec<(String, String)>,
 }
 
 /// Something worth telling the user, found on one line of the agent's output.
@@ -87,10 +89,44 @@ pub struct Finished {
     pub output_tokens: Option<u64>,
 }
 
+/// The variables a review command runs with: the ones that let GitCraft recognise anything
+/// the run did to a ref. The run is named after the folder it reads.
+fn review_environment(request: &RunRequest) -> Vec<(String, String)> {
+    request
+        .work_dir
+        .as_deref()
+        .and_then(|dir| Path::new(dir).file_name())
+        .map(|name| crate::review::worktree_run::run_environment(&name.to_string_lossy()))
+        .unwrap_or_default()
+}
+
+/// A short command asked of the agent's program before a run (see [`Adapter::prepare`]).
+pub type Ask<'a> = dyn Fn(&[OsString]) -> Option<String> + 'a;
+
 /// One agent's way of being started and read.
 pub trait Adapter: Send + Sync {
-    /// The command for `request`. `work_dir` is a new, empty folder the command runs in.
+    /// Whether this agent can do `task`, given what its program printed for `--version`. An
+    /// error says why not, for the user.
+    fn supports(&self, _task: AgentTaskKind, _version: Option<&str>) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// What a review run lets the agent do, for the run's start note.
+    fn review_tools_note(&self) -> &str {
+        ""
+    }
+
+    /// The command for `request`. `work_dir` is a new, empty folder for the run's own files.
+    /// The command runs there, unless the request names a folder of its own.
     fn build_command(&self, request: &RunRequest, work_dir: &Path) -> Result<CommandSpec, String>;
+
+    /// Changes `spec` to fit the user's own setup, just before it is run. `ask` runs the same
+    /// program with other arguments, in the run's folder and environment, and gives what it
+    /// printed, or `None` if it did not succeed. An error stops the run. The default changes
+    /// nothing.
+    fn prepare(&self, _spec: &mut CommandSpec, _ask: &Ask<'_>) -> Result<(), String> {
+        Ok(())
+    }
 
     /// Reads one line of standard output as it arrives. The default finds nothing.
     fn parse_line(&self, _line: &str) -> Vec<LineEvent> {
@@ -264,7 +300,7 @@ mod end_to_end_tests {
             dir.path(),
             "codex",
             &format!(
-                "printf '%s\\0' \"$@\" > {}\ncat > {}\ncp schema.json {}\nprintf '%s' '{{\"summary\":\"Add a greeting\",\"description\":\"\"}}' > result.json\necho '{{\"type\":\"turn.completed\"}}'",
+                "if [ \"$1\" = mcp ]; then\n  case \"$*\" in *enabled=false\\}}*) echo '[{{\"name\":\"tool\",\"enabled\":false}}]' ;; *) echo '[{{\"name\":\"tool\",\"enabled\":true}}]' ;; esac\n  exit\nfi\nprintf '%s\\0' \"$@\" > {}\ncat > {}\ncp schema.json {}\nprintf '%s' '{{\"summary\":\"Add a greeting\",\"description\":\"\"}}' > result.json\necho '{{\"type\":\"turn.completed\"}}'",
                 argv.display(),
                 stdin.display(),
                 schema.display()
@@ -295,6 +331,7 @@ mod end_to_end_tests {
         assert_eq!(args[0], "exec");
         assert_eq!(args.last().unwrap(), "-");
         assert!(args.contains(&"read-only".to_owned()));
+        assert!(args.contains(&"mcp_servers={\"tool\"={enabled=false}}".to_owned()));
         assert!(fs::read_to_string(&schema)
             .unwrap()
             .contains("\"required\""));
@@ -302,6 +339,116 @@ mod end_to_end_tests {
         assert!(sent.starts_with("Write a Git commit message"));
         assert!(sent.contains("Conventional Commits"));
         assert!(sent.contains("STAGED PATCH\ndiff --git a/a.txt b/a.txt"));
+    }
+
+    #[test]
+    fn codex_is_not_started_when_its_mcp_servers_cannot_be_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = dir.path().join("started");
+        let script = write_script(
+            dir.path(),
+            "codex",
+            &format!(
+                "if [ \"$1\" = mcp ]; then echo 'bad config' >&2; exit 1; fi\ntouch {}",
+                started.display()
+            ),
+        );
+        let request = build_commit_message_request(
+            AgentAdapter::Codex,
+            Some(script.to_string_lossy().into_owned()),
+            &input(),
+            "Write a message.",
+            None,
+            None,
+            vec![],
+            vec![],
+            30,
+        );
+        let supervisor = supervisor();
+        let id = supervisor.start_run(request).unwrap();
+        let snapshot = wait(&supervisor, &id);
+        assert_eq!(snapshot.state, RunState::Failed);
+        assert!(snapshot.error.unwrap().contains("codex mcp list"));
+        assert!(!started.exists());
+    }
+
+    #[test]
+    fn listing_mcp_servers_counts_against_the_runs_time_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = dir.path().join("started");
+        // (what a listing does, what the run does, whether the run is reached)
+        let cases = [
+            ("sleep 30", "", false),
+            // Two listings of a second each leave one second of three for the run.
+            (
+                "sleep 1; case \"$*\" in *enabled=false\\}*) echo '[]' ;; *) echo '[{\"name\":\"x\",\"enabled\":true}]' ;; esac",
+                "sleep 30",
+                true,
+            ),
+        ];
+        for (listing, run, reached) in cases {
+            let _ = std::fs::remove_file(&started);
+            let script = write_script(
+                dir.path(),
+                "codex",
+                &format!(
+                    "if [ \"$1\" = mcp ]; then\n  {listing}\n  exit\nfi\ntouch {}\n{run}",
+                    started.display()
+                ),
+            );
+            let request = build_commit_message_request(
+                AgentAdapter::Codex,
+                Some(script.to_string_lossy().into_owned()),
+                &input(),
+                "Write a message.",
+                None,
+                None,
+                vec![],
+                vec![],
+                3,
+            );
+            let supervisor = supervisor();
+            let began = std::time::Instant::now();
+            let id = supervisor.start_run(request).unwrap();
+            let snapshot = wait(&supervisor, &id);
+            let took = began.elapsed();
+            assert_eq!(snapshot.state, RunState::TimedOut, "{snapshot:?}");
+            assert!(took < Duration::from_millis(4500), "{listing}: {took:?}");
+            assert_eq!(started.exists(), reached, "{listing}");
+        }
+    }
+
+    #[test]
+    fn a_run_can_be_cancelled_while_codex_lists_its_mcp_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let listing = dir.path().join("listing");
+        let script = write_script(
+            dir.path(),
+            "codex",
+            &format!("touch {}\nsleep 30", listing.display()),
+        );
+        let request = build_commit_message_request(
+            AgentAdapter::Codex,
+            Some(script.to_string_lossy().into_owned()),
+            &input(),
+            "Write a message.",
+            None,
+            None,
+            vec![],
+            vec![],
+            30,
+        );
+        let supervisor = supervisor();
+        let id = supervisor.start_run(request).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !listing.exists() {
+            assert!(std::time::Instant::now() < deadline, "never listed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let asked = std::time::Instant::now();
+        supervisor.cancel(&id);
+        assert_eq!(wait(&supervisor, &id).state, RunState::Cancelled);
+        assert!(asked.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

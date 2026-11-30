@@ -6,7 +6,7 @@
 
 use std::{ffi::OsString, path::Path};
 
-use super::{CommandSpec, Finished};
+use super::{review_environment, CommandSpec, Finished, LineEvent};
 use crate::agents::{
     adapters::Adapter, status::parse_json_object, tasks::output_schema, RunRequest,
 };
@@ -25,24 +25,51 @@ impl Adapter for ClaudeCodeAdapter {
         } else {
             request.prompt.clone()
         };
-        let mut args: Vec<OsString> = vec![
-            "-p".into(),
-            prompt.into(),
-            "--output-format".into(),
-            "json".into(),
-            "--json-schema".into(),
-            output_schema(request.task).into(),
-            // No tools: the answer comes from the text it is given, and it can read nothing else.
-            // `--tools` covers only the built-in ones, so MCP servers from the user's own
-            // configuration (which may reach mail, files, or other services) are shut out too.
-            "--tools".into(),
-            "".into(),
-            "--strict-mcp-config".into(),
-            // The user's hooks, plugins, skills, and instructions stay out of the run, so
-            // nothing but the request shapes the message. Sign-in and model settings still apply.
-            "--safe-mode".into(),
-            "--no-session-persistence".into(),
-        ];
+        let review = request.task.is_review();
+        let mut args: Vec<OsString> = vec!["-p".into(), prompt.into(), "--output-format".into()];
+        if review {
+            // A line for each step, so the app can say what is being read.
+            args.extend(["stream-json".into(), "--verbose".into()]);
+        } else {
+            args.push("json".into());
+        }
+        args.extend(["--json-schema".into(), output_schema(request.task).into()]);
+        let mut env = Vec::new();
+        if review {
+            args.extend(
+                [
+                    "--tools",
+                    "Read,Grep,Glob",
+                    // Keeps the file tools inside the folder whatever the user's own
+                    // permission settings allow.
+                    "--restricted",
+                    "--permission-prompts",
+                    "none",
+                ]
+                .map(OsString::from),
+            );
+            env = review_environment(request);
+            env.push((
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(),
+                "1".into(),
+            ));
+        } else {
+            // No tools: the answer comes from the text it is given, and it can read nothing
+            // else.
+            args.extend(["--tools".into(), "".into()]);
+        }
+        args.extend(
+            [
+                // `--tools` covers only the built-in ones, so MCP servers from the user's own
+                // configuration (which may reach mail, files, or other services) are shut out.
+                "--strict-mcp-config",
+                // The user's hooks, plugins, skills, and instructions stay out of the run, so
+                // nothing but the request shapes the answer. Sign-in still applies.
+                "--safe-mode",
+                "--no-session-persistence",
+            ]
+            .map(OsString::from),
+        );
         if let Some(model) = &request.model {
             args.extend(["--model".into(), model.into()]);
         }
@@ -54,7 +81,47 @@ impl Adapter for ClaudeCodeAdapter {
             args,
             stdin: request.stdin_text.clone().into_bytes(),
             files: Vec::new(),
+            env,
         })
+    }
+
+    fn review_tools_note(&self) -> &str {
+        "May read, list, and search files in the review's copy of the code. Nothing else."
+    }
+
+    fn parse_line(&self, line: &str) -> Vec<LineEvent> {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            return Vec::new();
+        };
+        let text =
+            |value: &serde_json::Value, key: &str| value.get(key)?.as_str().map(str::to_owned);
+        match text(&value, "type").as_deref() {
+            Some("system") if text(&value, "subtype").as_deref() == Some("init") => {
+                text(&value, "model")
+                    .map(LineEvent::Model)
+                    .into_iter()
+                    .collect()
+            }
+            Some("assistant") => value
+                .pointer("/message/content")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|block| {
+                    let input = block.get("input")?;
+                    let doing = match block.get("name")?.as_str()? {
+                        "Read" => {
+                            format!("Reading {}", within_worktree(&text(input, "file_path")?))
+                        }
+                        "Grep" => format!("Searching for {}", text(input, "pattern")?),
+                        "Glob" => format!("Listing {}", within_worktree(&text(input, "pattern")?)),
+                        _ => return None,
+                    };
+                    Some(LineEvent::Activity(doing))
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 
     fn finish(
@@ -63,7 +130,7 @@ impl Adapter for ClaudeCodeAdapter {
         stdout: &str,
         _work_dir: &Path,
     ) -> Result<Finished, String> {
-        let Some(value) = parse_json_object(stdout) else {
+        let Some(value) = result_object(stdout) else {
             return Err(if exit_code == Some(0) {
                 "Claude Code's answer could not be read.".to_owned()
             } else {
@@ -84,10 +151,16 @@ impl Adapter for ClaudeCodeAdapter {
             // Claude's own message points at `/login`, which exists only in its interactive mode.
             if said.is_some_and(|said| said.starts_with("Not logged in") && said.contains("/login"))
             {
-                return Err(
+                let mut message =
                     "Claude Code is not signed in. Run `claude auth login` in a terminal."
-                        .to_owned(),
-                );
+                        .to_owned();
+                if is_stream(stdout) {
+                    message.push_str(
+                        " Reviews do not read sign-in settings from Claude's settings files, so \
+                         put a key or endpoint in an agent profile.",
+                    );
+                }
+                return Err(message);
             }
             return Err(said.map_or_else(
                 || "Claude Code stopped with an error.".to_owned(),
@@ -134,10 +207,42 @@ impl Adapter for ClaudeCodeAdapter {
     }
 }
 
+/// Whether the output is a review's stream of events, not a single answer.
+fn is_stream(stdout: &str) -> bool {
+    stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .any(|event| event.get("type").and_then(|t| t.as_str()) == Some("system"))
+}
+
+/// The object that holds the answer: the stream's `result` line, or the whole of a single
+/// JSON answer. A stream with no result line was cut off, and none of its other lines is one.
+fn result_object(stdout: &str) -> Option<serde_json::Value> {
+    stdout
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+        .find(|event| event.get("type").and_then(|t| t.as_str()) == Some("result"))
+        .or_else(|| {
+            if is_stream(stdout) {
+                None
+            } else {
+                parse_json_object(stdout)
+            }
+        })
+}
+
+/// A path as it is within the review worktree, which is how the user knows it.
+fn within_worktree(path: &str) -> &str {
+    path.split_once("/gitcraft/worktrees/")
+        .and_then(|(_, rest)| rest.split_once('/'))
+        .map_or(path, |(_, inside)| inside)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agents::{AgentAdapter, AgentTaskKind};
+    use crate::agents::{adapters::LineEvent, AgentAdapter, AgentTaskKind};
 
     fn request() -> RunRequest {
         RunRequest {
@@ -151,6 +256,7 @@ mod tests {
             profile_env: vec![],
             secret_env: vec![],
             timeout_secs: 90,
+            work_dir: None,
         }
     }
 
@@ -372,5 +478,128 @@ mod tests {
     fn the_adapter_is_found_for_claude_code_only_through_the_registry() {
         use crate::agents::adapters::{AdapterRegistry, BuiltinAdapters};
         assert!(BuiltinAdapters.get(AgentAdapter::ClaudeCode).is_some());
+    }
+
+    fn review_request() -> RunRequest {
+        let mut review = request();
+        review.task = AgentTaskKind::Review;
+        review.prompt = "Review this.".into();
+        review.work_dir = Some("/repo/.git/gitcraft/worktrees/run-1".into());
+        review
+    }
+
+    const CAPTURED_REVIEW: &str =
+        include_str!("../../../tests/fixtures/agents/review/claude-review.jsonl");
+
+    #[test]
+    fn a_review_may_only_read_and_only_inside_its_folder() {
+        let mut review = review_request();
+        review.model = Some("sonnet".into());
+        let spec = ClaudeCodeAdapter
+            .build_command(&review, Path::new("/scratch"))
+            .unwrap();
+        let args = args(&spec);
+        assert_eq!(
+            args[..6],
+            [
+                "-p",
+                "Review this.",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--json-schema"
+            ]
+        );
+        assert!(args[6].contains("\"findings\""));
+        assert_eq!(
+            args[7..],
+            [
+                "--tools",
+                "Read,Grep,Glob",
+                "--restricted",
+                "--permission-prompts",
+                "none",
+                "--strict-mcp-config",
+                "--safe-mode",
+                "--no-session-persistence",
+                "--model",
+                "sonnet",
+            ]
+        );
+        assert!(spec.files.is_empty());
+        let env = |name: &str| {
+            spec.env
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"), Some("1"));
+        assert_eq!(env("GIT_COMMITTER_NAME"), Some("gitcraft-review-run-1"));
+    }
+
+    #[test]
+    fn a_follow_up_uses_its_own_schema_and_a_commit_message_gets_no_extra_environment() {
+        let mut follow = review_request();
+        follow.task = AgentTaskKind::ReviewFollowUp;
+        let spec = ClaudeCodeAdapter
+            .build_command(&follow, Path::new("/scratch"))
+            .unwrap();
+        assert!(args(&spec)[6].contains("\"proposals\""));
+        assert!(ClaudeCodeAdapter
+            .build_command(&request(), Path::new("/scratch"))
+            .unwrap()
+            .env
+            .is_empty());
+    }
+
+    #[test]
+    fn a_captured_review_gives_the_findings_the_model_and_the_tokens() {
+        let finished = finish(0, CAPTURED_REVIEW).unwrap();
+        let answer: serde_json::Value = serde_json::from_str(&finished.result_text).unwrap();
+        assert_eq!(answer["findings"].as_array().unwrap().len(), 2);
+        assert_eq!(finished.model_used.as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(finished.input_tokens, Some(289_940));
+        assert_eq!(finished.output_tokens, Some(6908));
+    }
+
+    #[test]
+    fn a_stream_that_ends_without_a_result_is_an_error() {
+        let cut: String = CAPTURED_REVIEW
+            .lines()
+            .filter(|line| !line.contains("\"type\": \"result\""))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert!(finish(0, &cut).unwrap_err().contains("could not be read"));
+        assert!(finish(1, &cut)
+            .unwrap_err()
+            .contains("stopped with an error"));
+    }
+
+    #[test]
+    fn a_review_that_is_not_signed_in_points_at_profiles() {
+        let out = "{\"type\":\"system\",\"subtype\":\"init\"}\n{\"type\":\"result\",\"is_error\":true,\"result\":\"Not logged in · Please run /login\"}\n";
+        let message = finish(1, out).unwrap_err();
+        assert!(message.contains("claude auth login"), "{message}");
+        assert!(message.contains("agent profile"), "{message}");
+    }
+
+    #[test]
+    fn what_the_agent_reads_is_reported_as_activity() {
+        let events: Vec<LineEvent> = CAPTURED_REVIEW
+            .lines()
+            .flat_map(|line| ClaudeCodeAdapter.parse_line(line))
+            .collect();
+        assert_eq!(events[0], LineEvent::Model("claude-sonnet-5-5".into()));
+        assert_eq!(
+            events[1],
+            LineEvent::Activity("Reading rust-core/src/agents/quick.rs".into())
+        );
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, LineEvent::Activity(t) if t.starts_with("Searching for "))));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, LineEvent::Activity(t) if t.contains("StructuredOutput") || t.contains("/repo/"))));
+        assert!(ClaudeCodeAdapter.parse_line("not json").is_empty());
     }
 }

@@ -5,6 +5,7 @@
 //! have started helpers. Long-running agent runs use the supervisor instead.
 
 use std::{
+    ffi::OsStr,
     io::{self, Read, Write},
     os::{fd::AsRawFd, unix::process::CommandExt},
     path::Path,
@@ -340,7 +341,7 @@ pub fn run_quick(
     cwd: &Path,
     timeout: Duration,
 ) -> Result<QuickOutput, QuickError> {
-    run_quick_in(&REGISTRY, program, args, env, cwd, timeout, None)
+    run_quick_in(&REGISTRY, program, args, env, cwd, timeout, None, None)
 }
 
 /// For a program that answers requests and keeps running: writes `input` to its standard input,
@@ -356,7 +357,29 @@ pub fn run_quick_until(
     answered: fn(&[u8]) -> bool,
 ) -> Result<QuickOutput, QuickError> {
     let exchange = Some(Exchange { input, answered });
-    run_quick_in(&REGISTRY, program, args, env, cwd, timeout, exchange)
+    run_quick_in(&REGISTRY, program, args, env, cwd, timeout, exchange, None)
+}
+
+/// Like [`run_quick`], but also stops the command, as [`QuickError::Stopped`], once `cancel`
+/// is set.
+pub(crate) fn run_quick_unless(
+    program: &Path,
+    args: &[&OsStr],
+    env: &ChildEnv,
+    cwd: &Path,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<QuickOutput, QuickError> {
+    run_quick_in(
+        &REGISTRY,
+        program,
+        args,
+        env,
+        cwd,
+        timeout,
+        None,
+        Some(cancel),
+    )
 }
 
 /// What to say to a program, and how to tell that it has answered.
@@ -365,18 +388,20 @@ struct Exchange<'a> {
     answered: fn(&[u8]) -> bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_quick_in(
     registry: &Mutex<Registry>,
     program: &Path,
-    args: &[&str],
+    args: &[impl AsRef<OsStr>],
     env: &ChildEnv,
     cwd: &Path,
     timeout: Duration,
     exchange: Option<Exchange<'_>>,
+    stop_when: Option<&AtomicBool>,
 ) -> Result<QuickOutput, QuickError> {
     let mut command = Command::new(program);
     command
-        .args(args)
+        .args(args.iter().map(AsRef::as_ref))
         .current_dir(cwd)
         .stdin(if exchange.is_some() {
             Stdio::piped()
@@ -449,7 +474,9 @@ fn run_quick_in(
                 return Err(QuickError::Spawn(err.to_string()));
             }
         }
-        if cancel.load(Ordering::Acquire) {
+        if cancel.load(Ordering::Acquire)
+            || stop_when.is_some_and(|stop| stop.load(Ordering::Acquire))
+        {
             stop_command(&mut child, leader);
             finish_readers(&stop, readers, Duration::from_millis(250));
             return Err(QuickError::Stopped);
@@ -925,10 +952,11 @@ mod tests {
             let result = run_quick_in(
                 &registry_for_run,
                 &script_for_run,
-                &[],
+                &[] as &[&str],
                 &env,
                 &cwd,
                 Duration::from_secs(60),
+                None,
                 None,
             );
             (result, started.elapsed())
@@ -965,10 +993,11 @@ mod tests {
         let result = run_quick_in(
             &registry,
             &again,
-            &[],
+            &[] as &[&str],
             &env_with(&[]),
             dir.path(),
             Duration::from_secs(5),
+            None,
             None,
         );
         assert_eq!(result.unwrap_err(), QuickError::Stopped);

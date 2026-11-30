@@ -28,10 +28,21 @@ impl AgentAdapter {
     }
 }
 
-/// What a run is for. Reviews are added in a later phase.
+/// What a run is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AgentTaskKind {
     CommitMessage,
+    /// A review of a branch, reading the files in `RunRequest::work_dir`.
+    Review,
+    /// A further turn of a review's conversation.
+    ReviewFollowUp,
+}
+
+impl AgentTaskKind {
+    /// Whether the agent reads files for this task, in a folder the caller prepared.
+    pub fn is_review(self) -> bool {
+        matches!(self, AgentTaskKind::Review | AgentTaskKind::ReviewFollowUp)
+    }
 }
 
 /// How an agent's program was located.
@@ -110,6 +121,10 @@ pub struct RunRequest {
     /// Secret variables, for this run only. Never stored.
     pub secret_env: Vec<EnvVar>,
     pub timeout_secs: u32,
+    /// A folder the caller prepared for the agent to run in, such as a review worktree. It is
+    /// never written to or removed by the runner. `None` runs in a new, empty folder. A review
+    /// needs one, and no other task may name one.
+    pub work_dir: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
