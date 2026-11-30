@@ -199,7 +199,7 @@ enum CommitSortPreference: String, UserDefaultsEnum {
     case topological
 
     static let storageKey = "commitSort"
-    static let defaultValue: CommitSortPreference = .date
+    static let defaultValue: CommitSortPreference = .topological
 
     var title: String {
         switch self {

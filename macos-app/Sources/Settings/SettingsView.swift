@@ -24,7 +24,7 @@ struct GeneralSettingsView: View {
     @AppStorage(GitPreferences.fetchIncludeTagsKey) private var fetchIncludeTags = false
     @AppStorage(GitPreferences.autoStageOnCommitKey) private var autoStageOnCommit = true
     @AppStorage(BranchSpaceReplacement.storageKey) private var spaceReplacementRaw = BranchSpaceReplacement.dash.rawValue
-    @AppStorage(CommitSortPreference.storageKey) private var commitSortRaw = CommitSortPreference.date.rawValue
+    @AppStorage(CommitSortPreference.storageKey) private var commitSortRaw = CommitSortPreference.defaultValue.rawValue
     @AppStorage(PullStrategyPreference.storageKey) private var pullStrategyRaw = PullStrategyPreference.gitConfig.rawValue
     @AppStorage(UpdateChecker.automaticChecksKey) private var checkForUpdates = true
 
@@ -96,7 +96,7 @@ struct GeneralSettingsView: View {
                     }
                 }
                 .pickerStyle(.segmented)
-                Text((CommitSortPreference(rawValue: commitSortRaw) ?? .date).detail)
+                Text((CommitSortPreference(rawValue: commitSortRaw) ?? .defaultValue).detail)
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
