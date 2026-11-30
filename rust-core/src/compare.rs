@@ -228,7 +228,7 @@ fn has_attached_head(repo: &Path) -> Result<bool, GitCraftError> {
     }
 }
 
-fn resolve(repo: &Path, name: &str) -> Result<String, GitCraftError> {
+pub(crate) fn resolve(repo: &Path, name: &str) -> Result<String, GitCraftError> {
     let revision = format!("{name}^{{commit}}");
     let result = git_cli::run_status(
         repo,
@@ -247,7 +247,11 @@ fn resolve(repo: &Path, name: &str) -> Result<String, GitCraftError> {
     }
 }
 
-fn merge_base(repo: &Path, left: &str, right: &str) -> Result<Option<String>, GitCraftError> {
+pub(crate) fn merge_base(
+    repo: &Path,
+    left: &str,
+    right: &str,
+) -> Result<Option<String>, GitCraftError> {
     let result = git_cli::run_status(repo, &["merge-base", left, right])?;
     match result.status.code() {
         Some(0) => Ok(Some(result.stdout.trim().into())),
