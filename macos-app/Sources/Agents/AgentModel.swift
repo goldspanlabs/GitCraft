@@ -27,9 +27,22 @@ final class AgentModel: ObservableObject {
     private static var instance: AgentModel?
     static var shared: AgentModel {
         if let instance { return instance }
-        let model = AgentModel()
+        let stores = launchStores()
+        let model = AgentModel(store: stores.settings, secrets: stores.secrets)
         instance = model
         return model
+    }
+
+    /// Where settings and secrets are kept. UI tests pass `-UITestAgentSettings <file>` with a
+    /// settings file of their own, whose custom paths point at stand-in programs, so a test
+    /// never touches the person's settings or Keychain. Normal launches never set this key.
+    nonisolated static func launchStores(
+        _ defaults: UserDefaults = .standard
+    ) -> (settings: AgentSettingsStore, secrets: AgentSecretStore) {
+        guard let path = defaults.string(forKey: "UITestAgentSettings") else {
+            return (AgentSettingsStore(), AgentKeychain())
+        }
+        return (AgentSettingsStore(url: URL(fileURLWithPath: path)), InMemoryAgentSecretStore())
     }
 
     /// Stops every agent the app started. Used when the app quits, and it does nothing if
@@ -187,6 +200,18 @@ final class AgentModel: ObservableObject {
             if probes[key] != nil, probeInputsUsed[key] != probeInputs(for: adapter) {
                 probes[key] = nil
                 probeInputsUsed[key] = nil
+            }
+        }
+    }
+
+    /// Checks each agent that has not been checked, for the settings pane. Nothing is run while
+    /// AI features are off.
+    func checkAgentsIfEnabled() async {
+        guard settings.enabled else { return }
+        // Both at once, so a slow check of one agent does not hold up the other.
+        await withTaskGroup(of: Void.self) { group in
+            for adapter in Self.adapters where probe(for: adapter) == nil {
+                group.addTask { await self.recheck(adapter) }
             }
         }
     }

@@ -387,18 +387,20 @@ New and changed files:
 | `Agents/AgentSettings.swift` | `Codable` model for `agents.json`: version, the AI switch, a choice per agent (path, profile, model, effort), profiles, the commit message agent, style and custom prompt. A setting missing from an older file takes its default. No secrets. |
 | `Agents/AgentKeychain.swift` | Store, read, and delete secret values in the macOS Keychain (service `GitCraft.agent-secrets`, account `<profile id>/<variable name>`). Tests use a real Keychain under services of their own, and are skipped where none can be written. |
 | `Agents/AgentModel.swift` | App-level `ObservableObject` that owns the `AgentSupervisor` and the discovery results, and polls a run (about every 250 ms) while it is active. |
-| `Agents/AgentsSettingsView.swift` | The Agents pane, described below. |
-| `Settings/SettingsView.swift` | A `TabView` with **General** and **Agents** tabs. |
+| `Agents/AgentsSettingsView.swift`, `AgentRow.swift`, `ProfilesSheet.swift` | The Agents pane, an agent's row, and the profiles sheet, described below. |
+| `Settings/SettingsView.swift` | A `TabView` with **General**, **Git** and **Agents** tabs. |
 | `State/RepoTab+CommitMessage.swift` | `generateCommitMessage()` and `cancelCommitMessageGeneration()`, with the progress in `CommitMessageGeneration`. Builds the input off the main actor, starts the run, polls it, then sets the draft. |
 | `Inspector/InspectorView.swift` | The Generate button and style menu beside the commit summary. |
 
-**Agents pane** (per agent row):
+**Agents pane:** while AI features are off it shows only the switch and its explanation, and no agent is checked. With them on it shows the commit message agent and style, one row per agent, and **Advanced ▸ Environment profiles ▸ Manage…**, which opens the profiles in a sheet. Agent rows start collapsed and show the name and state badge; the rest appears when a row is expanded.
+
+Per agent row:
 
 - Name, state badge (*Ready*, *Signed out*, *Not installed*, *Using key or endpoint*, *Can't tell*), the found path and version, and where it was found.
 - A custom path field with a Browse button. *Not installed* also shows the install command with a Copy button.
 - *Signed out:* the sign-in command (`claude auth login` or `codex login`) with a Copy button, and a Re-check button.
 - Test agent: starts a tiny run through the selected profile and shows success, an authentication error, or an unreachable endpoint, with secrets redacted.
-- Profiles: a name, a table of variables with a **secret** toggle (secret values go to the Keychain and show masked), and a default profile choice.
+- Profiles (in the sheet): a name and a table of variables with a **secret** toggle (secret values go to the Keychain and show masked). Each agent row picks its profile, once one exists.
 - Defaults: model and effort for commit messages (model: Agent default, presets, or a custom field; effort: Default, Low, Medium, High, Max).
 - Switch: **Enable AI features**, off until the user turns it on. Turning it on shows a one-time notice naming which agent will receive staged diffs.
 
@@ -504,7 +506,7 @@ The findings above are recorded, but the spike is not fully closed. Each gap is 
 
 **Swift (`make test-swift`, macOS only):** `AgentSettings` encode, decode, and migration round trips; default seeding; the Keychain wrapper (skipped where a Keychain is not available).
 
-**UI tests (macOS, under the `run-ui-tests` label):** the Generate button states (disabled with nothing staged, disabled when AI features are off). Running a real generation needs a fake agent: the app accepts a launch argument that points an adapter at a script path, used only by UI tests. Define the argument name in the UI test helpers when this is built.
+**UI tests (macOS, under the `run-ui-tests` label):** `AgentCommitMessageUITests` covers the Generate button (disabled with AI features off, nothing staged, or the agent signed out; filling the composer without committing; asking before replacing text; Restore; Cancel). `AgentSettingsUITests` covers the Agents pane (state, Re-check, Test agent, the privacy notice). No real agent runs: the app is launched with `-UITestAgentSettings <file>`, a settings file whose custom paths point at a stand-in script (`AgentStandIn`). With that argument secrets are kept in memory, never in the Keychain.
 
 **Not claimed from Linux:** anything that builds or runs the Swift app. The pull request must say which checks ran and which could not.
 
@@ -556,7 +558,7 @@ The Rust and Swift code builds and its tests pass on macOS. The spike and the Ke
 
 **Still open:**
 
-- UI tests for the accessibility ids `generate-commit-message`, `commit-message-preset`, `agents-settings`, `agent-row-claude`, `agent-row-codex`, `agent-recheck` and `agent-test`, the launch argument that points an adapter at a stand-in (section 13), and any existing UI test that opens Settings now needing the General tab. Generate is now present but disabled when AI features are off.
+- UI tests for the profile editor, Browse and the custom prompt.
 - Return in the custom path field could not be checked by hand (the test drove the app in the background). Re-check works.
 - The profile editor's own controls (add a variable, mark it secret, Save, delete) were not clicked through.
 - The Test agent result stays on screen after the path or profile changes.

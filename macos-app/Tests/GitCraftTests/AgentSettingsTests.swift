@@ -97,6 +97,53 @@ final class AgentSettingsTests: XCTestCase {
         XCTAssertNil(model.settings.choice(for: .claudeCode).profileID)
     }
 
+    /// A model whose agents point at a program that does not exist, so a check runs nothing real.
+    @MainActor
+    private func modelWithMissingAgents(url: URL) -> AgentModel {
+        let model = AgentModel(
+            store: AgentSettingsStore(url: url), secrets: InMemoryAgentSecretStore(),
+            supervisor: AgentSupervisor(maxConcurrent: 1))
+        model.update { settings in
+            for adapter in [AgentAdapter.claudeCode, .codex] {
+                settings.setChoice(AgentChoice(customPath: "/nonexistent/agent"), for: adapter)
+            }
+        }
+        return model
+    }
+
+    @MainActor
+    func testAgentsAreNotCheckedWhileAIFeaturesAreOff() async {
+        let url = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let model = modelWithMissingAgents(url: url)
+
+        await model.checkAgentsIfEnabled()
+
+        XCTAssertNil(model.probe(for: .claudeCode))
+        XCTAssertNil(model.probe(for: .codex))
+    }
+
+    @MainActor
+    func testAgentsAreCheckedOnceAIFeaturesAreOn() async {
+        let url = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let model = modelWithMissingAgents(url: url)
+        model.update { $0.enabled = true }
+
+        await model.checkAgentsIfEnabled()
+
+        XCTAssertNotNil(model.probe(for: .claudeCode))
+        XCTAssertNotNil(model.probe(for: .codex))
+    }
+
+    @MainActor
+    func testThePrivacyNoticeDoesNotPointAtAHiddenPicker() {
+        let notice = AgentsSettingsView.privacyNotice(agent: "Codex")
+
+        XCTAssertTrue(notice.contains("Codex (you can choose another agent after turning this on)"))
+        XCTAssertFalse(notice.contains("below"))
+    }
+
     func testOnlyQueuedAndRunningRunsAreUnfinished() {
         XCTAssertFalse(RunState.queued.isFinished)
         XCTAssertFalse(RunState.running.isFinished)
