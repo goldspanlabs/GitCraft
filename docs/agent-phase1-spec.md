@@ -392,12 +392,14 @@ New and changed files:
 | `State/RepoTab+CommitMessage.swift` | `generateCommitMessage()` and `cancelCommitMessageGeneration()`, with the progress in `CommitMessageGeneration`. Builds the input off the main actor, starts the run, polls it, then sets the draft. |
 | `Inspector/InspectorView.swift` | The Generate button and style menu beside the commit summary. |
 
-**Agents pane:** while AI features are off it shows only the switch and its explanation, and no agent is checked. With them on it shows the commit message agent and style, one row per agent, and **Advanced ▸ Environment profiles ▸ Manage…**, which opens the profiles in a sheet. Agent rows start collapsed and show the name and state badge; the rest appears when a row is expanded.
+**Agents pane:** while AI features are off it shows only the switch and its explanation, and no agent is checked. With them on it shows the commit message agent and style, one card per agent, and **Advanced ▸ Environment profiles ▸ Manage…**, which opens the profiles in a sheet. Agent cards start collapsed and show the name and state badge; the rest appears when a card is expanded.
 
-Per agent row:
+Per agent card:
 
-- Name, state badge (*Ready*, *Signed out*, *Not installed*, *Using key or endpoint*, *Can't tell*), the found path and version, and where it was found.
-- A custom path field with a Browse button. *Not installed* also shows the install command with a Copy button.
+- Name and state badge (*Ready*, *Signed out*, *Not installed*, *Using key or endpoint*, *Can't tell*). Hovering the badge shows the found path, the version and where it was found.
+- Model (Default, presets, or Custom… with a text field), Effort, and Profile once one exists.
+- A Program row only when the program isn't found, has a problem, or was chosen by hand, with **Change…** (*Choose program…*, *Use the one found*). Otherwise a **⋯** menu offers *Choose program…*.
+- *Not installed* shows the install command with a Copy button.
 - *Signed out:* the sign-in command (`claude auth login` or `codex login`) with a Copy button, and a Re-check button.
 - Test agent: starts a tiny run through the selected profile and shows success, an authentication error, or an unreachable endpoint, with secrets redacted.
 - Profiles (in the sheet): a name and a table of variables with a **secret** toggle (secret values go to the Keychain and show masked). Each agent row picks its profile, once one exists.

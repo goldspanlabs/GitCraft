@@ -1,46 +1,147 @@
 import AppKit
 import SwiftUI
 
-/// One agent in Settings ▸ Agents: its name and state, and its settings when expanded.
+/// One agent's card in Settings ▸ Agents: its name and state, and its settings when expanded.
 struct AgentRow: View {
     let adapter: AgentAdapter
+    /// The first card carries the title over all of them.
+    let showsTitle: Bool
     @ObservedObject var model: AgentModel
     let testResult: String?
     let isTesting: Bool
     let onTest: () -> Void
 
     @State private var isExpanded = false
+    /// Custom… was picked, or its field typed in.
+    @State private var choseCustomModel = false
 
     private var key: String { AgentSettings.key(for: adapter) }
+    private var name: String { agentDisplayName(adapter: adapter) }
     private var probe: AgentProbe? { model.probe(for: adapter) }
+    private var customPath: String? { model.settings.choice(for: adapter).customPath }
+    private var showsProgramRow: Bool { AgentProgram.showsRow(probe: probe, customPath: customPath) }
     private var identifier: String { adapter == .codex ? "agent-row-codex" : "agent-row-claude" }
 
     var body: some View {
-        DisclosureGroup(isExpanded: $isExpanded) {
-            // Only once a check has found nothing, not while one is still to come.
-            if let probe, probe.binaryPath == nil {
-                commandRow("Install", agentInstallHint(adapter: adapter))
+        Section {
+            header
+            if isExpanded { settingsRows }
+        } header: {
+            if showsTitle { Text("Agents") }
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            Button(action: toggle) {
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    .frame(width: 12)
             }
-            if probe?.auth == .signedOut {
-                commandRow("Sign in", agentSignInCommand(adapter: adapter))
+            .buttonStyle(.plain)
+            .accessibilityLabel(isExpanded ? "Hide \(name) settings" : "Show \(name) settings")
+            // On the name: an id on the whole row would replace the ids of its controls.
+            Text(name)
+                .fontWeight(.medium)
+                .accessibilityIdentifier(identifier)
+            Spacer()
+            if model.probing.contains(key) { ProgressView().controlSize(.small) }
+            HStack(spacing: 5) {
+                Circle().fill(statusColor).frame(width: 7, height: 7)
+                Text(statusText).foregroundStyle(statusColor)
             }
-            if let detail = probe?.authDetail ?? probe?.problem {
-                Text(detail).font(.caption).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            .help(AgentProgram.detail(probe: probe) ?? "")
+        }
+        .contentShape(Rectangle())
+        .onTapGesture(perform: toggle)
+    }
+
+    @ViewBuilder
+    private var settingsRows: some View {
+        modelRows
+        Picker("Effort", selection: effortBinding) {
+            Text("Default").tag("")
+            ForEach(agentEffortLevels(adapter: adapter), id: \.self) { Text($0).tag($0) }
+        }
+        if !model.settings.profiles.isEmpty {
+            Picker("Profile", selection: profileBinding) {
+                Text("None").tag("")
+                ForEach(model.settings.profiles) { Text($0.name).tag($0.id) }
             }
-            modelRow
-            Picker("Effort", selection: effortBinding) {
-                Text("Default").tag("")
-                ForEach(agentEffortLevels(adapter: adapter), id: \.self) { Text($0).tag($0) }
+        }
+        if showsProgramRow { programRow }
+        // Only once a check has found nothing, not while one is still to come.
+        if let probe, probe.binaryPath == nil {
+            commandRow("Install", agentInstallHint(adapter: adapter))
+        }
+        if probe?.auth == .signedOut {
+            commandRow("Sign in", agentSignInCommand(adapter: adapter))
+        }
+        ForEach(AgentProgram.messages(probe: probe), id: \.self) { message in
+            Text(message).font(.caption).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        actionRow
+    }
+
+    /// The agent's own default, a preset, or any name typed in.
+    @ViewBuilder
+    private var modelRows: some View {
+        Picker("Model", selection: modelSelectionBinding) {
+            Text("Default").tag(AgentModelSelection.standard)
+            ForEach(agentModelPresets(adapter: adapter), id: \.self) {
+                Text($0).tag(AgentModelSelection.preset($0))
             }
-            if !model.settings.profiles.isEmpty {
-                Picker("Profile", selection: profileBinding) {
-                    Text("None").tag("")
-                    ForEach(model.settings.profiles) { Text($0.name).tag($0.id) }
-                }
-            }
-            programRows
+            Divider()
+            Text("Custom…").tag(AgentModelSelection.custom)
+        }
+        if modelSelection == .custom {
+            TextField("Custom model", text: customModelBinding, prompt: Text("Model name"))
+        }
+    }
+
+    private var programRow: some View {
+        LabeledContent("Program") {
             HStack {
+                if let path = probe?.binaryPath ?? customPath {
+                    let version = probe?.version.map { " (\(AgentProgram.shortVersion($0)))" } ?? ""
+                    Text(AgentProgram.shortPath(path, home: NSHomeDirectory()) + version)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(AgentProgram.detail(probe: probe) ?? path)
+                } else {
+                    Text(probe == nil ? "Not checked" : "Not found")
+                }
+                Menu("Change…") {
+                    Button("Choose program…", action: chooseProgram)
+                    Button("Use the one found", action: useFoundProgram)
+                        .disabled(customPath == nil)
+                }
+                .fixedSize()
+                .accessibilityIdentifier("agent-browse")
+            }
+        }
+    }
+
+    private var actionRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                // With no Program row, this is how a different program is chosen.
+                if !showsProgramRow {
+                    Menu {
+                        Button("Choose program…", action: chooseProgram)
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("More")
+                    .accessibilityLabel("More")
+                    .accessibilityIdentifier("agent-browse")
+                }
                 Spacer()
                 Button("Re-check") { Task { await model.recheck(adapter) } }
                     .accessibilityIdentifier("agent-recheck")
@@ -52,63 +153,22 @@ struct AgentRow: View {
             if let testResult {
                 Text(testResult).font(.caption).frame(maxWidth: .infinity, alignment: .leading)
             }
-        } label: {
-            HStack {
-                // On the name: an id on the whole row would replace the ids of its controls.
-                Text(agentDisplayName(adapter: adapter))
-                    .accessibilityIdentifier(identifier)
-                Spacer()
-                if model.probing.contains(key) { ProgressView().controlSize(.small) }
-                Text(statusText).foregroundStyle(statusColor)
-            }
-            .contentShape(Rectangle())
-            .onTapGesture { withAnimation { isExpanded.toggle() } }
         }
     }
 
-    /// Any model name can be typed. The presets are shortcuts, and empty is the agent's own default.
-    private var modelRow: some View {
-        HStack {
-            TextField("Model", text: modelBinding, prompt: Text("Default"))
-            let presets = agentModelPresets(adapter: adapter)
-            if !presets.isEmpty {
-                Menu {
-                    Button("Default") { modelBinding.wrappedValue = "" }
-                    ForEach(presets, id: \.self) { preset in
-                        Button(preset) { modelBinding.wrappedValue = preset }
-                    }
-                } label: {
-                    Image(systemName: "chevron.down")
-                }
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("Model presets")
-                .accessibilityLabel("Model presets")
-            }
-        }
+    private func toggle() {
+        withAnimation { isExpanded.toggle() }
     }
 
-    @ViewBuilder
-    private var programRows: some View {
-        if let path = probe?.binaryPath {
-            LabeledContent {
-                Text(path + (probe?.version.map { " (\($0))" } ?? "")).textSelection(.enabled)
-            } label: {
-                Text("Program")
-                if let via = probe?.foundVia { Text(AgentBadge.found(via: via)) }
-            }
-        }
-        HStack {
-            TextField("Custom path", text: customPathBinding, prompt: Text("Use the one found"))
-                // The program is looked for again when the person is done typing, not on each key.
-                .onSubmit { Task { await model.recheck(adapter) } }
-            Button("Browse…") {
-                guard let url = pickProgram(startingIn: probe?.binaryPath) else { return }
-                customPathBinding.wrappedValue = url.path
-                Task { await model.recheck(adapter) }
-            }
-            .accessibilityIdentifier("agent-browse")
-        }
+    private func chooseProgram() {
+        guard let url = pickProgram(startingIn: probe?.binaryPath ?? customPath) else { return }
+        change { $0.customPath = url.path }
+        Task { await model.recheck(adapter) }
+    }
+
+    private func useFoundProgram() {
+        change { $0.customPath = nil }
+        Task { await model.recheck(adapter) }
     }
 
     private func commandRow(_ title: String, _ command: String) -> some View {
@@ -143,16 +203,35 @@ struct AgentRow: View {
         }
     }
 
-    private var customPathBinding: Binding<String> {
-        Binding(
-            get: { model.settings.choice(for: adapter).customPath ?? "" },
-            set: { value in change { $0.customPath = value.isEmpty ? nil : value } })
+    private var modelSelection: AgentModelSelection {
+        .of(
+            model: model.settings.choice(for: adapter).model,
+            presets: agentModelPresets(adapter: adapter), choseCustom: choseCustomModel)
     }
 
-    private var modelBinding: Binding<String> {
+    private var modelSelectionBinding: Binding<AgentModelSelection> {
+        Binding(
+            get: { modelSelection },
+            set: { selection in
+                // SwiftUI can set the value already shown, which must not clear a typed name.
+                guard selection != modelSelection else { return }
+                choseCustomModel = selection == .custom
+                // Custom starts empty, which runs the agent's own default until a name is typed.
+                if case .preset(let preset) = selection {
+                    change { $0.model = preset }
+                } else {
+                    change { $0.model = nil }
+                }
+            })
+    }
+
+    private var customModelBinding: Binding<String> {
         Binding(
             get: { model.settings.choice(for: adapter).model ?? "" },
-            set: { value in change { $0.model = value.isEmpty ? nil : value } })
+            set: { value in
+                choseCustomModel = true
+                change { $0.model = value.isEmpty ? nil : value }
+            })
     }
 
     private var effortBinding: Binding<String> {
