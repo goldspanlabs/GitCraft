@@ -10,7 +10,7 @@ use std::collections::HashSet;
 
 use super::{
     focus::{focus_map, FocusEntry, FocusInput},
-    model::FocusToggles,
+    model::ReviewFocusToggles,
 };
 use crate::{
     commit_message::{
@@ -49,7 +49,7 @@ const GUIDANCE_FILES: [&str; 4] = ["AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", 
 // Refs
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum RefKind {
+pub enum ReviewRefKind {
     Local,
     Remote,
     Tag,
@@ -58,17 +58,17 @@ pub enum RefKind {
 /// A branch or tag by its short name and kind. The kind keeps `v1` the tag apart from `v1` the
 /// branch.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct RefChoice {
+pub struct ReviewRefChoice {
     pub name: String,
-    pub kind: RefKind,
+    pub kind: ReviewRefKind,
 }
 
-impl RefChoice {
+impl ReviewRefChoice {
     pub fn full(&self) -> String {
         let prefix = match self.kind {
-            RefKind::Local => "refs/heads/",
-            RefKind::Remote => "refs/remotes/",
-            RefKind::Tag => "refs/tags/",
+            ReviewRefKind::Local => "refs/heads/",
+            ReviewRefKind::Remote => "refs/remotes/",
+            ReviewRefKind::Tag => "refs/tags/",
         };
         format!("{prefix}{}", self.name)
     }
@@ -76,9 +76,9 @@ impl RefChoice {
     /// From a full ref name. Returns `None` for anything that is not a branch or tag.
     pub fn from_full(full: &str) -> Option<Self> {
         for (prefix, kind) in [
-            ("refs/heads/", RefKind::Local),
-            ("refs/remotes/", RefKind::Remote),
-            ("refs/tags/", RefKind::Tag),
+            ("refs/heads/", ReviewRefKind::Local),
+            ("refs/remotes/", ReviewRefKind::Remote),
+            ("refs/tags/", ReviewRefKind::Tag),
         ] {
             if let Some(name) = full.strip_prefix(prefix) {
                 return (!name.is_empty()).then(|| Self {
@@ -92,14 +92,14 @@ impl RefChoice {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BaseCandidate {
-    pub choice: RefChoice,
+pub struct ReviewBaseCandidate {
+    pub choice: ReviewRefChoice,
     /// Why this base cannot be chosen, if it cannot.
     pub disabled_reason: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PlanProblem {
+pub enum ReviewPlanProblem {
     /// The branch and base share no history.
     UnrelatedHistory,
     /// The branch has no commits beyond the base.
@@ -109,7 +109,7 @@ pub enum PlanProblem {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SizeLevel {
+pub enum ReviewSizeLevel {
     Normal,
     /// Show a warning.
     Large,
@@ -129,17 +129,17 @@ pub struct ReviewPlan {
     pub deletions: u32,
     /// The size of the whole patch, counted up to a little over the confirmation limit.
     pub patch_bytes: u64,
-    pub size_level: SizeLevel,
-    pub problem: Option<PlanProblem>,
+    pub size_level: ReviewSizeLevel,
+    pub problem: Option<ReviewPlanProblem>,
 }
 
-pub fn size_level(files: u32, patch_bytes: usize) -> SizeLevel {
+pub fn size_level(files: u32, patch_bytes: usize) -> ReviewSizeLevel {
     if files > CONFIRM_FILES || patch_bytes > CONFIRM_PATCH_BYTES {
-        SizeLevel::VeryLarge
+        ReviewSizeLevel::VeryLarge
     } else if files > WARN_FILES || patch_bytes > WARN_PATCH_BYTES {
-        SizeLevel::Large
+        ReviewSizeLevel::Large
     } else {
-        SizeLevel::Normal
+        ReviewSizeLevel::Normal
     }
 }
 
@@ -147,10 +147,10 @@ pub fn size_level(files: u32, patch_bytes: usize) -> SizeLevel {
 // The bundle
 
 pub struct ContextRequest {
-    pub branch: RefChoice,
-    pub base: RefChoice,
+    pub branch: ReviewRefChoice,
+    pub base: ReviewRefChoice,
     pub context_text: String,
-    pub focus: FocusToggles,
+    pub focus: ReviewFocusToggles,
     pub standing_instructions: Vec<String>,
 }
 
@@ -181,8 +181,8 @@ pub struct GuidanceFile {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReviewContext {
-    pub branch: RefChoice,
-    pub base: RefChoice,
+    pub branch: ReviewRefChoice,
+    pub base: ReviewRefChoice,
     pub head_oid: String,
     pub base_oid: String,
     pub merge_base_oid: String,
@@ -202,7 +202,7 @@ pub struct ReviewContext {
     pub context_truncated: bool,
     pub standing_instructions: Vec<String>,
     pub standing_truncated: bool,
-    pub focus: FocusToggles,
+    pub focus: ReviewFocusToggles,
     pub focus_map: Vec<FocusEntry>,
     /// Ticket keys, issue numbers, and links found in the branch name, the commit messages, and
     /// the Context. Suggestions only. Nothing is fetched.
@@ -219,16 +219,28 @@ pub struct DataBlock {
 
 /// What the "What will be sent" view shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ContextPreview {
+pub struct ReviewContextPreview {
     pub included_files: Vec<String>,
-    pub excluded_files: Vec<(String, String)>,
+    pub excluded_files: Vec<ReviewExcludedFile>,
     pub patch_truncated: bool,
     pub context_truncated: bool,
     pub commits_omitted: u32,
     pub detected_references: Vec<String>,
     /// Each block with its size in bytes, exactly as the prompt will carry it.
-    pub blocks: Vec<(String, usize)>,
-    pub total_bytes: usize,
+    pub blocks: Vec<ReviewBlockSize>,
+    pub total_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewExcludedFile {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewBlockSize {
+    pub label: String,
+    pub bytes: u64,
 }
 
 impl ReviewContext {
@@ -337,13 +349,16 @@ impl ReviewContext {
         blocks
     }
 
-    pub fn preview(&self) -> ContextPreview {
-        let blocks: Vec<(String, usize)> = self
+    pub fn preview(&self) -> ReviewContextPreview {
+        let blocks: Vec<ReviewBlockSize> = self
             .data_blocks()
             .into_iter()
-            .map(|b| (b.label, b.text.len()))
+            .map(|b| ReviewBlockSize {
+                bytes: b.text.len() as u64,
+                label: b.label,
+            })
             .collect();
-        ContextPreview {
+        ReviewContextPreview {
             included_files: self
                 .files
                 .iter()
@@ -354,18 +369,16 @@ impl ReviewContext {
                 .files
                 .iter()
                 .filter(|f| !f.included)
-                .map(|f| {
-                    (
-                        f.path.clone(),
-                        f.excluded_reason.clone().unwrap_or_default(),
-                    )
+                .map(|f| ReviewExcludedFile {
+                    path: f.path.clone(),
+                    reason: f.excluded_reason.clone().unwrap_or_default(),
                 })
                 .collect(),
             patch_truncated: self.patch_truncated,
             context_truncated: self.context_truncated,
             commits_omitted: self.commits_omitted,
             detected_references: self.detected_references.clone(),
-            total_bytes: blocks.iter().map(|(_, n)| n).sum(),
+            total_bytes: blocks.iter().map(|b| b.bytes).sum(),
             blocks,
         }
     }
@@ -549,7 +562,7 @@ fn fit_commits(commits: Vec<ContextCommit>, total: u32) -> (Vec<ContextCommit>, 
 // Reading the repository
 
 impl RepoSession {
-    pub(crate) fn resolve_choice(&self, choice: &RefChoice) -> Result<String, GitCraftError> {
+    pub(crate) fn resolve_choice(&self, choice: &ReviewRefChoice) -> Result<String, GitCraftError> {
         compare::resolve(&self.path, &choice.full())
     }
 
@@ -558,9 +571,9 @@ impl RepoSession {
     /// listed too, with the reason it cannot be chosen.
     pub fn review_base_candidates(
         &self,
-        branch: &RefChoice,
-    ) -> Result<Vec<BaseCandidate>, GitCraftError> {
-        if branch.kind == RefKind::Tag {
+        branch: &ReviewRefChoice,
+    ) -> Result<Vec<ReviewBaseCandidate>, GitCraftError> {
+        if branch.kind == ReviewRefKind::Tag {
             return Err(GitCraftError::message("A tag cannot be reviewed."));
         }
         let head_oid = self.resolve_choice(branch)?;
@@ -588,24 +601,24 @@ impl RepoSession {
             ],
         )?;
         let containing: HashSet<&str> = containing.lines().collect();
-        let mut out: Vec<BaseCandidate> = listing
+        let mut out: Vec<ReviewBaseCandidate> = listing
             .lines()
             .filter(|full| *full != own && !full.ends_with("/HEAD"))
-            .filter_map(RefChoice::from_full)
+            .filter_map(ReviewRefChoice::from_full)
             .map(|choice| {
                 let disabled_reason = containing
                     .contains(choice.full().as_str())
                     .then(|| "No commits to review".to_owned());
-                BaseCandidate {
+                ReviewBaseCandidate {
                     choice,
                     disabled_reason,
                 }
             })
             .collect();
-        let rank = |kind: RefKind| match kind {
-            RefKind::Local => 0,
-            RefKind::Remote => 1,
-            RefKind::Tag => 2,
+        let rank = |kind: ReviewRefKind| match kind {
+            ReviewRefKind::Local => 0,
+            ReviewRefKind::Remote => 1,
+            ReviewRefKind::Tag => 2,
         };
         out.sort_by(|a, b| {
             (rank(a.choice.kind), &a.choice.name).cmp(&(rank(b.choice.kind), &b.choice.name))
@@ -618,18 +631,18 @@ impl RepoSession {
     /// own copy on the remote, which adds nothing, so that one is skipped.
     pub fn default_review_base(
         &self,
-        branch: &RefChoice,
-    ) -> Result<Option<RefChoice>, GitCraftError> {
-        let mut candidates: Vec<RefChoice> = Vec::new();
-        if branch.kind == RefKind::Local {
+        branch: &ReviewRefChoice,
+    ) -> Result<Option<ReviewRefChoice>, GitCraftError> {
+        let mut candidates: Vec<ReviewRefChoice> = Vec::new();
+        if branch.kind == ReviewRefKind::Local {
             let upstream = git_cli::run(
                 &self.path,
                 &["for-each-ref", "--format=%(upstream)", &branch.full()],
             )?;
-            if let Some(choice) = RefChoice::from_full(upstream.trim()) {
+            if let Some(choice) = ReviewRefChoice::from_full(upstream.trim()) {
                 // Only a remote-tracking upstream can be the branch's own copy. A local
                 // branch that tracks another local branch, such as `team/topic`, is a base.
-                let own_copy = choice.kind == RefKind::Remote
+                let own_copy = choice.kind == ReviewRefKind::Remote
                     && choice
                         .name
                         .split_once('/')
@@ -642,7 +655,7 @@ impl RepoSession {
         if let Some(choice) = self
             .compare_default_branch()
             .as_deref()
-            .and_then(RefChoice::from_full)
+            .and_then(ReviewRefChoice::from_full)
         {
             candidates.push(choice);
         }
@@ -662,10 +675,10 @@ impl RepoSession {
     /// How big a review of `branch` against `base` would be, and whether it can be done.
     pub fn plan_review(
         &self,
-        branch: &RefChoice,
-        base: &RefChoice,
+        branch: &ReviewRefChoice,
+        base: &ReviewRefChoice,
     ) -> Result<ReviewPlan, GitCraftError> {
-        if branch.kind == RefKind::Tag {
+        if branch.kind == ReviewRefKind::Tag {
             return Err(GitCraftError::message("A tag cannot be reviewed."));
         }
         let head_oid = self.resolve_choice(branch)?;
@@ -690,11 +703,11 @@ impl RepoSession {
             additions: 0,
             deletions: 0,
             patch_bytes: 0,
-            size_level: SizeLevel::Normal,
+            size_level: ReviewSizeLevel::Normal,
             problem: None,
         };
         let Some(merge_base) = compare::merge_base(&self.path, &base_oid, &head_oid)? else {
-            plan.problem = Some(PlanProblem::UnrelatedHistory);
+            plan.problem = Some(ReviewPlanProblem::UnrelatedHistory);
             return Ok(plan);
         };
         plan.merge_base_oid = merge_base.clone();
@@ -732,11 +745,11 @@ impl RepoSession {
             .sum::<u32>()
             + unreadable.iter().map(|(_, _, d)| d).sum::<u32>();
         if plan.commit_count == 0 {
-            plan.problem = Some(PlanProblem::NoCommits);
+            plan.problem = Some(ReviewPlanProblem::NoCommits);
             return Ok(plan);
         }
         if plan.files_changed == 0 {
-            plan.problem = Some(PlanProblem::NoChanges);
+            plan.problem = Some(ReviewPlanProblem::NoChanges);
             return Ok(plan);
         }
         // Count the patch only a little past the confirmation limit. Nothing larger matters.
@@ -809,17 +822,17 @@ impl RepoSession {
         plan: &ReviewPlan,
     ) -> Result<ReviewContext, GitCraftError> {
         match plan.problem {
-            Some(PlanProblem::UnrelatedHistory) => {
+            Some(ReviewPlanProblem::UnrelatedHistory) => {
                 return Err(GitCraftError::message(
                     "The branch and the base share no history.",
                 ))
             }
-            Some(PlanProblem::NoCommits) => {
+            Some(ReviewPlanProblem::NoCommits) => {
                 return Err(GitCraftError::message(
                     "The branch has no commits beyond the base.",
                 ))
             }
-            Some(PlanProblem::NoChanges) => {
+            Some(ReviewPlanProblem::NoChanges) => {
                 return Err(GitCraftError::message(
                     "The branch's commits make no change to the base.",
                 ))
@@ -1059,26 +1072,30 @@ mod tests {
     #[test]
     fn refs_round_trip_between_short_and_full_names() {
         for (full, name, kind) in [
-            ("refs/heads/feature/x", "feature/x", RefKind::Local),
-            ("refs/remotes/origin/main", "origin/main", RefKind::Remote),
-            ("refs/tags/v1.2", "v1.2", RefKind::Tag),
+            ("refs/heads/feature/x", "feature/x", ReviewRefKind::Local),
+            (
+                "refs/remotes/origin/main",
+                "origin/main",
+                ReviewRefKind::Remote,
+            ),
+            ("refs/tags/v1.2", "v1.2", ReviewRefKind::Tag),
         ] {
-            let choice = RefChoice::from_full(full).unwrap();
+            let choice = ReviewRefChoice::from_full(full).unwrap();
             assert_eq!((choice.name.as_str(), choice.kind), (name, kind));
             assert_eq!(choice.full(), full);
         }
-        assert_eq!(RefChoice::from_full("refs/stash"), None);
-        assert_eq!(RefChoice::from_full("refs/heads/"), None);
+        assert_eq!(ReviewRefChoice::from_full("refs/stash"), None);
+        assert_eq!(ReviewRefChoice::from_full("refs/heads/"), None);
     }
 
     #[test]
     fn the_size_level_follows_the_limits() {
-        assert_eq!(size_level(40, 200 * 1024), SizeLevel::Normal);
-        assert_eq!(size_level(41, 10), SizeLevel::Large);
-        assert_eq!(size_level(1, 200 * 1024 + 1), SizeLevel::Large);
-        assert_eq!(size_level(150, 10), SizeLevel::Large);
-        assert_eq!(size_level(151, 10), SizeLevel::VeryLarge);
-        assert_eq!(size_level(1, 1024 * 1024 + 1), SizeLevel::VeryLarge);
+        assert_eq!(size_level(40, 200 * 1024), ReviewSizeLevel::Normal);
+        assert_eq!(size_level(41, 10), ReviewSizeLevel::Large);
+        assert_eq!(size_level(1, 200 * 1024 + 1), ReviewSizeLevel::Large);
+        assert_eq!(size_level(150, 10), ReviewSizeLevel::Large);
+        assert_eq!(size_level(151, 10), ReviewSizeLevel::VeryLarge);
+        assert_eq!(size_level(1, 1024 * 1024 + 1), ReviewSizeLevel::VeryLarge);
     }
 
     #[test]

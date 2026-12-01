@@ -9,7 +9,7 @@ fn review() -> Review {
         id: "r".repeat(32),
         repo_path_hint: String::new(),
         branch: "feature-x".into(),
-        branch_kind: BranchKind::Local,
+        branch_kind: ReviewBranchKind::Local,
         base_ref: "refs/heads/main".into(),
         base_oid: "b".repeat(40),
         merge_base_oid: "c".repeat(40),
@@ -27,7 +27,7 @@ fn review() -> Review {
                 effort: None,
                 depth: ReviewDepth::Standard,
             },
-            focus: FocusToggles::default(),
+            focus: ReviewFocusToggles::default(),
             context_text: "TICKET: secret plan".into(),
         },
         intent: None,
@@ -38,17 +38,23 @@ fn review() -> Review {
     }
 }
 
-fn comment(id: &str, path: &str, start: u32, end: u32, status: CommentStatus) -> Comment {
-    Comment {
+fn comment(
+    id: &str,
+    path: &str,
+    start: u32,
+    end: u32,
+    status: ReviewCommentStatus,
+) -> ReviewComment {
+    ReviewComment {
         id: id.into(),
         review_id: "r".into(),
         run_id: Some("run".into()),
-        origin: CommentOrigin::Agent,
+        origin: ReviewCommentOrigin::Agent,
         commit_oid: HEAD.into(),
         path: path.into(),
         line_start: start,
         line_end: end,
-        severity: Severity::High,
+        severity: ReviewSeverity::High,
         category: "security".into(),
         title: format!("Title {id}"),
         rationale: format!("Agent explanation {id}."),
@@ -63,26 +69,26 @@ fn comment(id: &str, path: &str, start: u32, end: u32, status: CommentStatus) ->
     }
 }
 
-fn detail(comments: Vec<Comment>) -> ReviewDetail {
+fn detail(comments: Vec<ReviewComment>) -> ReviewDetail {
     let review = review();
     ReviewDetail {
         phase: ReviewPhase::ChangesRequested,
         review,
         runs: vec![],
         comments,
-        conversation: Conversation {
-            messages: vec![Message {
+        conversation: ReviewConversation {
+            messages: vec![ReviewMessage {
                 id: "m".into(),
                 review_id: "r".into(),
-                role: MessageRole::User,
-                kind: MessageKind::Text,
+                role: ReviewMessageRole::User,
+                kind: ReviewMessageKind::Text,
                 text: "PRIVATE CONVERSATION".into(),
                 pointer: None,
-                state: MessageState::Sent,
+                state: ReviewMessageState::Sent,
                 run_id: None,
                 created_at_ms: 0,
             }],
-            ..Conversation::default()
+            ..ReviewConversation::default()
         },
         instructions: vec![],
         viewed: vec![],
@@ -112,11 +118,11 @@ fn inline_code_and_fences_are_longer_than_any_run_inside() {
 #[test]
 fn the_markdown_groups_by_file_in_order_and_includes_only_open_comments_by_default() {
     let d = detail(vec![
-        comment("b", "src/z.rs", 10, 12, CommentStatus::Open),
-        comment("a2", "src/a.rs", 30, 30, CommentStatus::Open),
-        comment("a1", "src/a.rs", 3, 4, CommentStatus::Open),
-        comment("skip", "src/a.rs", 1, 1, CommentStatus::Resolved),
-        comment("file", "src/z.rs", 0, 0, CommentStatus::Open),
+        comment("b", "src/z.rs", 10, 12, ReviewCommentStatus::Open),
+        comment("a2", "src/a.rs", 30, 30, ReviewCommentStatus::Open),
+        comment("a1", "src/a.rs", 3, 4, ReviewCommentStatus::Open),
+        comment("skip", "src/a.rs", 1, 1, ReviewCommentStatus::Resolved),
+        comment("file", "src/z.rs", 0, 0, ReviewCommentStatus::Open),
     ]);
     let md = review_as_markdown(&d, Selection::Open);
     assert!(md.starts_with(
@@ -139,9 +145,9 @@ fn the_markdown_groups_by_file_in_order_and_includes_only_open_comments_by_defau
 #[test]
 fn selecting_by_id_or_all_includes_other_statuses() {
     let d = detail(vec![
-        comment("a", "a.rs", 1, 1, CommentStatus::Resolved),
-        comment("b", "a.rs", 2, 2, CommentStatus::Open),
-        comment("c", "a.rs", 3, 3, CommentStatus::Open),
+        comment("a", "a.rs", 1, 1, ReviewCommentStatus::Resolved),
+        comment("b", "a.rs", 2, 2, ReviewCommentStatus::Open),
+        comment("c", "a.rs", 3, 3, ReviewCommentStatus::Open),
     ]);
     let ids = ["a".to_owned()];
     let one = review_as_markdown(&d, Selection::Ids(&ids));
@@ -152,7 +158,13 @@ fn selecting_by_id_or_all_includes_other_statuses() {
 
 #[test]
 fn nothing_selected_says_so_in_both_formats() {
-    let d = detail(vec![comment("a", "a.rs", 1, 1, CommentStatus::Resolved)]);
+    let d = detail(vec![comment(
+        "a",
+        "a.rs",
+        1,
+        1,
+        ReviewCommentStatus::Resolved,
+    )]);
     assert!(review_as_markdown(&d, Selection::Open).contains("_No comments selected._"));
     assert!(review_as_prompt(&d, Selection::Open).contains("There are no comments to address."));
     assert!(review_as_markdown(&d, Selection::Ids(&[])).contains("_No comments selected._"));
@@ -160,11 +172,11 @@ fn nothing_selected_says_so_in_both_formats() {
 
 #[test]
 fn a_hostile_comment_cannot_break_the_comments_after_it() {
-    let mut hostile = comment("a", "a.rs", 1, 1, CommentStatus::Open);
+    let mut hostile = comment("a", "a.rs", 1, 1, ReviewCommentStatus::Open);
     hostile.title = "Title\n# Injected heading".into();
     hostile.rationale = "Text\n```\nopen fence that is never closed\n# not a heading\n".into();
     hostile.suggested_patch = Some("+code with ``` fence\n+and `````` more".into());
-    let next = comment("b", "a.rs", 5, 5, CommentStatus::Open);
+    let next = comment("b", "a.rs", 5, 5, ReviewCommentStatus::Open);
     let md = review_as_markdown(&detail(vec![hostile, next]), Selection::Open);
     // The title is one line, so it cannot start a heading of its own.
     assert!(md.contains("### Title # Injected heading ·"));
@@ -181,7 +193,13 @@ fn a_hostile_comment_cannot_break_the_comments_after_it() {
 #[test]
 fn a_path_with_backticks_is_quoted_safely() {
     let md = review_as_markdown(
-        &detail(vec![comment("a", "we`ird.rs", 1, 1, CommentStatus::Open)]),
+        &detail(vec![comment(
+            "a",
+            "we`ird.rs",
+            1,
+            1,
+            ReviewCommentStatus::Open,
+        )]),
         Selection::Open,
     );
     assert!(md.contains("## ``we`ird.rs``"));
@@ -189,7 +207,7 @@ fn a_path_with_backticks_is_quoted_safely() {
 
 #[test]
 fn neither_export_includes_the_conversation_or_the_pasted_context() {
-    let mut c = comment("a", "a.rs", 1, 1, CommentStatus::Open);
+    let mut c = comment("a", "a.rs", 1, 1, ReviewCommentStatus::Open);
     c.suggested_patch = Some("+fix".into());
     let d = detail(vec![c]);
     for text in [
@@ -203,10 +221,10 @@ fn neither_export_includes_the_conversation_or_the_pasted_context() {
 
 #[test]
 fn the_prompt_names_the_branch_and_commit_and_numbers_the_points() {
-    let mut first = comment("a", "src/a.rs", 3, 4, CommentStatus::Open);
+    let mut first = comment("a", "src/a.rs", 3, 4, ReviewCommentStatus::Open);
     first.suggested_patch = Some("+check()\n".into());
     first.rationale = "Line one.\nLine two.".into();
-    let second = comment("b", "src/b.rs", 9, 9, CommentStatus::Open);
+    let second = comment("b", "src/b.rs", 9, 9, ReviewCommentStatus::Open);
     let prompt = review_as_prompt(&detail(vec![second, first]), Selection::Open);
     assert!(prompt.starts_with("Address the review comments below on branch `feature-x` (commit `0123456`, compared with `main`)."));
     assert!(prompt.contains(
@@ -219,7 +237,7 @@ fn the_prompt_names_the_branch_and_commit_and_numbers_the_points() {
 
 const OLD_HEAD: &str = "9999999999999999999999999999999999999999";
 
-fn earlier(mut c: Comment) -> Comment {
+fn earlier(mut c: ReviewComment) -> ReviewComment {
     c.commit_oid = OLD_HEAD.into();
     c
 }
@@ -227,9 +245,9 @@ fn earlier(mut c: Comment) -> Comment {
 #[test]
 fn every_unresolved_comment_is_exported_and_outdated_ones_say_so() {
     let d = detail(vec![
-        comment("now", "a.rs", 1, 1, CommentStatus::Open),
-        earlier(comment("old", "a.rs", 3, 3, CommentStatus::Open)),
-        comment("done", "a.rs", 5, 5, CommentStatus::Resolved),
+        comment("now", "a.rs", 1, 1, ReviewCommentStatus::Open),
+        earlier(comment("old", "a.rs", 3, 3, ReviewCommentStatus::Open)),
+        comment("done", "a.rs", 5, 5, ReviewCommentStatus::Resolved),
     ]);
     let note = "outdated, made against commit `9999999`, so its lines may have moved";
     for out in [
@@ -248,12 +266,12 @@ fn every_unresolved_comment_is_exported_and_outdated_ones_say_so() {
 
 #[test]
 fn a_comment_that_moved_is_exported_at_its_new_place() {
-    let mut moved = earlier(comment("m", "a.rs", 3, 3, CommentStatus::Open));
-    moved.checks.push(CommentCheck {
+    let mut moved = earlier(comment("m", "a.rs", 3, 3, ReviewCommentStatus::Open));
+    moved.checks.push(ReviewCommentCheck {
         run_id: "run".into(),
         head_oid: HEAD.into(),
-        report: Report::StillPresent,
-        anchor: Some(Anchor {
+        report: ReviewReport::StillPresent,
+        anchor: Some(ReviewAnchor {
             path: "b.rs".into(),
             line_start: 40,
             line_end: 41,
@@ -274,12 +292,12 @@ fn reviewed(id: &str) -> ReviewRun {
     ReviewRun {
         id: id.into(),
         review_id: "r".into(),
-        kind: RunKind::Review,
+        kind: ReviewRunKind::Review,
         supervisor_run_id: None,
         head_oid: HEAD.into(),
         base_oid: "b".repeat(40),
         merge_base_oid: "c".repeat(40),
-        state: RunOutcome::Succeeded,
+        state: ReviewRunOutcome::Succeeded,
         started_at_ms: None,
         finished_at_ms: None,
         model_used: None,
@@ -301,7 +319,7 @@ fn the_decision_and_summary_of_the_current_review_are_included() {
     d.runs = vec![reviewed("run")];
     d.review.finished = vec![FinishedReview {
         run_id: "run".into(),
-        decision: Decision::RequestChanges,
+        decision: ReviewDecision::RequestChanges,
         summary: "Please fix ``` this".into(),
         finished_at_ms: 0,
     }];
@@ -325,9 +343,9 @@ fn the_decision_and_summary_of_the_current_review_are_included() {
 
 #[test]
 fn the_prompt_quotes_explanations_and_indents_by_the_width_of_the_item_number() {
-    let comments: Vec<Comment> = (1..=12)
+    let comments: Vec<ReviewComment> = (1..=12)
         .map(|n| {
-            let mut c = comment(&format!("c{n:02}"), "a.rs", n, n, CommentStatus::Open);
+            let mut c = comment(&format!("c{n:02}"), "a.rs", n, n, ReviewCommentStatus::Open);
             c.rationale = if n == 10 {
                 "Opens a fence\n```\nand never closes it\n# not a heading".into()
             } else {
@@ -359,10 +377,10 @@ fn the_prompt_quotes_explanations_and_indents_by_the_width_of_the_item_number() 
 
 #[test]
 fn a_review_that_has_not_succeeded_does_not_make_comments_outdated() {
-    let mut d = detail(vec![comment("a", "a.rs", 3, 3, CommentStatus::Open)]);
+    let mut d = detail(vec![comment("a", "a.rs", 3, 3, ReviewCommentStatus::Open)]);
     let mut failed = reviewed("second");
     failed.head_oid = "7".repeat(40);
-    failed.state = RunOutcome::Failed;
+    failed.state = ReviewRunOutcome::Failed;
     d.runs = vec![reviewed("run"), failed];
     // The store moves the review's head to the newest run, whatever became of it.
     d.review.head_oid = "7".repeat(40);

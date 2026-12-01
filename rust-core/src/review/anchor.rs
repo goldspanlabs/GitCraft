@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use super::{
-    model::{Comment, Severity},
+    model::{ReviewComment, ReviewSeverity},
     rows::ReviewDiffRow,
 };
 
@@ -15,7 +15,7 @@ pub struct Marker {
     pub row_index: usize,
     pub comment_ids: Vec<String>,
     /// The highest severity among the comments.
-    pub severity: Severity,
+    pub severity: ReviewSeverity,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -29,6 +29,7 @@ pub struct Placement {
 }
 
 /// The row a line of `path` is shown on, if any. Deletion rows have no new-side line.
+#[cfg(test)]
 pub fn row_for_line(rows: &[ReviewDiffRow], path: &str, line: u32) -> Option<usize> {
     rows.iter()
         .position(|row| row.path.as_deref() == Some(path) && row.new_line == Some(line))
@@ -57,9 +58,13 @@ fn header_row(rows: &[ReviewDiffRow], path: &str) -> Option<usize> {
 ///
 /// A comment on a range goes on the first line of the range that the diff shows. A comment on
 /// a whole file (both lines 0) goes on the file's header row.
-pub fn place_comments(rows: &[ReviewDiffRow], comments: &[Comment], head_oid: &str) -> Placement {
+pub fn place_comments(
+    rows: &[ReviewDiffRow],
+    comments: &[ReviewComment],
+    head_oid: &str,
+) -> Placement {
     let mut placement = Placement::default();
-    let mut by_row: BTreeMap<usize, Vec<&Comment>> = BTreeMap::new();
+    let mut by_row: BTreeMap<usize, Vec<&ReviewComment>> = BTreeMap::new();
     for comment in comments {
         let Some(at) = comment.anchor_at(head_oid) else {
             placement.outdated.push(comment.id.clone());
@@ -86,7 +91,7 @@ pub fn place_comments(rows: &[ReviewDiffRow], comments: &[Comment], head_oid: &s
                 .iter()
                 .map(|c| c.severity)
                 .max()
-                .unwrap_or(Severity::Info),
+                .unwrap_or(ReviewSeverity::Info),
             comment_ids: group.iter().map(|c| c.id.clone()).collect(),
         })
         .collect();
@@ -102,12 +107,18 @@ mod tests {
     const OTHER: &str = "cccccccccccccccccccccccccccccccccccccccc";
     const PATCH: &str = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -10,2 +10,3 @@\n ctx\n+added\n ctx2\n-gone\n";
 
-    fn comment(id: &str, path: &str, start: u32, end: u32, severity: Severity) -> Comment {
-        Comment {
+    fn comment(
+        id: &str,
+        path: &str,
+        start: u32,
+        end: u32,
+        severity: ReviewSeverity,
+    ) -> ReviewComment {
+        ReviewComment {
             id: id.into(),
             review_id: "r".into(),
             run_id: None,
-            origin: CommentOrigin::Human,
+            origin: ReviewCommentOrigin::Human,
             commit_oid: HEAD.into(),
             path: path.into(),
             line_start: start,
@@ -118,7 +129,7 @@ mod tests {
             rationale: String::new(),
             suggested_patch: None,
             confidence: None,
-            status: CommentStatus::Open,
+            status: ReviewCommentStatus::Open,
             resolved_by: None,
             reopened_at_ms: None,
             checks: vec![],
@@ -130,7 +141,11 @@ mod tests {
     #[test]
     fn a_comment_goes_on_the_row_that_shows_its_line() {
         let rows = review_rows(PATCH).unwrap();
-        let placed = place_comments(&rows, &[comment("c1", "a.rs", 11, 11, Severity::Low)], HEAD);
+        let placed = place_comments(
+            &rows,
+            &[comment("c1", "a.rs", 11, 11, ReviewSeverity::Low)],
+            HEAD,
+        );
         assert_eq!(placed.markers.len(), 1);
         assert_eq!(rows[placed.markers[0].row_index].text, "+added");
         assert!(placed.outside_diff.is_empty() && placed.outdated.is_empty());
@@ -140,14 +155,14 @@ mod tests {
     fn a_range_uses_its_first_shown_line_and_several_comments_share_a_marker() {
         let rows = review_rows(PATCH).unwrap();
         let comments = [
-            comment("c1", "a.rs", 5, 12, Severity::Low), // 5 to 9 are not shown, 10 is
-            comment("c2", "a.rs", 10, 10, Severity::High),
-            comment("c3", "a.rs", 11, 12, Severity::Info),
+            comment("c1", "a.rs", 5, 12, ReviewSeverity::Low), // 5 to 9 are not shown, 10 is
+            comment("c2", "a.rs", 10, 10, ReviewSeverity::High),
+            comment("c3", "a.rs", 11, 12, ReviewSeverity::Info),
         ];
         let placed = place_comments(&rows, &comments, HEAD);
         assert_eq!(placed.markers.len(), 2);
         assert_eq!(placed.markers[0].comment_ids, vec!["c1", "c2"]);
-        assert_eq!(placed.markers[0].severity, Severity::High);
+        assert_eq!(placed.markers[0].severity, ReviewSeverity::High);
         assert_eq!(rows[placed.markers[0].row_index].text, " ctx");
         assert_eq!(placed.markers[1].comment_ids, vec!["c3"]);
     }
@@ -156,8 +171,8 @@ mod tests {
     fn a_line_outside_the_hunks_or_in_an_unlisted_file_is_outside_the_diff() {
         let rows = review_rows(PATCH).unwrap();
         let comments = [
-            comment("far", "a.rs", 400, 410, Severity::Info),
-            comment("nofile", "b.rs", 1, 1, Severity::Info),
+            comment("far", "a.rs", 400, 410, ReviewSeverity::Info),
+            comment("nofile", "b.rs", 1, 1, ReviewSeverity::Info),
         ];
         let placed = place_comments(&rows, &comments, HEAD);
         assert!(placed.markers.is_empty());
@@ -167,19 +182,27 @@ mod tests {
     #[test]
     fn a_whole_file_comment_sits_on_the_files_header() {
         let rows = review_rows(PATCH).unwrap();
-        let placed = place_comments(&rows, &[comment("f", "a.rs", 0, 0, Severity::Info)], HEAD);
+        let placed = place_comments(
+            &rows,
+            &[comment("f", "a.rs", 0, 0, ReviewSeverity::Info)],
+            HEAD,
+        );
         assert_eq!(rows[placed.markers[0].row_index].kind, "header");
         assert!(rows[placed.markers[0].row_index]
             .text
             .starts_with("diff --git"));
-        let missing = place_comments(&rows, &[comment("f", "zzz.rs", 0, 0, Severity::Info)], HEAD);
+        let missing = place_comments(
+            &rows,
+            &[comment("f", "zzz.rs", 0, 0, ReviewSeverity::Info)],
+            HEAD,
+        );
         assert_eq!(missing.outside_diff, vec!["f"]);
     }
 
     #[test]
     fn a_comment_made_at_another_head_is_not_placed() {
         let rows = review_rows(PATCH).unwrap();
-        let mut old = comment("old", "a.rs", 11, 11, Severity::Info);
+        let mut old = comment("old", "a.rs", 11, 11, ReviewSeverity::Info);
         old.commit_oid = OTHER.into();
         let placed = place_comments(&rows, &[old], HEAD);
         assert!(placed.markers.is_empty());
@@ -188,14 +211,14 @@ mod tests {
 
     #[test]
     fn a_comment_moves_with_its_latest_check_and_is_outdated_without_one() {
-        let mut c = comment("c", "a.rs", 1, 1, Severity::Low); // made at HEAD
+        let mut c = comment("c", "a.rs", 1, 1, ReviewSeverity::Low); // made at HEAD
         assert_eq!(c.anchor_at(HEAD).unwrap().line_start, 1);
         assert_eq!(c.anchor_at(OTHER), None);
-        c.checks.push(CommentCheck {
+        c.checks.push(ReviewCommentCheck {
             run_id: "r".into(),
             head_oid: OTHER.into(),
-            report: Report::StillPresent,
-            anchor: Some(Anchor {
+            report: ReviewReport::StillPresent,
+            anchor: Some(ReviewAnchor {
                 path: "a.rs".into(),
                 line_start: 5,
                 line_end: 5,
@@ -203,24 +226,24 @@ mod tests {
             reason: String::new(),
         });
         assert_eq!(c.anchor_at(OTHER).unwrap().line_start, 5);
-        c.checks[0].report = Report::Unknown;
+        c.checks[0].report = ReviewReport::Unknown;
         assert_eq!(c.anchor_at(OTHER), None);
         // Fixed and resolved: the collapsed card keeps its old place.
-        c.checks[0].report = Report::Fixed;
-        c.status = CommentStatus::Resolved;
+        c.checks[0].report = ReviewReport::Fixed;
+        c.status = ReviewCommentStatus::Resolved;
         assert_eq!(c.anchor_at(OTHER).unwrap().line_start, 1);
     }
 
     #[test]
     fn a_moved_comment_is_marked_on_its_new_row() {
         let rows = review_rows(PATCH).unwrap();
-        let mut moved = comment("m", "a.rs", 400, 400, Severity::Info);
+        let mut moved = comment("m", "a.rs", 400, 400, ReviewSeverity::Info);
         moved.commit_oid = OTHER.into();
-        moved.checks.push(CommentCheck {
+        moved.checks.push(ReviewCommentCheck {
             run_id: "r".into(),
             head_oid: HEAD.into(),
-            report: Report::StillPresent,
-            anchor: Some(Anchor {
+            report: ReviewReport::StillPresent,
+            anchor: Some(ReviewAnchor {
                 path: "a.rs".into(),
                 line_start: 11,
                 line_end: 11,
@@ -244,8 +267,8 @@ mod tests {
     fn a_huge_line_range_is_placed_in_one_pass() {
         let rows = review_rows(PATCH).unwrap();
         let started = std::time::Instant::now();
-        let huge = comment("big", "a.rs", 1, u32::MAX, Severity::Info);
-        let far = comment("far", "a.rs", 500_000, u32::MAX, Severity::Info);
+        let huge = comment("big", "a.rs", 1, u32::MAX, ReviewSeverity::Info);
+        let far = comment("far", "a.rs", 500_000, u32::MAX, ReviewSeverity::Info);
         let placed = place_comments(&rows, &[huge, far], HEAD);
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         assert_eq!(placed.markers.len(), 1);

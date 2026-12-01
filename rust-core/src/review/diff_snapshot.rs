@@ -43,31 +43,55 @@ impl RepoSession {
             ],
         )?;
         let (changed, unreadable) = parse_numstat(&numstat);
-        let mut candidates: Vec<&StagedFile> = changed
-            .iter()
-            .filter(|file| exclusion_reason(file).is_none())
-            .collect();
+        let mut reasons: HashMap<&str, String> = HashMap::new();
+        let mut candidates: Vec<&StagedFile> = Vec::new();
+        for file in &changed {
+            match exclusion_reason(file) {
+                Some(reason) => {
+                    reasons.insert(&file.path, reason.to_owned());
+                }
+                None => candidates.push(file),
+            }
+        }
         let source = DiffSource::Range { from, to };
         let names: Vec<&str> = candidates.iter().map(|f| f.path.as_str()).collect();
         let generated = generated_by_attribute(&self.path, &source, &names);
-        candidates.retain(|file| !generated.contains(&file.path));
+        candidates.retain(|file| {
+            let made = generated.contains(&file.path);
+            if made {
+                reasons.insert(&file.path, "marked as generated".to_owned());
+            }
+            !made
+        });
+        // Each entry reads "path (reason)".
+        let mut left_out = Vec::new();
         let (patch, _) = self.fill_patch_budget(
             &source,
             &candidates,
             MAX_TOTAL_BYTES,
             Some(MAX_FILE_BYTES),
-            &mut Vec::new(),
+            &mut left_out,
         )?;
+        for file in &candidates {
+            let reason = left_out.iter().find_map(|entry| {
+                entry
+                    .strip_prefix(file.path.as_str())?
+                    .strip_prefix(" (")?
+                    .strip_suffix(')')
+            });
+            if let Some(reason) = reason {
+                reasons.insert(&file.path, reason.to_owned());
+            }
+        }
 
         // Indexed by path once, since a diff can have many thousands of files.
-        let sections = split_sections(&patch);
-        let kept: HashMap<String, usize> = sections
-            .iter()
-            .filter_map(|section| {
-                let path = section.lines().next().and_then(path_from_diff_line)?;
-                Some((path, section.len()))
-            })
-            .collect();
+        // A file can have two sections, as when it becomes a link.
+        let mut kept: HashMap<String, usize> = HashMap::new();
+        for section in split_sections(&patch) {
+            if let Some(path) = section.lines().next().and_then(path_from_diff_line) {
+                *kept.entry(path).or_default() += section.len();
+            }
+        }
         let mut files: Vec<SnapshotFile> = changed
             .iter()
             .map(|file| {
@@ -77,6 +101,12 @@ impl RepoSession {
                     additions: file.added,
                     deletions: file.deleted,
                     stored: section.is_some(),
+                    not_stored_reason: section.is_none().then(|| {
+                        reasons
+                            .get(file.path.as_str())
+                            .cloned()
+                            .unwrap_or_else(|| "could not be matched in the diff".to_owned())
+                    }),
                     patch_bytes: section.map_or(0, |&bytes| bytes as u64),
                 }
             })
@@ -89,6 +119,7 @@ impl RepoSession {
                     additions,
                     deletions,
                     stored: false,
+                    not_stored_reason: Some("name is not readable text".to_owned()),
                     patch_bytes: 0,
                 }),
         );

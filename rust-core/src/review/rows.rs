@@ -4,6 +4,7 @@
 //! The existing diff table only has file names on header rows. A comment needs a path and a
 //! new-side line for every row, so the core works that out once and Swift does not scan back.
 
+#[cfg(test)]
 use std::collections::{BTreeSet, HashMap};
 
 use crate::{diff, DiffRow, GitCraftError, StyleSpan};
@@ -44,6 +45,7 @@ pub fn review_rows(patch: &str) -> Result<Vec<ReviewDiffRow>, GitCraftError> {
 }
 
 /// Only the rows of one file.
+#[cfg(test)]
 pub fn rows_for_path(rows: &[ReviewDiffRow], path: &str) -> Vec<ReviewDiffRow> {
     rows.iter()
         .filter(|row| row.path.as_deref() == Some(path))
@@ -52,6 +54,7 @@ pub fn rows_for_path(rows: &[ReviewDiffRow], path: &str) -> Vec<ReviewDiffRow> {
 }
 
 /// The new-side lines each file shows in the diff (added and unchanged lines in its hunks).
+#[cfg(test)]
 pub fn lines_in_diff(rows: &[ReviewDiffRow]) -> HashMap<String, BTreeSet<u32>> {
     let mut map: HashMap<String, BTreeSet<u32>> = HashMap::new();
     for row in rows {
@@ -63,6 +66,7 @@ pub fn lines_in_diff(rows: &[ReviewDiffRow]) -> HashMap<String, BTreeSet<u32>> {
 }
 
 /// The files a diff touches, in order, without repeats.
+#[cfg(test)]
 pub fn files_in_diff(rows: &[ReviewDiffRow]) -> Vec<String> {
     let mut seen = Vec::new();
     for row in rows {

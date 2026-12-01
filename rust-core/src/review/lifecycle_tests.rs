@@ -1,84 +1,16 @@
-use std::{
-    fs,
-    os::unix::io::AsRawFd,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::{fs, os::unix::io::AsRawFd, path::Path};
 
 use super::*;
+use crate::review::test_support::*;
 use crate::{
-    agents::{AgentAdapter, AgentTaskKind, EnvVar, RunSnapshot, RunState},
+    agents::{AgentAdapter, AgentTaskKind, RunState},
     review::{
-        context::RefKind, parse::parse_follow_up_result, worktree_run::TamperCheck, Comment,
-        CommentOrigin, CommentPatch, CommentStatus, FocusToggles, Message, MessageKind,
-        MessageRole, MessageState, Pointer, ProposalState, ReviewAgent, ReviewCounts, ReviewDepth,
-        RunKind, RunOutcome, Severity,
+        parse::parse_follow_up_result, worktree_run::ReviewTamperCheck, ReviewComment,
+        ReviewCommentOrigin, ReviewCommentPatch, ReviewCommentStatus, ReviewCounts, ReviewMessage,
+        ReviewMessageKind, ReviewMessageRole, ReviewMessageState, ReviewPointer,
+        ReviewProposalState, ReviewRunKind, ReviewRunOutcome, ReviewSeverity,
     },
 };
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@gitcraft.local")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@gitcraft.local")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}");
-    String::from_utf8_lossy(&out.stdout).trim().to_owned()
-}
-
-/// `main`, and a `topic` branch that adds a small file, a secret, and a very large file.
-fn fixture() -> (tempfile::TempDir, RepoSession) {
-    let repo = tempfile::tempdir().unwrap();
-    let root = repo.path();
-    git(root, &["init", "-q", "-b", "main"]);
-    git(root, &["config", "user.name", "Tester"]);
-    git(root, &["config", "user.email", "tester@gitcraft.local"]);
-    fs::write(root.join("a.txt"), "alpha\n").unwrap();
-    git(root, &["add", "-A"]);
-    git(root, &["commit", "-qm", "initial"]);
-    git(root, &["switch", "-qc", "topic"]);
-    fs::write(root.join("b.txt"), "bravo\n").unwrap();
-    fs::write(root.join(".env"), "TOKEN=abc\n").unwrap();
-    fs::write(root.join("big.txt"), "a line of text\n".repeat(14_000)).unwrap();
-    git(root, &["add", "-A", "-f"]);
-    git(root, &["commit", "-qm", "topic"]);
-    git(root, &["switch", "-q", "main"]);
-    let session = RepoSession::new(root.to_string_lossy().into_owned()).unwrap();
-    (repo, session)
-}
-
-fn local(name: &str) -> RefChoice {
-    RefChoice {
-        name: name.into(),
-        kind: RefKind::Local,
-    }
-}
-
-fn topic() -> RefChoice {
-    local("topic")
-}
-
-fn main_ref() -> RefChoice {
-    local("main")
-}
-
-fn settings() -> ReviewSettings {
-    ReviewSettings {
-        agent: ReviewAgent {
-            adapter: "claude_code".into(),
-            profile_id: None,
-            model: None,
-            effort: None,
-            depth: ReviewDepth::Standard,
-        },
-        focus: FocusToggles::default(),
-        context_text: String::new(),
-    }
-}
 
 // ----- creating a review -----
 
@@ -121,22 +53,6 @@ fn a_branch_with_nothing_to_review_creates_nothing() {
 
 // ----- preparing a run -----
 
-fn options() -> ReviewRunOptions {
-    ReviewRunOptions {
-        adapter: AgentAdapter::ClaudeCode,
-        binary_path: Some("/bin/sh".into()),
-        binary_version: None,
-        depth: ReviewDepth::Standard,
-        model: None,
-        effort: None,
-        profile_env: vec![],
-        secret_env: vec![EnvVar {
-            name: "TOKEN".into(),
-            value: "sk-test-secret".into(),
-        }],
-    }
-}
-
 /// The text of every file under `dir` that is not compressed.
 fn dir_text(dir: &Path) -> String {
     let mut out = String::new();
@@ -151,27 +67,6 @@ fn dir_text(dir: &Path) -> String {
     out
 }
 
-fn reviewed_fixture() -> (tempfile::TempDir, RepoSession, Review) {
-    let (repo, session) = fixture();
-    let review = session
-        .create_review(topic(), main_ref(), settings())
-        .unwrap();
-    (repo, session, review)
-}
-
-fn work_dir(prepared: &PreparedReviewRun) -> PathBuf {
-    PathBuf::from(prepared.request.work_dir.clone().unwrap())
-}
-
-/// Adds a commit to `topic` and returns to `main`.
-fn move_topic(root: &Path) {
-    git(root, &["switch", "-q", "topic"]);
-    fs::write(root.join("c.txt"), "charlie\n").unwrap();
-    git(root, &["add", "c.txt"]);
-    git(root, &["commit", "-qm", "more"]);
-    git(root, &["switch", "-q", "main"]);
-}
-
 #[test]
 fn preparing_records_the_run_and_points_the_request_at_a_worktree() {
     let (repo, session, review) = reviewed_fixture();
@@ -183,7 +78,7 @@ fn preparing_records_the_run_and_points_the_request_at_a_worktree() {
     assert!(!prepared.request.stdin_text.contains("TOKEN=abc"));
     let detail = session.review_store().read_review(&review.id).unwrap();
     assert_eq!(detail.runs[0].id, prepared.run_id);
-    assert_eq!(detail.runs[0].state, RunOutcome::Running);
+    assert_eq!(detail.runs[0].state, ReviewRunOutcome::Running);
     assert!(detail.runs[0].owner.is_some() && detail.runs[0].started_at_ms.is_some());
     assert_eq!(git(repo.path(), &["for-each-ref"]), before);
     assert_eq!(git(repo.path(), &["status", "--porcelain"]), "");
@@ -193,7 +88,7 @@ fn preparing_records_the_run_and_points_the_request_at_a_worktree() {
     assert!(work.exists());
     assert_eq!(
         session.open_review(&review.id).unwrap().runs[0].state,
-        RunOutcome::Running
+        ReviewRunOutcome::Running
     );
     assert!(session.abandoned_review_worktrees().unwrap().is_empty());
 }
@@ -232,7 +127,7 @@ fn a_failed_preparation_leaves_nothing_running() {
     bad.binary_version = Some("codex-cli 0.100.0".into()); // refused by the request builder
     assert!(session.prepare_review_run(&review.id, bad).is_err());
     let runs = session.review_store().read_review(&review.id).unwrap().runs;
-    assert_eq!(runs[0].state, RunOutcome::Failed);
+    assert_eq!(runs[0].state, ReviewRunOutcome::Failed);
     assert!(runs[0].error.as_deref().unwrap().contains("0.171.0"));
     assert!(session.leftover_review_worktrees(&[]).unwrap().is_empty());
     session.prepare_review_run(&review.id, options()).unwrap();
@@ -249,7 +144,7 @@ fn discarding_a_run_removes_its_worktree() {
     let run = session.review_store().read_review(&review.id).unwrap().runs[0].clone();
     assert_eq!(
         (run.kind, run.state),
-        (RunKind::Review, RunOutcome::Cancelled)
+        (ReviewRunKind::Review, ReviewRunOutcome::Cancelled)
     );
     // Again changes nothing.
     session
@@ -289,7 +184,7 @@ fn a_worktree_of_a_live_owner_is_not_left_over() {
         .record_run(
             &review.id,
             new_run(
-                RunKind::Review,
+                ReviewRunKind::Review,
                 (&review.head_oid, &review.base_oid, &review.merge_base_oid),
                 other.clone(),
             ),
@@ -301,58 +196,25 @@ fn a_worktree_of_a_live_owner_is_not_left_over() {
     assert!(session.abandoned_review_worktrees().unwrap().is_empty());
     assert_eq!(
         session.open_review(&review.id).unwrap().runs[0].state,
-        RunOutcome::Running
+        ReviewRunOutcome::Running
     );
-    drop(held);
-    assert_eq!(session.abandoned_review_worktrees().unwrap(), [run.id]);
+    release(held);
+    let left = session.abandoned_review_worktrees().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].run_id, run.id);
+    assert_eq!(left[0].review_id.as_deref(), Some(review.id.as_str()));
+    assert_eq!(left[0].branch.as_deref(), Some("topic"));
+    assert!(left[0]
+        .path
+        .ends_with(&format!("gitcraft/worktrees/{}", run.id)));
+    assert!(left[0].modified_at_ms.is_some_and(|at| at > 0));
     assert_eq!(
         session.open_review(&review.id).unwrap().runs[0].state,
-        RunOutcome::Failed
+        ReviewRunOutcome::Failed
     );
 }
 
 // ----- finishing a run -----
-
-const ANSWER: &str = r#"{"summary":"One point.","intent":{"text":"t","source":"inferred"},"suggested_verdict":"comment","findings":[{"path":"b.txt","line_start":1,"line_end":1,"severity":"low","category":"style","title":"Check this","rationale":"Because.","suggested_patch":null,"confidence":0.5}],"prior":[]}"#;
-
-fn done(state: RunState, text: &str) -> RunSnapshot {
-    RunSnapshot {
-        run_id: "supervisor-1".into(),
-        adapter: AgentAdapter::ClaudeCode,
-        task: AgentTaskKind::Review,
-        state,
-        queue_position: None,
-        started_at_ms: Some(1),
-        finished_at_ms: Some(2),
-        model_used: Some("claude-test".into()),
-        input_tokens: Some(10),
-        output_tokens: Some(20),
-        result_text: (state == RunState::Succeeded).then(|| text.to_owned()),
-        error: (state != RunState::Succeeded).then(|| "It stopped.".to_owned()),
-        stderr_tail: None,
-    }
-}
-
-fn prepared() -> (tempfile::TempDir, RepoSession, Review, PreparedReviewRun) {
-    let (repo, session, review) = reviewed_fixture();
-    let run = session.prepare_review_run(&review.id, options()).unwrap();
-    (repo, session, review, run)
-}
-
-fn finish(
-    session: &RepoSession,
-    review: &Review,
-    run: &PreparedReviewRun,
-    snapshot: RunSnapshot,
-) -> ReviewRunResult {
-    session
-        .finish_review_run(&review.id, &run.run_id, snapshot)
-        .unwrap()
-}
-
-fn read(session: &RepoSession, review: &Review) -> ReviewDetail {
-    session.review_store().read_review(&review.id).unwrap()
-}
 
 #[test]
 fn a_good_answer_is_saved_and_the_worktree_removed() {
@@ -398,7 +260,7 @@ fn a_second_review_reports_on_the_comments_it_was_sent() {
     );
     assert_eq!(
         read(&session, &review).comments[0].status,
-        CommentStatus::Resolved
+        ReviewCommentStatus::Resolved
     );
 }
 
@@ -416,7 +278,7 @@ fn an_unreadable_answer_fails_the_run_and_keeps_open_comments_in_place() {
     let ReviewRunResult::Failed { run: failed } = result else {
         panic!("{result:?}")
     };
-    assert_eq!(failed.state, RunOutcome::Failed);
+    assert_eq!(failed.state, ReviewRunOutcome::Failed);
     assert_eq!(failed.raw_output.as_deref(), Some("sorry, no"));
     assert_eq!(
         failed.error.as_deref(),
@@ -424,7 +286,7 @@ fn an_unreadable_answer_fails_the_run_and_keeps_open_comments_in_place() {
     );
     let comment = &read(&session, &review).comments[0];
     assert!(comment.checks.is_empty());
-    assert_eq!(comment.status, CommentStatus::Open);
+    assert_eq!(comment.status, ReviewCommentStatus::Open);
     assert!(!work_dir(&second).exists());
 }
 
@@ -440,8 +302,8 @@ fn a_changed_worktree_stores_nothing() {
     else {
         panic!("{result:?}")
     };
-    assert!(failures.iter().any(|f| f.check == TamperCheck::Files));
-    assert_eq!(tampered.state, RunOutcome::Tampered);
+    assert!(failures.iter().any(|f| f.check == ReviewTamperCheck::Files));
+    assert_eq!(tampered.state, ReviewRunOutcome::Tampered);
     assert!(tampered.error.is_some());
     assert!(read(&session, &review).comments.is_empty());
     assert!(!work_dir(&run).exists());
@@ -461,9 +323,9 @@ fn an_active_snapshot_is_refused_and_the_run_kept() {
 #[test]
 fn a_run_that_did_not_succeed_is_recorded() {
     for (state, outcome) in [
-        (RunState::Cancelled, RunOutcome::Cancelled),
-        (RunState::TimedOut, RunOutcome::TimedOut),
-        (RunState::Failed, RunOutcome::Failed),
+        (RunState::Cancelled, ReviewRunOutcome::Cancelled),
+        (RunState::TimedOut, ReviewRunOutcome::TimedOut),
+        (RunState::Failed, ReviewRunOutcome::Failed),
     ] {
         let (_repo, session, review, run) = prepared();
         let result = finish(&session, &review, &run, done(state, ""));
@@ -521,19 +383,19 @@ fn with_question() -> (tempfile::TempDir, RepoSession, Review, String, String) {
         .review_store()
         .append_message(
             &review.id,
-            Message {
+            ReviewMessage {
                 id: String::new(),
                 review_id: String::new(),
-                role: MessageRole::User,
-                kind: MessageKind::Text,
+                role: ReviewMessageRole::User,
+                kind: ReviewMessageKind::Text,
                 text: "Why does this matter?".into(),
-                pointer: Some(Pointer {
+                pointer: Some(ReviewPointer {
                     comment_id: Some(comment.clone()),
                     path: None,
                     line_start: None,
                     line_end: None,
                 }),
-                state: MessageState::Queued,
+                state: ReviewMessageState::Queued,
                 run_id: None,
                 created_at_ms: 0,
             },
@@ -578,11 +440,15 @@ fn a_follow_up_replies_in_the_thread_and_changes_no_comment() {
         thread,
         [
             (
-                MessageRole::User,
+                ReviewMessageRole::User,
                 "Why does this matter?",
-                MessageState::Delivered
+                ReviewMessageState::Delivered
             ),
-            (MessageRole::Agent, "Because.", MessageState::Sent),
+            (
+                ReviewMessageRole::Agent,
+                "Because.",
+                ReviewMessageState::Sent
+            ),
         ]
     );
     let answer = &after.conversation.messages[1];
@@ -594,7 +460,7 @@ fn a_follow_up_replies_in_the_thread_and_changes_no_comment() {
     assert_eq!(after.conversation.proposals.len(), 1);
     assert_eq!(
         after.conversation.proposals[0].state,
-        ProposalState::Pending
+        ReviewProposalState::Pending
     );
     assert_eq!(after.comments, before.comments);
     assert_eq!(after.review.head_oid, before.review.head_oid);
@@ -622,7 +488,7 @@ fn applying_a_follow_up_twice_adds_one_reply() {
     let store = session.review_store();
     let mut record = read(&session, &review).runs[1].clone();
     assert_eq!(record.id, run.run_id);
-    record.state = RunOutcome::Succeeded;
+    record.state = ReviewRunOutcome::Succeeded;
     let asked = read(&session, &review).comments[0].clone();
     let parsed = parse_follow_up_result(&reply(&comment), &asked);
     let first = store
@@ -662,7 +528,10 @@ fn a_saved_reply_is_not_lost_when_gitcraft_quits_before_recording_the_run() {
         store.fail_abandoned_runs(&review.id, &|_| false).unwrap(),
         0
     );
-    assert_eq!(read(&session, &review).runs[1].state, RunOutcome::Succeeded);
+    assert_eq!(
+        read(&session, &review).runs[1].state,
+        ReviewRunOutcome::Succeeded
+    );
 }
 
 #[test]
@@ -678,7 +547,7 @@ fn an_empty_reply_fails_the_run() {
     );
     let conversation = read(&session, &review).conversation;
     assert_eq!(conversation.messages.len(), 1);
-    assert_eq!(conversation.messages[0].state, MessageState::Queued);
+    assert_eq!(conversation.messages[0].state, ReviewMessageState::Queued);
 }
 
 #[test]
@@ -688,22 +557,22 @@ fn a_follow_up_needs_a_finished_review() {
     let comment = store
         .add_comment(
             &review.id,
-            Comment {
+            ReviewComment {
                 id: String::new(),
                 review_id: String::new(),
                 run_id: None,
-                origin: CommentOrigin::Human,
+                origin: ReviewCommentOrigin::Human,
                 commit_oid: review.head_oid.clone(),
                 path: "b.txt".into(),
                 line_start: 1,
                 line_end: 1,
-                severity: Severity::Info,
+                severity: ReviewSeverity::Info,
                 category: "note".into(),
                 title: "Mine".into(),
                 rationale: String::new(),
                 suggested_patch: None,
                 confidence: None,
-                status: CommentStatus::Open,
+                status: ReviewCommentStatus::Open,
                 resolved_by: None,
                 reopened_at_ms: None,
                 checks: vec![],
@@ -715,19 +584,19 @@ fn a_follow_up_needs_a_finished_review() {
     let message = store
         .append_message(
             &review.id,
-            Message {
+            ReviewMessage {
                 id: String::new(),
                 review_id: String::new(),
-                role: MessageRole::User,
-                kind: MessageKind::Text,
+                role: ReviewMessageRole::User,
+                kind: ReviewMessageKind::Text,
                 text: "?".into(),
-                pointer: Some(Pointer {
+                pointer: Some(ReviewPointer {
                     comment_id: Some(comment.id),
                     path: None,
                     line_start: None,
                     line_end: None,
                 }),
-                state: MessageState::Sent,
+                state: ReviewMessageState::Sent,
                 run_id: None,
                 created_at_ms: 0,
             },
@@ -755,7 +624,7 @@ fn another_gitcrafts_run_cannot_be_discarded_while_it_runs() {
         .record_run(
             &review.id,
             new_run(
-                RunKind::Review,
+                ReviewRunKind::Review,
                 (&review.head_oid, &review.base_oid, &review.merge_base_oid),
                 other.clone(),
             ),
@@ -766,12 +635,18 @@ fn another_gitcrafts_run_cannot_be_discarded_while_it_runs() {
         .unwrap();
     assert!(session.discard_review_run(&review.id, &run.id).is_err());
     assert!(tree.path().exists());
-    assert_eq!(read(&session, &review).runs[0].state, RunOutcome::Running);
+    assert_eq!(
+        read(&session, &review).runs[0].state,
+        ReviewRunOutcome::Running
+    );
     // Once that GitCraft is gone, the run can be cleared away.
-    drop(held);
+    release(held);
     session.discard_review_run(&review.id, &run.id).unwrap();
     assert!(!tree.path().exists());
-    assert_eq!(read(&session, &review).runs[0].state, RunOutcome::Cancelled);
+    assert_eq!(
+        read(&session, &review).runs[0].state,
+        ReviewRunOutcome::Cancelled
+    );
 }
 
 #[test]
@@ -783,7 +658,10 @@ fn a_run_being_finished_cannot_be_discarded() {
         .unwrap();
     assert!(session.discard_review_run(&review.id, &run.run_id).is_err());
     assert!(work_dir(&run).exists());
-    assert_eq!(read(&session, &review).runs[0].state, RunOutcome::Running);
+    assert_eq!(
+        read(&session, &review).runs[0].state,
+        ReviewRunOutcome::Running
+    );
     pending_runs().insert((session.common_dir(), run.run_id.clone()), taken);
     session.discard_review_run(&review.id, &run.run_id).unwrap();
 }
@@ -798,7 +676,10 @@ fn a_run_is_cancelled_even_if_its_worktree_cannot_be_removed() {
     let result = session.discard_review_run(&review.id, &run.run_id);
     mode(0o700);
     result.unwrap();
-    assert_eq!(read(&session, &review).runs[0].state, RunOutcome::Cancelled);
+    assert_eq!(
+        read(&session, &review).runs[0].state,
+        ReviewRunOutcome::Cancelled
+    );
     session.prepare_review_run(&review.id, options()).unwrap();
 }
 
@@ -866,9 +747,9 @@ fn a_repeat_is_matched_against_the_comment_as_it_was_sent() {
     let mine = store
         .add_comment(
             &review.id,
-            Comment {
+            ReviewComment {
                 run_id: None,
-                origin: CommentOrigin::Human,
+                origin: ReviewCommentOrigin::Human,
                 title: "Old title".into(),
                 ..first
             },
@@ -880,7 +761,7 @@ fn a_repeat_is_matched_against_the_comment_as_it_was_sent() {
         .update_comment(
             &review.id,
             &mine.id,
-            CommentPatch {
+            ReviewCommentPatch {
                 title: Some("New title".into()),
                 ..Default::default()
             },
@@ -910,7 +791,7 @@ fn discarding_a_follow_up_whose_reply_was_saved_keeps_it() {
     let before = fs::read(&path).unwrap();
     let store = session.review_store();
     let mut record = read(&session, &review).runs[1].clone();
-    record.state = RunOutcome::Succeeded;
+    record.state = ReviewRunOutcome::Succeeded;
     let asked = read(&session, &review).comments[0].clone();
     store
         .apply_follow_up(
@@ -922,7 +803,10 @@ fn discarding_a_follow_up_whose_reply_was_saved_keeps_it() {
         .unwrap();
     fs::write(&path, before).unwrap(); // the run's record was never saved
     session.discard_review_run(&review.id, &run.run_id).unwrap();
-    assert_eq!(read(&session, &review).runs[1].state, RunOutcome::Succeeded);
+    assert_eq!(
+        read(&session, &review).runs[1].state,
+        ReviewRunOutcome::Succeeded
+    );
     assert!(!work_dir(&run).exists());
 }
 
@@ -959,7 +843,7 @@ fn a_review_that_cannot_be_opened_does_not_expose_a_live_worktree() {
         .record_run(
             &review.id,
             new_run(
-                RunKind::Review,
+                ReviewRunKind::Review,
                 (&review.head_oid, &review.base_oid, &review.merge_base_oid),
                 other.clone(),
             ),
@@ -996,7 +880,7 @@ fn retrying_a_finish_never_overwrites_a_saved_reply() {
     let before = fs::read(&path).unwrap();
     let store = session.review_store();
     let mut record = read(&session, &review).runs[1].clone();
-    record.state = RunOutcome::Succeeded;
+    record.state = ReviewRunOutcome::Succeeded;
     let asked = read(&session, &review).comments[0].clone();
     store
         .apply_follow_up(
@@ -1014,6 +898,9 @@ fn retrying_a_finish_never_overwrites_a_saved_reply() {
         matches!(result, ReviewRunResult::Saved { .. }),
         "{result:?}"
     );
-    assert_eq!(read(&session, &review).runs[1].state, RunOutcome::Succeeded);
+    assert_eq!(
+        read(&session, &review).runs[1].state,
+        ReviewRunOutcome::Succeeded
+    );
     assert!(!work_dir(&run).exists());
 }

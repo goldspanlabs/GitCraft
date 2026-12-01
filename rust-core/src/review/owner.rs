@@ -65,9 +65,15 @@ pub fn is_alive(root: &Path, id: &str) -> bool {
     }
     match File::open(root.join("owners").join(id)) {
         Ok(file) => {
-            // The lock is dropped again with `file` if it can be taken.
             // SAFETY: the descriptor is open for as long as `file` is.
-            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 }
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                return true;
+            }
+            // Released at once. Closing the file is not enough: a program being started at
+            // this moment holds a copy of it, and the lock would stay until it was running.
+            // SAFETY: as above.
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+            false
         }
         Err(err) => err.kind() != std::io::ErrorKind::NotFound,
     }
@@ -90,5 +96,33 @@ mod tests {
         assert!(!is_alive(root.path(), &gone));
         std::fs::write(root.path().join("LOCK"), "").unwrap();
         assert!(!is_alive(root.path(), "../LOCK"));
+    }
+
+    /// A program being started holds a copy of every open file until it replaces itself, so
+    /// closing a file does not always drop its lock at once.
+    #[test]
+    fn a_probe_leaves_no_lock_behind_while_programs_are_starting() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let root = tempfile::tempdir().unwrap();
+        let gone = "0".repeat(32);
+        std::fs::create_dir_all(root.path().join("owners")).unwrap();
+        std::fs::write(root.path().join("owners").join(&gone), "").unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let starters: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = std::process::Command::new("/usr/bin/true").status();
+                    }
+                })
+            })
+            .collect();
+        let fooled = (0..20_000).filter(|_| is_alive(root.path(), &gone)).count();
+        stop.store(true, Ordering::Relaxed);
+        for starter in starters {
+            starter.join().unwrap();
+        }
+        assert_eq!(fooled, 0);
     }
 }

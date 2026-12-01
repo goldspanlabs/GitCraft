@@ -8,14 +8,15 @@ use std::{
 };
 
 use super::{
-    context::{ContextRequest, PlanProblem, RefChoice, RefKind, ReviewPlan},
-    latest_review, owner,
+    context::{ContextRequest, ReviewPlan, ReviewPlanProblem, ReviewRefChoice, ReviewRefKind},
+    derive_phase, latest_review, owner,
     parse::{parse_follow_up_result, parse_review_result, raw_excerpt, ReviewedFiles},
     prompt::{build_follow_up_prompt, build_review_prompt},
     store::now_ms,
-    worktree_run::{ReviewWorktree, TamperFailure},
-    BranchKind, Comment, Message, MessageRole, MessageState, NewReview, Review, ReviewDetail,
-    ReviewRun, ReviewSettings, ReviewStore, RunKind, RunOutcome,
+    worktree_run::{ReviewTamperFailure, ReviewWorktree},
+    NewReview, Review, ReviewBranchKind, ReviewComment, ReviewDetail, ReviewMessage,
+    ReviewMessageRole, ReviewMessageState, ReviewRun, ReviewRunKind, ReviewRunOutcome,
+    ReviewSettings, ReviewStore,
 };
 use crate::{
     agents::{
@@ -45,14 +46,14 @@ pub enum ReviewRunResult {
     /// that failed are listed when the run is first finished.
     Tampered {
         run: ReviewRun,
-        failures: Vec<TamperFailure>,
+        failures: Vec<ReviewTamperFailure>,
     },
 }
 
 fn result_of(run: ReviewRun) -> ReviewRunResult {
     match run.state {
-        RunOutcome::Succeeded => ReviewRunResult::Saved { run },
-        RunOutcome::Tampered => ReviewRunResult::Tampered {
+        ReviewRunOutcome::Succeeded => ReviewRunResult::Saved { run },
+        ReviewRunOutcome::Tampered => ReviewRunResult::Tampered {
             run,
             failures: Vec::new(),
         },
@@ -60,12 +61,25 @@ fn result_of(run: ReviewRun) -> ReviewRunResult {
     }
 }
 
+/// A review worktree that no running GitCraft is using.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewLeftoverWorktree {
+    pub run_id: String,
+    /// The folder, which may already be gone while Git still lists it.
+    pub path: String,
+    /// The review and branch it was made for, when a run on record says.
+    pub review_id: Option<String>,
+    pub branch: Option<String>,
+    /// When the folder itself last changed.
+    pub modified_at_ms: Option<u64>,
+}
+
 /// What is held between preparing a run and finishing it.
 struct Pending {
     review_id: String,
     tree: ReviewWorktree,
     /// The comments the agent was asked about, as they were sent to it.
-    sent: Vec<Comment>,
+    sent: Vec<ReviewComment>,
     /// The files its findings may name.
     files: ReviewedFiles,
     context_given: bool,
@@ -88,7 +102,11 @@ fn pending_runs() -> MutexGuard<'static, PendingRuns> {
 
 /// A running run's record, before the store gives it an id. `commits` are the head, base, and
 /// merge base.
-fn new_run(kind: RunKind, commits: (&str, &str, &str), owner: String) -> ReviewRun {
+pub(super) fn new_run(
+    kind: ReviewRunKind,
+    commits: (&str, &str, &str),
+    owner: String,
+) -> ReviewRun {
     ReviewRun {
         id: String::new(),
         review_id: String::new(),
@@ -97,7 +115,7 @@ fn new_run(kind: RunKind, commits: (&str, &str, &str), owner: String) -> ReviewR
         head_oid: commits.0.to_owned(),
         base_oid: commits.1.to_owned(),
         merge_base_oid: commits.2.to_owned(),
-        state: RunOutcome::Running,
+        state: ReviewRunOutcome::Running,
         started_at_ms: Some(now_ms()),
         finished_at_ms: None,
         model_used: None,
@@ -114,16 +132,16 @@ fn new_run(kind: RunKind, commits: (&str, &str, &str), owner: String) -> ReviewR
 }
 
 /// The branch and base of a review, as the context builder takes them.
-fn context_request(detail: &ReviewDetail) -> Result<ContextRequest, GitCraftError> {
+pub(super) fn context_request(detail: &ReviewDetail) -> Result<ContextRequest, GitCraftError> {
     let review = &detail.review;
-    let base = RefChoice::from_full(&review.base_ref)
+    let base = ReviewRefChoice::from_full(&review.base_ref)
         .ok_or_else(|| GitCraftError::message("The review's base is not a branch or a tag."))?;
     Ok(ContextRequest {
-        branch: RefChoice {
+        branch: ReviewRefChoice {
             name: review.branch.clone(),
             kind: match review.branch_kind {
-                BranchKind::Local => RefKind::Local,
-                BranchKind::Remote => RefKind::Remote,
+                ReviewBranchKind::Local => ReviewRefKind::Local,
+                ReviewBranchKind::Remote => ReviewRefKind::Remote,
             },
         },
         base,
@@ -136,9 +154,9 @@ fn context_request(detail: &ReviewDetail) -> Result<ContextRequest, GitCraftErro
 /// Why a review cannot be made of this plan, if it cannot.
 fn refuse_empty(plan: &ReviewPlan) -> Result<(), GitCraftError> {
     let why = match plan.problem {
-        Some(PlanProblem::UnrelatedHistory) => "The branch and the base share no history.",
-        Some(PlanProblem::NoCommits) => "The branch has no commits beyond the base.",
-        Some(PlanProblem::NoChanges) => "The branch's commits make no change to the base.",
+        Some(ReviewPlanProblem::UnrelatedHistory) => "The branch and the base share no history.",
+        Some(ReviewPlanProblem::NoCommits) => "The branch has no commits beyond the base.",
+        Some(ReviewPlanProblem::NoChanges) => "The branch's commits make no change to the base.",
         None => return Ok(()),
     };
     Err(GitCraftError::message(why))
@@ -151,32 +169,41 @@ impl RepoSession {
     }
 
     /// GitCraft's own folder in the repository.
-    fn review_root(&self) -> PathBuf {
+    pub(super) fn review_root(&self) -> PathBuf {
         PathBuf::from(self.common_dir()).join("gitcraft")
     }
 
     /// Reads a review, first failing any run that was left behind by a GitCraft that quit.
+    /// Its phase takes into account where the branch is now.
     pub fn open_review(&self, id: &str) -> Result<ReviewDetail, GitCraftError> {
         let store = self.review_store();
         let root = self.review_root();
         store.fail_abandoned_runs(id, &|owner| owner::is_alive(&root, owner))?;
-        store.read_review(id)
+        let mut detail = store.read_review(id)?;
+        // A branch that has moved since the review needs another. One that is gone, or whose
+        // base cannot be told, leaves the phase as the records have it.
+        let now = context_request(&detail).and_then(|request| self.resolve_choice(&request.branch));
+        if let Ok(head) = now {
+            detail.phase =
+                derive_phase(&detail.review, &detail.runs, &detail.comments, Some(&head));
+        }
+        Ok(detail)
     }
 
     /// Makes a review of `branch` against `base` and keeps the diff as it is now. No agent
     /// runs.
     pub fn create_review(
         &self,
-        branch: RefChoice,
-        base: RefChoice,
+        branch: ReviewRefChoice,
+        base: ReviewRefChoice,
         settings: ReviewSettings,
     ) -> Result<Review, GitCraftError> {
         let plan = self.plan_review(&branch, &base)?;
         refuse_empty(&plan)?;
         let snapshot = self.review_snapshot(&plan)?;
         let branch_kind = match branch.kind {
-            super::context::RefKind::Remote => BranchKind::Remote,
-            _ => BranchKind::Local,
+            super::context::ReviewRefKind::Remote => ReviewBranchKind::Remote,
+            _ => ReviewBranchKind::Local,
         };
         self.review_store().create_review(
             NewReview {
@@ -215,7 +242,7 @@ impl RepoSession {
         let run = store.record_run(
             review_id,
             new_run(
-                RunKind::Review,
+                ReviewRunKind::Review,
                 (&plan.head_oid, &plan.base_oid, &plan.merge_base_oid),
                 owner::current(&self.review_root())?,
             ),
@@ -272,9 +299,12 @@ impl RepoSession {
             .conversation
             .messages
             .iter()
-            .find(|m| m.id == message_id && m.role == MessageRole::User)
+            .find(|m| m.id == message_id && m.role == ReviewMessageRole::User)
             .cloned()
             .ok_or_else(gone)?;
+        if message.state == ReviewMessageState::Delivered {
+            return Err(GitCraftError::message("That message was already answered."));
+        }
         let comment = message
             .pointer
             .as_ref()
@@ -289,18 +319,18 @@ impl RepoSession {
         let plan = self.plan_commits(&reviewed.head_oid, &reviewed.base_oid)?;
         refuse_empty(&plan)?;
         // The thread up to now. Messages still waiting have turns of their own.
-        let thread: Vec<Message> = detail
+        let thread: Vec<ReviewMessage> = detail
             .conversation
             .messages
             .iter()
-            .filter(|m| m.id != message_id && m.state != MessageState::Queued)
+            .filter(|m| m.id != message_id && m.state != ReviewMessageState::Queued)
             .cloned()
             .collect();
 
         let run = self.review_store().record_run(
             review_id,
             new_run(
-                RunKind::FollowUp,
+                ReviewRunKind::FollowUp,
                 (&plan.head_oid, &plan.base_oid, &plan.merge_base_oid),
                 owner::current(&self.review_root())?,
             ),
@@ -349,7 +379,7 @@ impl RepoSession {
                 let _ = self.review_store().update_run(
                     review_id,
                     ReviewRun {
-                        state: RunOutcome::Failed,
+                        state: ReviewRunOutcome::Failed,
                         finished_at_ms: Some(now_ms()),
                         error: Some(err.to_string()),
                         ..run
@@ -455,7 +485,7 @@ impl RepoSession {
             finished_at_ms: Some(now_ms()),
             ..run
         };
-        let end = |state: RunOutcome, error: Option<String>, raw_output: Option<String>| {
+        let end = |state: ReviewRunOutcome, error: Option<String>, raw_output: Option<String>| {
             let ended = ReviewRun {
                 state,
                 error,
@@ -467,7 +497,7 @@ impl RepoSession {
         };
         if !verdict.is_clean() {
             let details: Vec<&str> = verdict.failures.iter().map(|f| f.detail.as_str()).collect();
-            let ended = end(RunOutcome::Tampered, Some(details.join(" ")), None)?;
+            let ended = end(ReviewRunOutcome::Tampered, Some(details.join(" ")), None)?;
             return Ok(ReviewRunResult::Tampered {
                 run: ended,
                 failures: verdict.failures,
@@ -479,26 +509,26 @@ impl RepoSession {
             })
         };
         match snapshot.state {
-            RunState::Cancelled => return failed(RunOutcome::Cancelled, snapshot.error),
-            RunState::TimedOut => return failed(RunOutcome::TimedOut, snapshot.error),
-            RunState::Failed => return failed(RunOutcome::Failed, snapshot.error),
+            RunState::Cancelled => return failed(ReviewRunOutcome::Cancelled, snapshot.error),
+            RunState::TimedOut => return failed(ReviewRunOutcome::TimedOut, snapshot.error),
+            RunState::Failed => return failed(ReviewRunOutcome::Failed, snapshot.error),
             RunState::Succeeded | RunState::Queued | RunState::Running => {}
         }
         let unreadable = |text: Option<String>| {
             let error = "The agent's answer could not be read.".to_owned();
             let raw = text.as_deref().map(raw_excerpt);
             Ok(ReviewRunResult::Failed {
-                run: end(RunOutcome::Failed, Some(error), raw)?,
+                run: end(ReviewRunOutcome::Failed, Some(error), raw)?,
             })
         };
         let Some(text) = snapshot.result_text else {
             return unreadable(None);
         };
         if let Some(message_id) = &pending.message_id {
-            let still_there = |c: &&Comment| detail.comments.iter().any(|now| now.id == c.id);
+            let still_there = |c: &&ReviewComment| detail.comments.iter().any(|now| now.id == c.id);
             let Some(comment) = pending.sent.first().filter(still_there) else {
                 return failed(
-                    RunOutcome::Failed,
+                    ReviewRunOutcome::Failed,
                     Some("The comment this reply was about no longer exists.".into()),
                 );
             };
@@ -507,7 +537,7 @@ impl RepoSession {
                 return unreadable(Some(text));
             }
             let succeeded = ReviewRun {
-                state: RunOutcome::Succeeded,
+                state: ReviewRunOutcome::Succeeded,
                 ..run.clone()
             };
             let ended = store.apply_follow_up(review_id, succeeded, parsed, message_id)?;
@@ -521,7 +551,7 @@ impl RepoSession {
             return unreadable(parsed.unparsed_text);
         }
         let succeeded = ReviewRun {
-            state: RunOutcome::Succeeded,
+            state: ReviewRunOutcome::Succeeded,
             ..run.clone()
         };
         let sent: Vec<String> = pending.sent.iter().map(|c| c.id.clone()).collect();
@@ -591,7 +621,7 @@ impl RepoSession {
 
     /// The review worktrees no running GitCraft is using, such as ones a crash left behind.
     /// They are removed only when the user asks.
-    pub fn abandoned_review_worktrees(&self) -> Result<Vec<String>, GitCraftError> {
+    pub fn abandoned_review_worktrees(&self) -> Result<Vec<ReviewLeftoverWorktree>, GitCraftError> {
         let common_dir = self.common_dir();
         let mut live: Vec<String> = pending_runs()
             .keys()
@@ -600,27 +630,51 @@ impl RepoSession {
             .collect();
         let store = self.review_store();
         let root = self.review_root();
+        // The review each run belongs to.
+        let mut made_for: HashMap<String, (String, Option<String>)> = HashMap::new();
         // Every review, including one that cannot be opened: its agent may be running in
         // another GitCraft all the same.
         for summary in store.list_reviews()? {
-            live.extend(
-                store
-                    .active_runs(&summary.id)?
-                    .into_iter()
-                    .filter(|r| {
-                        r.owner
-                            .as_deref()
-                            .is_some_and(|id| owner::is_alive(&root, id))
-                    })
-                    .map(|r| r.id),
-            );
+            let branch = (!summary.branch.is_empty()).then_some(summary.branch);
+            for run in store.runs_file(&summary.id)? {
+                let alive = run
+                    .owner
+                    .as_deref()
+                    .is_some_and(|id| owner::is_alive(&root, id));
+                if run.state.is_active() && alive {
+                    live.push(run.id.clone());
+                }
+                made_for.insert(run.id, (summary.id.clone(), branch.clone()));
+            }
         }
-        self.leftover_review_worktrees(&live)
+        Ok(self
+            .leftover_review_worktrees(&live)?
+            .into_iter()
+            .map(|run_id| {
+                let path = root.join("worktrees").join(&run_id);
+                let modified_at_ms = std::fs::symlink_metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|since| since.as_millis() as u64);
+                let (review_id, branch) = match made_for.remove(&run_id) {
+                    Some((review, branch)) => (Some(review), branch),
+                    None => (None, None),
+                };
+                ReviewLeftoverWorktree {
+                    path: path.to_string_lossy().into_owned(),
+                    run_id,
+                    review_id,
+                    branch,
+                    modified_at_ms,
+                }
+            })
+            .collect())
     }
 }
 
 /// The comments of `ids`, in that order.
-fn sent_comments(comments: &[Comment], ids: &[String]) -> Vec<Comment> {
+fn sent_comments(comments: &[ReviewComment], ids: &[String]) -> Vec<ReviewComment> {
     ids.iter()
         .filter_map(|id| comments.iter().find(|c| &c.id == id).cloned())
         .collect()

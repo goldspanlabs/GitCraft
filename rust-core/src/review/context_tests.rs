@@ -82,10 +82,10 @@ impl Repo {
     }
 }
 
-fn local(name: &str) -> RefChoice {
-    RefChoice {
+fn local(name: &str) -> ReviewRefChoice {
+    ReviewRefChoice {
         name: name.into(),
-        kind: RefKind::Local,
+        kind: ReviewRefKind::Local,
     }
 }
 
@@ -94,7 +94,7 @@ fn request(branch: &str, base: &str) -> ContextRequest {
         branch: local(branch),
         base: local(base),
         context_text: String::new(),
-        focus: FocusToggles::default(),
+        focus: ReviewFocusToggles::default(),
         standing_instructions: vec![],
     }
 }
@@ -127,7 +127,7 @@ fn a_plan_counts_commits_files_and_lines_while_another_branch_is_checked_out() {
     assert_eq!(plan.head_oid, repo.git(&["rev-parse", "feature"]));
     assert_eq!(
         plan.size_level,
-        SizeLevel::Large,
+        ReviewSizeLevel::Large,
         "12,000 lines is over 200 KiB"
     );
 }
@@ -138,7 +138,7 @@ fn a_branch_with_nothing_to_review_is_reported_not_failed() {
     repo.git(&["branch", "same"]);
     let session = repo.session();
     let plan = session.plan_review(&local("same"), &local("main")).unwrap();
-    assert_eq!(plan.problem, Some(PlanProblem::NoCommits));
+    assert_eq!(plan.problem, Some(ReviewPlanProblem::NoCommits));
 
     // Commits that cancel out.
     repo.git(&["checkout", "-q", "-b", "net-zero"]);
@@ -150,7 +150,7 @@ fn a_branch_with_nothing_to_review_is_reported_not_failed() {
         .plan_review(&local("net-zero"), &local("main"))
         .unwrap();
     assert_eq!(plan.commit_count, 2);
-    assert_eq!(plan.problem, Some(PlanProblem::NoChanges));
+    assert_eq!(plan.problem, Some(ReviewPlanProblem::NoChanges));
 
     // A branch with its own root commit shares no history with main.
     repo.git(&["checkout", "-q", "--orphan", "island"]);
@@ -160,7 +160,7 @@ fn a_branch_with_nothing_to_review_is_reported_not_failed() {
     let plan = session
         .plan_review(&local("island"), &local("main"))
         .unwrap();
-    assert_eq!(plan.problem, Some(PlanProblem::UnrelatedHistory));
+    assert_eq!(plan.problem, Some(ReviewPlanProblem::UnrelatedHistory));
     assert!(plan.merge_base_oid.is_empty());
     let err = session
         .build_review_context(&request("island", "main"))
@@ -173,9 +173,9 @@ fn a_tag_cannot_be_the_branch_and_an_unknown_name_is_an_error() {
     let repo = Repo::new();
     repo.git(&["tag", "v1"]);
     let session = repo.session();
-    let tag = RefChoice {
+    let tag = ReviewRefChoice {
         name: "v1".into(),
-        kind: RefKind::Tag,
+        kind: ReviewRefKind::Tag,
     };
     assert!(session.plan_review(&tag, &local("main")).is_err());
     assert!(session.review_base_candidates(&tag).is_err());
@@ -207,10 +207,10 @@ fn the_picker_lists_local_then_remote_then_tags_without_the_branch_itself() {
     assert_eq!(
         names,
         vec![
-            (RefKind::Local, "main"),
-            (RefKind::Local, "release"),
-            (RefKind::Remote, "origin/main"),
-            (RefKind::Tag, "v1"),
+            (ReviewRefKind::Local, "main"),
+            (ReviewRefKind::Local, "release"),
+            (ReviewRefKind::Remote, "origin/main"),
+            (ReviewRefKind::Tag, "v1"),
         ]
     );
     assert!(list.iter().all(|c| c.disabled_reason.is_none()));
@@ -435,12 +435,15 @@ fn the_preview_matches_the_blocks_exactly() {
     let blocks = context.data_blocks();
     let preview = context.preview();
     assert_eq!(preview.blocks.len(), blocks.len());
-    for ((label, size), block) in preview.blocks.iter().zip(&blocks) {
-        assert_eq!((label, *size), (&block.label, block.text.len()));
+    for (shown, block) in preview.blocks.iter().zip(&blocks) {
+        assert_eq!(
+            (&shown.label, shown.bytes),
+            (&block.label, block.text.len() as u64)
+        );
     }
     assert_eq!(
         preview.total_bytes,
-        blocks.iter().map(|b| b.text.len()).sum::<usize>()
+        blocks.iter().map(|b| b.text.len() as u64).sum::<u64>()
     );
     let kinds: Vec<_> = blocks.iter().map(|b| b.kind).collect();
     assert_eq!(
@@ -458,7 +461,7 @@ fn the_preview_matches_the_blocks_exactly() {
     assert!(preview
         .excluded_files
         .iter()
-        .any(|(p, r)| p == ".env" && r == "looks like a secret"));
+        .any(|f| f.path == ".env" && f.reason == "looks like a secret"));
     assert!(preview.included_files.contains(&"src/auth.rs".to_owned()));
     assert!(preview.patch_truncated);
 }
