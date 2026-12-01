@@ -1050,9 +1050,26 @@ impl ReviewStore {
         }
     }
 
+    /// The active runs of a review, from its runs file alone, so that they can be told even
+    /// when the rest of the review cannot be opened. A runs file that cannot be read is an
+    /// error, and is left where it is.
+    pub fn active_runs(&self, id: &str) -> Result<Vec<ReviewRun>, GitCraftError> {
+        let path = self.review_dir(id)?.join("runs.json");
+        match read_json::<ListFile<ReviewRun>>(&path) {
+            Ok(list) => Ok(list
+                .items
+                .into_iter()
+                .filter(|r| r.state.is_active())
+                .collect()),
+            Err(FileProblem::Missing) => Ok(Vec::new()),
+            Err(problem) => Err(problem.into_error("runs.json")),
+        }
+    }
+
     /// Stores a follow-up that succeeded: its proposals, that the message it answers was
     /// delivered, and the reply in that message's thread. It changes no comment. Applying the
-    /// same run again adds only what is missing.
+    /// same run again adds only what is missing. If the comment was removed, nothing is added
+    /// and the run is recorded, and returned, as failed.
     pub fn apply_follow_up(
         &self,
         id: &str,
@@ -1089,6 +1106,23 @@ impl ReviewStore {
                 .find(|m| m.id == message_id)
                 .ok_or_else(|| GitCraftError::message("That message no longer exists."))?;
             if !answered {
+                // Checked under the lock: the user may have removed the comment meanwhile.
+                // A reply saved before that stays as it is.
+                let about = question
+                    .pointer
+                    .as_ref()
+                    .and_then(|p| p.comment_id.as_ref());
+                let comments: Vec<Comment> = store.read_list(dir, "comments.json")?;
+                if !comments.iter().any(|c| Some(&c.id) == about) {
+                    let ended = ReviewRun {
+                        state: RunOutcome::Failed,
+                        error: Some("The comment this reply was about no longer exists.".into()),
+                        review_id: id.to_owned(),
+                        ..run
+                    };
+                    store.replace_run(dir, review, ended.clone())?;
+                    return Ok(ended);
+                }
                 let mut entries = Vec::new();
                 for proposal in &parsed.proposals {
                     let mut proposal = proposal.clone().into_proposal(&run.id);

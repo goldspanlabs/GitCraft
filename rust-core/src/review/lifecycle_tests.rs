@@ -944,3 +944,39 @@ fn a_run_that_cannot_be_recorded_as_cancelled_keeps_its_worktree() {
         "{result:?}"
     );
 }
+
+#[test]
+fn a_review_that_cannot_be_opened_does_not_expose_a_live_worktree() {
+    let (repo, session, review) = reviewed_fixture();
+    let other = "d".repeat(32);
+    let owners = repo.path().join(".git/gitcraft/owners");
+    fs::create_dir_all(&owners).unwrap();
+    let held = fs::File::create(owners.join(&other)).unwrap();
+    // SAFETY: the descriptor is open for as long as `held` is.
+    assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let run = session
+        .review_store()
+        .record_run(
+            &review.id,
+            new_run(
+                RunKind::Review,
+                (&review.head_oid, &review.base_oid, &review.merge_base_oid),
+                other.clone(),
+            ),
+        )
+        .unwrap();
+    session
+        .create_review_worktree(&run.id, &review.head_oid)
+        .unwrap();
+    let folder = repo.path().join(".git/gitcraft/reviews").join(&review.id);
+    // Made by a newer GitCraft, which may be the one running it.
+    fs::write(folder.join("review.json"), r#"{"schema_version":99}"#).unwrap();
+    assert!(session.abandoned_review_worktrees().unwrap().is_empty());
+    // If its runs cannot be read either, nothing can be said to be left over.
+    fs::write(
+        folder.join("runs.json"),
+        r#"{"schema_version":99,"items":[]}"#,
+    )
+    .unwrap();
+    assert!(session.abandoned_review_worktrees().is_err());
+}

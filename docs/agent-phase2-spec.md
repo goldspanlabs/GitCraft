@@ -799,6 +799,9 @@ The core now carries a run from start to finish. Nothing is in the UDL yet (P4b)
 - The worktree is removed after every run. Keeping it for follow-ups is P9.
 - `discard_review_run` refuses a run another running GitCraft owns, or one being finished. It records the run as cancelled even if the worktree cannot be removed.
 - Findings are checked against the files saved in the snapshot, which can be more than the prompt had room for.
+- An answer is read against the comments as they were sent. A saved result or reply wins over cancelling and over abandoned-run recovery, which wait when it cannot be read.
+- A reply to a comment removed during its run is not saved, and the run fails.
+- The left-over worktree list reads every review's runs, including a review that cannot be opened, and gives an error if a runs file cannot be read.
 - A run recorded as tampered lists the failed checks only in the result of the call that finished it. The record's error holds their descriptions.
 
 **Real agents.** On macOS, one Quick follow-up each through Claude Code and Codex followed the follow-up schema, answered in the thread, and left the worktree clean (`real_claude_answers_a_follow_up`, `real_codex_answers_a_follow_up`).

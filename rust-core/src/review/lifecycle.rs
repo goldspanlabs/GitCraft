@@ -503,8 +503,8 @@ impl RepoSession {
                 state: RunOutcome::Succeeded,
                 ..run.clone()
             };
-            let saved = store.apply_follow_up(review_id, succeeded, parsed, message_id)?;
-            return Ok(ReviewRunResult::Saved { run: saved });
+            let ended = store.apply_follow_up(review_id, succeeded, parsed, message_id)?;
+            return Ok(result_of(ended));
         }
         // Read against the comments as the agent saw them. Applying the result then keeps
         // whatever the user has done to them since.
@@ -593,14 +593,13 @@ impl RepoSession {
             .collect();
         let store = self.review_store();
         let root = self.review_root();
+        // Every review, including one that cannot be opened: its agent may be running in
+        // another GitCraft all the same.
         for summary in store.list_reviews()? {
-            if summary.problem.is_some() {
-                continue;
-            }
-            let runs = store.read_review(&summary.id)?.runs;
             live.extend(
-                runs.into_iter()
-                    .filter(|r| r.state.is_active())
+                store
+                    .active_runs(&summary.id)?
+                    .into_iter()
                     .filter(|r| {
                         r.owner
                             .as_deref()
