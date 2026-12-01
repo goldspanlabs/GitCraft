@@ -544,6 +544,7 @@ Decided 2026-11-30 from a clickable mockup. The principle: **follow GitHub's pul
 
 - Every unresolved comment, the agent's or the user's, is **pending** and goes into the copy. Resolved comments are left out.
 - **Finish review** takes an optional summary and one decision: *Comment*, *Approve*, or *Request changes*. It offers Copy as Markdown and Copy as prompt. Nothing is posted anywhere.
+- **Copy as prompt carries each comment's thread** (decided 2026-12-01). Under every unresolved comment come its replies, the user's and the reviewer's, in order and marked with who wrote each, so the agent that addresses it sees what was clarified or changed since the comment was made. Replies are quoted, like the explanation, and where one differs from the comment the later one stands. Resolved comments and their threads are still left out, as is pasted ticket text. This replaces "the conversation is not included" in section 12 *Endings*. The core's export does not do this yet; it is P9.
 - The decision is saved with the review. It replaces the user-set `ready` phase: *Approve* gives `ready`, *Request changes* gives `changes_requested`.
 - **Viewed** collapses a file and counts toward a progress bar. It clears when that file's diff changes.
 - The agent's suggested verdict is stored but not shown, and never sets the decision.
@@ -600,6 +601,10 @@ Decided 2026-12-01. A review works like a pull request. This replaces section 12
 - When several branches have reviews, the branch name in the header switches between them. The one shown is remembered per repository.
 - **⋯ ▸ Delete Review** is the only way to remove one, and to choose another base. It asks first.
 
+### Who comments
+
+Decided 2026-12-01. **Comments come only from the review agent.** The Review tab has no way to add one: this replaces the **+** on a line above. A person's own comments may come later, in the *Changes* tab. Running a review, its summary, read-only comment cards, and *Re-request review* are built together in P7. **Resolve** and **Unresolve conversation** follow.
+
 ### Milestone changes
 
 | Milestone | Change |
@@ -608,8 +613,9 @@ Decided 2026-12-01. A review works like a pull request. This replaces section 12
 | P4 | The interface also covers re-reviews, decisions, *Viewed*, counts, and search |
 | P5 | The start sheet shows base and effort only (see *The start sheet* above). Option-click moves to P7 |
 | P6 | No reviews list or closing the tab (see *The Review tab* above). The saved files and diff show read-only, and delete moves here from P9 |
-| P8 | The diff table gains rows of varying height for cards. Start with a spike: measuring card height, resizing, horizontal scrolling, and the other callers of the table |
-| P9 | Conversation is per comment only. Re-request review and the review summaries are added. Archive, reopen, and the reviews list are dropped |
+| P7 | Running a review, with its summary, read-only inline cards, and *Re-request review* (see *Who comments* above) |
+| P8 | Resolve and unresolve. Cards are in the diff table since P7. Stacked files, *Viewed*, and keys come later |
+| P9 | Conversation is per comment only. Archive, reopen, and the reviews list are dropped. Copy as prompt includes comment threads (see *Finishing a review*) |
 
 ### Settled defaults
 
@@ -663,7 +669,7 @@ Small pull requests, each leaving the project building and the tests passing. Ea
 | P4 | UDL and bindings | The interface in section 11, as changed by section 12a. `make bindings`. **Done** (see "Built in P4a" and "Built in P4b" below). | `cargo build`, Rust tests, bindings generated. `make test-swift` on a Mac. |
 | P5 | Entry points and sheet | `ReviewStartSheet`, `plan_review`, graph, sidebar, and menu entries, ⇧⌘R, preferences, privacy notice. Creates a review and writes the snapshot, no run yet. **Done** (see "Built in P5" below). | Swift unit tests, manual check on a Mac. |
 | P6 | Review tab | The tab, one tab bar for the bottom pane, one review per branch, switching, the saved files and diff, delete. **Done** (see "Built in P6" below). | Swift unit tests, manual check on a Mac. |
-| P7 | Run lifecycle | `RepoTab+Review`, start and poll, activity display, cancel, failed and tampered banners, the post-run call, leftover worktree prompt. | Manual run with a real agent, UI tests with the stand-in. |
+| P7 | Running reviews | `ReviewRunner`, start, activity, cancel, failed and tampered runs, re-request, the summary, read-only inline cards, left-over copies. **Done** (see "Built in P7" below). | Swift unit tests with a stand-in agent, a run with each real agent, manual check on a Mac. |
 | P8 | Diff and triage | Marker gutter in `DiffTableView`, file list, comment list and cards, accept, dismiss, edit, add, J and K, undo, a regression test for the other diff callers. | Swift tests, UI tests, manual check. |
 | P9 | Conversation and endings | Conversation view, queued messages, follow-up turns by replay, proposals, standing instructions, Copy as Markdown and Copy as prompt, open at location, archive, reopen, delete, retention setting. | Rust and Swift tests, UI tests, manual run. |
 | P10 | Wrap-up | README feature note, `AGENTS.md` note on review state and worktrees (never edit `Sources/Generated/`, never commit `.git/gitcraft/`), the status section of this document, and the open items. | Docs match the code, CI is green. |
@@ -873,6 +879,24 @@ A saved review shows in the bottom pane's **Review** tab with its base, file cou
 - Remembered bases and the shown review are kept under the repository's common Git directory.
 - The core's review list says whether a review is of a local or remote branch.
 - The core's search, archive, and reopen calls stay, unused by the app.
+
+### Built in P7, and where it differs from the plan
+
+A review can be started, watched, cancelled, and requested again from the Review tab, and its comments show under their lines.
+
+- **Create Review** is now **Start Review**. A saved review that never ran has the same button.
+- A run is owned by one app-wide runner, so every window shows it. **Closing a window does not cancel it**: the app stays running, and the result is there when the repository is reopened.
+- **Quitting with reviews running asks**: *Finish in Background* hides the app, lets the reviews finish and save, then quits (opening the app again keeps it open); *Quit and Cancel Review*; or *Don't Quit*. A shutdown, restart, or log out is not asked about and cancels.
+- A run that cannot be saved or given up is tried three times. One still on record after that is shown as a failure and ended before the next run of its review.
+- Once quitting begins no further run is recorded. A run cancelled by quitting, even one still preparing, is recorded as cancelled and its worktree is marked. The next time the repository is opened, once the process that ran it has ended, it is removed in the background, without asking. Only those are: a worktree a crash left is still asked about.
+- **Cancel** shows *Cancelling…* at once and does not wait for an agent check. A cancelled run reads *Review cancelled* and is not shown as a problem: the button is *Re-request review*, or *Start Review* if none has succeeded. Once the agent has answered, Cancel is off while its findings are saved.
+- The run uses the review's saved agent, model, effort, and depth, with the agent's current program and profile. An agent that is not ready starts no run.
+- Comments are read-only. A card goes under the last line of its range that the diff shows, as on GitHub. Unresolved comments start open, whatever their severity, and resolved ones collapsed. Comments that are outdated or off the shown lines sit at the top of their file, and those whose file left the diff are under *Outside the diff*.
+- One file shows at a time. *Viewed*, stacked files, and keys are not built.
+- The file list is the bottom pane's usual file tree, so it is in folder order and not the focus-map order. Once there are comments it lists only the files that have them, resolved ones included. With none, it lists every file. A file with comments shows only the lines around them, five above and three below, with the rest behind rows that open twenty at a time, and *Show full diff*. Only lines of the saved diff can be shown. Choosing a file scrolls its diff to the first unresolved comment, else the first; clicking the chosen file again goes back to it. A diff read again keeps its place.
+- Writes under `.git/gitcraft/` no longer refresh the repository. A refresh reads a review again only when it or its branch changed, so a run by another running GitCraft shows when the tab is next selected.
+
+**Real agents.** On macOS, at the Efficiency effort on a small branch: Claude Code 2.1.330 reviewed and re-reviewed (the second counted 1 new and 2 still open), and Codex 0.171.0 reviewed. Nothing was dropped and no worktree was left. Cancel, a failure, a tampered run, and a comment reported fixed were tried only with stand-in agents.
 
 ## 15a. Spike results
 

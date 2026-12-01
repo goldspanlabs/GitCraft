@@ -4,6 +4,10 @@ import XCTest
 @testable import GitCraft
 
 final class FileMenuAndWorkspaceTests: XCTestCase {
+    override func setUp() async throws {
+        await TestWindows.keepOutOfSight()
+    }
+
     func testSuggestedFolderNameExtractsRepoName() {
         XCTAssertEqual(
             CloneRepositorySheet.suggestedFolderName(from: "https://github.com/user/GitCraft.git"),

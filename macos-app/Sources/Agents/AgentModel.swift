@@ -314,6 +314,11 @@ final class AgentModel: ObservableObject {
         }
     }
 
+    /// Stops every agent run and returns once their programs have ended.
+    func stopRuns() {
+        supervisor.shutdown()
+    }
+
     func shutdown() {
         // A sign-in or version check that is still running is stopped too, so it does not
         // outlive the app.

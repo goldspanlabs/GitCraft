@@ -682,6 +682,10 @@ struct DiffPaneContainer: View {
     var previewBaseOid: String? = nil
     var previewStaged: Bool = false
     var onToggleMarkdownPreview: (() -> Void)? = nil
+    /// Cards between the diff's lines.
+    var cards: [DiffCard] = []
+    var cardView: ((String) -> AnyView)? = nil
+    var jump: DiffJump? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -722,7 +726,8 @@ struct DiffPaneContainer: View {
             } else if diffRows.isEmpty {
                 EmptyDiffView(message: emptyMessage)
             } else {
-                DiffTableView(rows: diffRows, revision: diffRevision)
+                DiffTableView(
+                    rows: diffRows, revision: diffRevision, cards: cards, cardView: cardView, jump: jump)
             }
         }
     }

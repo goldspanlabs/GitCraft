@@ -40,6 +40,16 @@ enum ReviewText {
         })
     }
 
+    /// Which of a file's rows `rows` keeps, by their place among them, in order. It follows
+    /// the rule other diffs use for header lines.
+    static func shownRows(_ rows: [ReviewDiffRow]) -> [Int] {
+        let files = rows.filter { $0.kind == "header" && $0.text.hasPrefix("diff --git ") }.count
+        return rows.indices.filter { index in
+            let row = rows[index]
+            return row.kind != "header" || (files > 1 && row.text.hasPrefix("diff --git "))
+        }
+    }
+
     /// What stands in place of a diff with no rows.
     static func emptyDiff(_ file: ReviewViewFile?) -> String {
         guard let file else { return "Select a file." }
@@ -54,6 +64,12 @@ enum ReviewText {
             return String(ref.dropFirst(prefix.count))
         }
         return ref
+    }
+
+    static func leftovers(_ count: Int) -> String {
+        count == 1
+            ? "A temporary copy of the code from an earlier review was left behind."
+            : "\(count) temporary copies of the code from earlier reviews were left behind."
     }
 
     /// A review that cannot be read has no branch to name.

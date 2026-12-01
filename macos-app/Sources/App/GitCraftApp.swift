@@ -48,15 +48,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag { WorkspaceState.shared.openWelcome() }
+        let wasHidden = reviewQuit.personReturned()
+        if !flag, !wasHidden { WorkspaceState.shared.openWelcome() }
         return true
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_: NSApplication) -> Bool { false }
 
+    private lazy var reviewQuit = ReviewQuit.forApp()
+
+    func applicationDidUnhide(_: Notification) {
+        reviewQuit.personReturned()
+    }
+
     func applicationShouldTerminate(_: NSApplication) -> NSApplication.TerminateReply {
+        // With reviews running, the person chooses whether to wait for them.
+        let reply = reviewQuit.reply()
+        guard reply == .terminateNow else { return reply }
         WorkspaceState.isTerminating = true
-        // Agents the app started must not outlive it. This stops them and waits for that.
+        // Agents the app started must not outlive it. Reviews first record their runs as
+        // cancelled, then every agent is stopped, and this waits for that.
+        ReviewRunner.shutdownIfStarted()
         AgentModel.shutdownIfStarted()
         return .terminateNow
     }

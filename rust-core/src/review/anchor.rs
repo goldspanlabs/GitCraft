@@ -35,9 +35,9 @@ pub fn row_for_line(rows: &[ReviewDiffRow], path: &str, line: u32) -> Option<usi
         .position(|row| row.path.as_deref() == Some(path) && row.new_line == Some(line))
 }
 
-/// The first row of `path` whose new-side line is within `start..=end`.
-fn first_row_in_range(rows: &[ReviewDiffRow], path: &str, start: u32, end: u32) -> Option<usize> {
-    rows.iter().position(|row| {
+/// The last row of `path` whose new-side line is within `start..=end`.
+fn last_row_in_range(rows: &[ReviewDiffRow], path: &str, start: u32, end: u32) -> Option<usize> {
+    rows.iter().rposition(|row| {
         row.path.as_deref() == Some(path)
             && row
                 .new_line
@@ -56,7 +56,8 @@ fn header_row(rows: &[ReviewDiffRow], path: &str) -> Option<usize> {
 
 /// Places comments on the rows of the diff for `head_oid`.
 ///
-/// A comment on a range goes on the first line of the range that the diff shows. A comment on
+/// A comment on a range goes under the last line of the range that the diff shows, as on
+/// GitHub, so that it does not split the lines it is about. A comment on
 /// a whole file (both lines 0) goes on the file's header row.
 pub fn place_comments(
     rows: &[ReviewDiffRow],
@@ -75,8 +76,8 @@ pub fn place_comments(
         } else {
             // One pass over the rows. A range can be as long as a u32, so it must not be
             // walked line by line. Rows of a file run in ascending new-side order, so the
-            // first one inside the range is the lowest.
-            first_row_in_range(rows, &at.path, at.line_start, at.line_end)
+            // last one inside the range is the highest.
+            last_row_in_range(rows, &at.path, at.line_start, at.line_end)
         };
         match row {
             Some(index) => by_row.entry(index).or_default().push(comment),
@@ -152,19 +153,20 @@ mod tests {
     }
 
     #[test]
-    fn a_range_uses_its_first_shown_line_and_several_comments_share_a_marker() {
+    fn a_range_uses_its_last_shown_line_and_several_comments_share_a_marker() {
         let rows = review_rows(PATCH).unwrap();
         let comments = [
-            comment("c1", "a.rs", 5, 12, ReviewSeverity::Low), // 5 to 9 are not shown, 10 is
+            comment("c1", "a.rs", 5, 12, ReviewSeverity::Low), // 5 to 9 are not shown
             comment("c2", "a.rs", 10, 10, ReviewSeverity::High),
-            comment("c3", "a.rs", 11, 12, ReviewSeverity::Info),
+            comment("c3", "a.rs", 11, 40, ReviewSeverity::Info), // 12 is the last shown
         ];
         let placed = place_comments(&rows, &comments, HEAD);
         assert_eq!(placed.markers.len(), 2);
-        assert_eq!(placed.markers[0].comment_ids, vec!["c1", "c2"]);
-        assert_eq!(placed.markers[0].severity, ReviewSeverity::High);
+        assert_eq!(placed.markers[0].comment_ids, vec!["c2"]);
         assert_eq!(rows[placed.markers[0].row_index].text, " ctx");
-        assert_eq!(placed.markers[1].comment_ids, vec!["c3"]);
+        assert_eq!(placed.markers[1].comment_ids, vec!["c1", "c3"]);
+        assert_eq!(placed.markers[1].severity, ReviewSeverity::Low);
+        assert_eq!(rows[placed.markers[1].row_index].text, " ctx2");
     }
 
     #[test]
@@ -272,7 +274,7 @@ mod tests {
         let placed = place_comments(&rows, &[huge, far], HEAD);
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         assert_eq!(placed.markers.len(), 1);
-        assert_eq!(rows[placed.markers[0].row_index].text, " ctx");
+        assert_eq!(rows[placed.markers[0].row_index].text, " ctx2");
         assert_eq!(placed.outside_diff, vec!["far"]);
     }
 }

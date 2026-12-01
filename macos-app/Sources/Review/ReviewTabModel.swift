@@ -26,6 +26,10 @@ final class ReviewTabModel: ObservableObject {
     @Published private(set) var failure: String?
     /// The review the delete question is about. It stays that one whatever shows meanwhile.
     @Published private(set) var pendingDelete: ReviewSummary?
+    /// Review worktrees that no run accounts for.
+    @Published private(set) var leftovers: [ReviewLeftoverWorktree] = []
+    /// The copies the removal question lists, and the only ones it removes.
+    @Published private(set) var leftoversAsked: [ReviewLeftoverWorktree]?
     @Published var selectedPath: String?
     /// Whether the bottom pane shows the review. Diffs are only read while it does.
     @Published var isSelected = false
@@ -38,11 +42,20 @@ final class ReviewTabModel: ObservableObject {
     private let loader: Loader
     /// Bumped by every change to what shows, so that a late read of a diff changes nothing.
     private var generation = 0
-    /// Lists are numbered as they are asked for, and none replaces a later one. One that a
-    /// newer request has overtaken still counts if it arrives first, so that whoever awaited
-    /// it sees the reviews.
-    private var listsAsked = 0
-    private var listApplied = 0
+    /// The reload under way. Requests made meanwhile are answered by one more pass of it.
+    private var reading: Task<Void, Never>?
+    private var readAgain = false
+    private var forced = false
+    /// Where each branch stands, by full ref name, as last told.
+    private var branchTips: [String: String] = [:]
+    /// What the shown diff was read from, to tell whether it would read differently now.
+    private var readFrom: Stamp?
+
+    private struct Stamp: Equatable {
+        let reviewID: String
+        let updatedAtMs: UInt64
+        let branchTip: String?
+    }
 
     init(session: RepoSession, defaults: UserDefaults = .standard, loader: Loader? = nil) {
         self.session = session
@@ -75,22 +88,46 @@ final class ReviewTabModel: ObservableObject {
         content = .none
     }
 
-    /// Reads which reviews there are, and the shown one while the tab is selected.
-    func reload() async {
-        listsAsked += 1
-        let asked = listsAsked
+    /// Reads which reviews there are, and the shown one while the tab is selected, if it or
+    /// its branch changed since it was last read. `force` reads it whatever the records say.
+    func reload(branchTips: [String: String]? = nil, force: Bool = false) async {
+        if let branchTips { self.branchTips = branchTips }
+        if force { forced = true }
+        if let reading {
+            readAgain = true
+            await reading.value
+            return
+        }
+        let task = Task {
+            repeat {
+                readAgain = false
+                await readOnce()
+            } while readAgain
+            // In the same step as the check above, so that no request falls between them.
+            reading = nil
+        }
+        reading = task
+        await task.value
+    }
+
+    private func readOnce() async {
         let session = self.session
         let listed = await Task.detached { try? session.listReviews() }.value
         // A list that cannot be read says nothing about which reviews there are.
-        guard asked > listApplied, let listed else { return }
-        listApplied = asked
-        summaries = listed
+        guard let listed else { return }
+        // One that cannot be listed is looked for again at the next reload.
+        let left = await Task.detached(operation: { try? session.abandonedReviewWorktrees() }).value
+        // Nothing is awaited from here until the shown review is chosen, so the list is never
+        // seen without it.
+        if listed != summaries { summaries = listed }
+        if let left, left != leftovers { leftovers = left }
         guard !listed.isEmpty else {
             generation += 1
-            shownID = nil
-            selectedPath = nil
-            content = .none
-            isSelected = false
+            readFrom = nil
+            if shownID != nil { shownID = nil }
+            if selectedPath != nil { selectedPath = nil }
+            if content != .none { content = .none }
+            if isSelected { isSelected = false }
             return
         }
         let remembered = defaults.dictionary(forKey: Self.shownKey)?[session.commonDir()] as? String
@@ -103,7 +140,22 @@ final class ReviewTabModel: ObservableObject {
             selectedPath = nil
             content = .none
         }
-        if isSelected { await load() }
+        let force = forced
+        forced = false
+        guard isSelected else {
+            // So that selecting the tab later reads it, whatever changed meanwhile.
+            if force { readFrom = nil }
+            return
+        }
+        if case .loaded = content, !force, readFrom == shown.map(stamp) { return }
+        await load()
+    }
+
+    private func stamp(of summary: ReviewSummary) -> Stamp {
+        let prefix = summary.branchKind == .remote ? "refs/remotes/" : "refs/heads/"
+        return Stamp(
+            reviewID: summary.id, updatedAtMs: summary.updatedAtMs,
+            branchTip: branchTips[prefix + summary.branch])
     }
 
     func show(_ id: String) async {
@@ -140,12 +192,19 @@ final class ReviewTabModel: ObservableObject {
         }
         let session = self.session
         let loader = self.loader
+        let from = stamp(of: summary)
         do {
             let view = try await Task.detached { try loader(session, summary.id) }.value
             guard asked == generation else { return }
-            content = .loaded(view)
-            if !view.files.contains(where: { $0.path == selectedPath }) {
-                selectedPath = view.files.first?.path
+            readFrom = from
+            if content != .loaded(view) { content = .loaded(view) }
+            let hasOutside = !ReviewResults.outsideDiff(view).isEmpty
+            let shown = ReviewFileTree.shown(view.files, hasOutside: hasOutside)
+            let keeps = selectedPath == ReviewResults.outsidePath
+                ? hasOutside : shown.contains { $0.path == selectedPath }
+            if !keeps {
+                selectedPath = ReviewFileTree.firstPath(shown)
+                    ?? (hasOutside ? ReviewResults.outsidePath : nil)
             }
         } catch {
             guard asked == generation else { return }
@@ -175,6 +234,33 @@ final class ReviewTabModel: ObservableObject {
 
     func cancelDelete() {
         pendingDelete = nil
+    }
+
+    func askToRemoveLeftovers() {
+        leftoversAsked = leftovers.isEmpty ? nil : leftovers
+    }
+
+    func cancelRemovingLeftovers() {
+        leftoversAsked = nil
+    }
+
+    /// Removes the left-over worktrees of these runs. The core refuses one that is in use.
+    func removeLeftovers(_ runIDs: [String]) async {
+        failure = nil
+        leftoversAsked = nil
+        let session = self.session
+        let errors = await Task.detached {
+            runIDs.compactMap { id -> String? in
+                do {
+                    try session.removeAbandonedReviewWorktree(runId: id)
+                    return nil
+                } catch {
+                    return error.displayMessage
+                }
+            }
+        }.value
+        failure = errors.first
+        await reload()
     }
 
     func delete(_ id: String) async {

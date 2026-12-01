@@ -2,16 +2,63 @@ import SwiftUI
 
 /// The Review tab: which review shows, its files, and the saved diff of one of them.
 struct ReviewPaneView: View {
+    private let tab: RepoTab
     @ObservedObject private var reviews: ReviewTabModel
+    @ObservedObject private var runner: ReviewRunner
+    @ObservedObject private var agents: AgentModel
     @AppStorage(BottomPanelDefaults.maximizedKey) private var isMaximized = false
     @AppStorage(BottomPanelDefaults.collapsedKey) private var isCollapsed = false
     @FocusState private var fileListFocused: Bool
     /// The selected file's rows, made once for each change of file or diff.
     @State private var rows: [DiffRow] = []
     @State private var revision = UUID()
+    @State private var rowsPath: String?
+    /// The selected file's comments, and those whose file is not in the diff.
+    @State private var entries: [ReviewCardEntry] = []
+    @State private var outside: [ReviewCardModel] = []
+    @State private var cardState = ReviewCardState()
+    /// Where the diff was last asked to scroll.
+    @State private var jump: DiffJump?
+    /// The part of the file that shows, and what has been opened of the rest.
+    @State private var focus = ReviewDiffFocus(rows: [], entries: [], gaps: [])
+    @State private var revealed = IndexSet()
+    @State private var showsFullDiff = false
+    /// Folders start open.
+    @State private var collapsedFolderPaths: Set<String> = []
 
-    init(tab: RepoTab) {
+    init(tab: RepoTab, agents: AgentModel? = nil) {
+        self.tab = tab
         _reviews = ObservedObject(wrappedValue: tab.reviewTab)
+        _runner = ObservedObject(wrappedValue: tab.reviewRunner)
+        _agents = ObservedObject(wrappedValue: agents ?? .shared)
+    }
+
+    private var runKey: ReviewRunner.Key? {
+        reviews.shownID.map { ReviewRunner.Key(repository: tab.commonDir, reviewID: $0) }
+    }
+
+    /// Where the shown review stands with its agent. Nil until something is known.
+    private var runStatus: ReviewRunStatus? {
+        guard let key = runKey else { return nil }
+        let active = runner.active[key]
+        guard view != nil || active != nil else { return nil }
+        return ReviewRunStatus.of(
+            runs: view?.detail.runs ?? [], active: active, outcome: runner.outcomes[key],
+            outcomeRun: runner.outcomeRuns[key])
+    }
+
+    /// The agent the shown review was set up with.
+    private var adapter: AgentAdapter? {
+        reviews.shown.flatMap { $0.problem == nil ? ReviewRunner.adapter(named: $0.agentAdapter) : nil }
+    }
+
+    /// Why a run cannot be started now.
+    private var blocked: String? {
+        guard agents.isEnabled, let adapter, let status = runStatus else { return nil }
+        if case .running = status { return nil }
+        let name = agentDisplayName(adapter: adapter)
+        guard let probe = agents.probe(for: adapter) else { return "Checking \(name)…" }
+        return ReviewStartModel.agentProblem(probe: probe, agent: name)
     }
 
     private var view: ReviewView? {
@@ -27,6 +74,12 @@ struct ReviewPaneView: View {
         VStack(spacing: 0) {
             header
             Divider()
+            if let status = runStatus {
+                ReviewRunBanner(
+                    status: status, agent: adapter.map { agentDisplayName(adapter: $0) } ?? "The agent",
+                    blocked: blocked)
+            }
+            leftoverNotice
             notes
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -34,7 +87,12 @@ struct ReviewPaneView: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("review-pane")
         // The branch may have moved, or the review gone, since the tab was last looked at.
-        .task { await reviews.reload() }
+        .task { await reviews.reload(force: true) }
+        // So the button can say that the agent is missing before it is pressed. Again when the
+        // agent's setup changes and drops the result.
+        .task(id: "\(String(describing: adapter)) \(agents.isEnabled) \(adapter.map { agents.probe(for: $0) == nil } ?? false)") {
+            if agents.isEnabled, let adapter { _ = await agents.ensureProbe(for: adapter) }
+        }
         .onAppear {
             if isMaximized { DispatchQueue.main.async { fileListFocused = true } }
         }
@@ -43,10 +101,9 @@ struct ReviewPaneView: View {
             // A collapsed pane is clipped, so the arrow keys go back to the commit list.
             if isCollapsed { releaseKeyboard() }
         }
-        .onChange(of: selectedFile, initial: true) {
-            rows = ReviewText.rows(selectedFile?.rows ?? [])
-            revision = UUID()
-        }
+        .onChange(of: view, initial: true) { readView() }
+        .onChange(of: reviews.selectedPath) { readView() }
+        .onChange(of: reviews.shownID) { collapsedFolderPaths = [] }
         .confirmationDialog(
             ReviewText.deleteTitle(branch: reviews.pendingDelete?.branch ?? ""),
             isPresented: Binding(
@@ -60,6 +117,38 @@ struct ReviewPaneView: View {
             Button("Cancel", role: .cancel) {}
         } message: { _ in
             Text("Its comments and history will be lost. This cannot be undone.")
+        }
+    }
+
+    @ViewBuilder private var leftoverNotice: some View {
+        if !reviews.leftovers.isEmpty {
+            HStack(spacing: 8) {
+                Label(ReviewText.leftovers(reviews.leftovers.count), systemImage: "folder.badge.questionmark")
+                    .foregroundStyle(.secondary)
+                Button("Remove…") { reviews.askToRemoveLeftovers() }
+                    .accessibilityIdentifier("review-leftovers")
+                Spacer()
+            }
+            .font(.system(size: 12))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            // On a view of its own, so that it does not displace the delete question.
+            .confirmationDialog(
+                "Remove the left-over copies?",
+                isPresented: Binding(
+                    get: { reviews.leftoversAsked != nil },
+                    set: { if !$0 { reviews.cancelRemovingLeftovers() } }),
+                presenting: reviews.leftoversAsked
+            ) { asked in
+                Button("Remove", role: .destructive) {
+                    Task { await reviews.removeLeftovers(asked.map(\.runId)) }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { asked in
+                Text("These folders and any changes in them will be deleted:\n"
+                    + asked.map(\.path).joined(separator: "\n"))
+            }
+            Divider()
         }
     }
 
@@ -89,6 +178,12 @@ struct ReviewPaneView: View {
                     .background(Capsule().fill(Color.primary.opacity(0.1)))
             }
             Spacer()
+            if let status = runStatus, let key = runKey {
+                ReviewRunButton(
+                    status: status, blocked: blocked, aiEnabled: agents.isEnabled,
+                    onStart: { tab.startReviewRun(key.reviewID, agents: agents) },
+                    onCancel: { runner.cancel(key) })
+            }
             Menu {
                 Button("Delete Review…", role: .destructive) { reviews.askToDelete() }
             } label: {
@@ -153,35 +248,142 @@ struct ReviewPaneView: View {
         case let .unreadable(why):
             EmptyDiffView(message: why)
         case let .loaded(view):
-            HSplitView {
-                ReviewFileList(files: view.files, selection: $reviews.selectedPath)
-                    .focusable()
-                    .focused($fileListFocused)
-                    .focusEffectDisabled()
-                    .arrowKeySelection { moveSelection(by: $0, in: view.files) }
-                    .frame(minWidth: 220, idealWidth: 280, maxWidth: 420)
-                    .accessibilityElement(children: .contain)
-                    .accessibilityIdentifier("review-files")
-
-                DiffPaneContainer(
-                    filePath: reviews.selectedPath,
-                    badgeText: String(view.headOid.prefix(7)),
-                    badgeColor: .blue,
-                    diffRows: rows,
-                    diffRevision: revision,
-                    emptyMessage: ReviewText.emptyDiff(selectedFile)
-                )
+            VStack(spacing: 0) {
+                ReviewSummaryList(summaries: ReviewResults.summaries(view.detail))
+                files(view)
             }
         }
     }
 
-    private func moveSelection(by delta: Int, in files: [ReviewViewFile]) {
-        guard let current = files.firstIndex(where: { $0.path == reviews.selectedPath }) else {
-            reviews.selectedPath = files.first?.path
-            return
+    private func files(_ view: ReviewView) -> some View {
+        let listed = ReviewFileTree.shown(view.files, hasOutside: !outside.isEmpty)
+        return HSplitView {
+            ReviewFileList(
+                files: listed, outsideCount: outside.count, selection: $reviews.selectedPath,
+                collapsedFolderPaths: $collapsedFolderPaths,
+                // A file clicked again goes back to its comment. Another file does so once
+                // its rows are read.
+                onClick: { path in
+                    if path == rowsPath { jumpToComment() }
+                })
+                .focusable()
+                .focused($fileListFocused)
+                .focusEffectDisabled()
+                .arrowKeySelection { moveSelection(by: $0, in: listed) }
+                .frame(minWidth: 220, idealWidth: 280, maxWidth: 420)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("review-files")
+
+            diff(view)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        let next = min(max(current + delta, 0), files.count - 1)
-        if next != current { reviews.selectedPath = files[next].path }
+    }
+
+    @ViewBuilder private func diff(_ view: ReviewView) -> some View {
+        if reviews.selectedPath == ReviewResults.outsidePath {
+            cardList(outside, message: "Comments on files that are not in this diff.")
+        } else if rows.isEmpty, !entries.isEmpty {
+            // A file whose changes are not shown still shows what was said about it.
+            cardList(entries.map(\.card), message: ReviewText.emptyDiff(selectedFile))
+        } else {
+            DiffPaneContainer(
+                filePath: reviews.selectedPath,
+                badgeText: String(view.headOid.prefix(7)),
+                badgeColor: .blue,
+                diffRows: focus.rows,
+                diffRevision: revision,
+                emptyMessage: ReviewText.emptyDiff(selectedFile),
+                cards: cardState.diffCards(focus.entries)
+                    + focus.gaps.map { DiffCard(id: $0.id, afterRow: $0.afterRow, revision: $0.hidden.count) },
+                cardView: { id in
+                    if let gap = focus.gaps.first(where: { $0.id == id }) {
+                        return AnyView(ReviewGapRow(
+                            title: gap.title,
+                            onOpen: {
+                                revealed.formUnion(gap.opened)
+                                layOut()
+                            },
+                            onShowAll: {
+                                showsFullDiff = true
+                                layOut()
+                            }))
+                    }
+                    guard let card = entries.first(where: { $0.card.id == id })?.card else {
+                        return AnyView(EmptyView())
+                    }
+                    return AnyView(commentCard(card))
+                },
+                jump: jump
+            )
+        }
+    }
+
+    private func cardList(_ cards: [ReviewCardModel], message: String) -> some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                Text(message)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(12)
+                ForEach(cards) { commentCard($0) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+    }
+
+    private func commentCard(_ card: ReviewCardModel) -> ReviewCommentCard {
+        ReviewCommentCard(card: card, isOpen: cardState.isOpen(card)) { cardState.toggle(card) }
+    }
+
+    /// Takes the selected file's rows and comments from the view. The rows are replaced only
+    /// when they differ, so that reading the review again leaves the diff where it is.
+    private func readView() {
+        let next = ReviewText.rows(selectedFile?.rows ?? [])
+        let isAnotherFile = rowsPath != reviews.selectedPath
+        if next != rows || isAnotherFile {
+            rows = next
+            rowsPath = reviews.selectedPath
+            // What was opened belongs to the rows it was opened in.
+            revealed = []
+            showsFullDiff = false
+            focus = ReviewDiffFocus(rows: [], entries: [], gaps: [])
+        }
+        if let view {
+            entries = reviews.selectedPath.map { path in
+                ReviewResults.cards(in: view, path: path).map {
+                    ReviewCardEntry(afterRow: $0.afterRow, card: $0.card, firstRow: $0.firstRow)
+                }
+            } ?? []
+            outside = ReviewResults.outsideDiff(view)
+        } else {
+            entries = []
+            outside = []
+        }
+        layOut()
+        // A diff read again stays where it is scrolled.
+        if isAnotherFile { jumpToComment() }
+    }
+
+    /// Works out what of the file shows. The diff is replaced only when its lines differ.
+    private func layOut() {
+        let next = ReviewDiffFocus.of(
+            rows: rows, entries: entries, revealed: revealed, full: showsFullDiff)
+        if next.rows != focus.rows { revision = UUID() }
+        focus = next
+    }
+
+    private func jumpToComment() {
+        jump = ReviewCardEntry.jumpTarget(entries).map { DiffJump(cardID: $0, token: UUID()) }
+    }
+
+    private func moveSelection(by delta: Int, in files: [ReviewViewFile]) {
+        if let next = ReviewFileTree.path(
+            movingBy: delta, from: reviews.selectedPath, in: files, hasOutside: !outside.isEmpty,
+            collapsed: collapsedFolderPaths)
+        {
+            reviews.selectedPath = next
+        }
     }
 
     private func updateKeyboardFocus() {

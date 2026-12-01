@@ -103,10 +103,89 @@ final class ReviewStartSheetTests: XCTestCase {
         let review = try create(topic, in: tab)
         tab.switchCheckout(to: linked.path)
 
-        await tab.reviewCreated(review, defaults: defaults)
+        await tab.reviewCreated(review, agents: agents(enabled: false), defaults: defaults)
 
         assertOpened(review, in: tab)
         XCTAssertTrue(tab.toasts.isEmpty)
+    }
+
+    func testACreatedReviewOpensAndStartsItsRun() async throws {
+        let stand = try ReviewAgentStandIn()
+        defer { stand.remove(); defaults.removePersistentDomain(forName: suite) }
+        let runner = ReviewRunner()
+        defer { runner.shutdown() }
+        let tab = try RepoTab(url: stand.repo, reviewRunner: runner)
+        defer { tab.stopWatcher() }
+        let review = try stand.createReview(in: tab.session)
+        try stand.letTheAgentAnswer()
+
+        await tab.reviewCreated(review, agents: try stand.agents(), defaults: defaults)
+
+        XCTAssertTrue(tab.reviewTab.isSelected)
+        let key = ReviewRunner.Key(repository: tab.commonDir, reviewID: review.id)
+        await runner.wait(for: key)
+        try await stand.waitFor("the tab to show the result") {
+            if case let .loaded(view) = tab.reviewTab.content { return !view.detail.comments.isEmpty }
+            return false
+        }
+    }
+
+    /// The agent's copy of the code is GitCraft's own: nothing may switch to it, unlock it,
+    /// or remove it from under the agent.
+    func testAReviewsCopyIsNotListedAmongTheWorktrees() async throws {
+        let stand = try ReviewAgentStandIn()
+        defer { stand.remove() }
+        let runner = ReviewRunner()
+        defer { runner.shutdown() }
+        let tab = try RepoTab(url: stand.repo, reviewRunner: runner)
+        defer { tab.stopWatcher() }
+        let review = try stand.createReview(in: tab.session)
+        tab.startReviewRun(review.id, agents: try stand.agents())
+        try await stand.waitFor("the agent") { stand.agentStarted }
+        XCTAssertEqual(try tab.session.listWorktreeEntries().count, 2)
+
+        let opened = try RepoTab(url: stand.repo, reviewRunner: runner)
+        defer { opened.stopWatcher() }
+        tab.refreshWorktrees()
+        // The sweep fills in what the first listing leaves out, so its end can be seen.
+        try await stand.waitFor("the worktrees") { tab.worktrees.count == 1 }
+        try await Task.sleep(nanoseconds: 500_000_000)
+
+        XCTAssertEqual(tab.worktrees.map(\.isMain), [true])
+        XCTAssertEqual(opened.worktrees.map(\.isMain), [true])
+        try stand.letTheAgentAnswer()
+        await runner.wait(for: ReviewRunner.Key(repository: tab.commonDir, reviewID: review.id))
+    }
+
+    /// The app stays running when its windows close, so a review carries on.
+    func testClosingATabLeavesItsReviewRunning() async throws {
+        let stand = try ReviewAgentStandIn()
+        defer { stand.remove() }
+        let runner = ReviewRunner()
+        defer { runner.shutdown() }
+        let tab = try RepoTab(url: stand.repo, reviewRunner: runner)
+        let review = try stand.createReview(in: tab.session)
+        let key = ReviewRunner.Key(repository: tab.commonDir, reviewID: review.id)
+        tab.startReviewRun(review.id, agents: try stand.agents())
+        try await stand.waitFor("the agent") { stand.agentStarted }
+
+        tab.stopWatcher()
+
+        XCTAssertEqual(runner.active[key]?.stage, .running)
+        try stand.letTheAgentAnswer()
+        await runner.wait(for: key)
+        XCTAssertEqual(runner.outcomes[key], .saved)
+    }
+
+    func testWithAIOffNoRunStarts() throws {
+        let runner = ReviewRunner()
+        let tab = try RepoTab(url: repo, reviewRunner: runner)
+        defer { tab.stopWatcher() }
+        let review = try create(topic, in: tab)
+
+        tab.startReviewRun(review.id, agents: agents(enabled: false))
+
+        XCTAssertTrue(runner.active.isEmpty)
     }
 
     func testBaseSearchIgnoresCaseAndKeepsTheOrder() {

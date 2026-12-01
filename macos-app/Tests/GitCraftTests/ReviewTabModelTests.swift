@@ -7,6 +7,13 @@ private final class LoadGate: @unchecked Sendable {
     let release = DispatchSemaphore(value: 0)
 }
 
+private final class Count: @unchecked Sendable {
+    private let lock = NSLock()
+    private var reads = 0
+    var value: Int { lock.withLock { reads } }
+    func add() { lock.withLock { reads += 1 } }
+}
+
 @MainActor
 final class ReviewTabModelTests: XCTestCase {
     private var root: URL!
@@ -68,6 +75,165 @@ final class ReviewTabModelTests: XCTestCase {
     private func loadedID(_ model: ReviewTabModel) -> String? {
         guard case let .loaded(view) = model.content else { return nil }
         return view.detail.review.id
+    }
+
+    private func counting(_ count: Count) -> ReviewTabModel.Loader {
+        { session, id in
+            count.add()
+            return try session.reviewView(reviewId: id)
+        }
+    }
+
+    func testAnUnchangedReviewIsNotReadAgain() async throws {
+        try create(topic)
+        let count = Count()
+        let model = tabModel(loader: counting(count))
+        model.isSelected = true
+        await model.reload(branchTips: ["refs/heads/topic": "a"])
+
+        await model.reload(branchTips: ["refs/heads/topic": "a"])
+        await model.reload()
+
+        XCTAssertEqual(count.value, 1)
+        await model.reload(force: true)
+        XCTAssertEqual(count.value, 2)
+    }
+
+    func testAChangedReviewOrBranchIsReadAgain() async throws {
+        let review = try create(topic)
+        let count = Count()
+        let model = tabModel(loader: counting(count))
+        model.isSelected = true
+        await model.reload(branchTips: ["refs/heads/topic": "a"])
+
+        await model.reload(branchTips: ["refs/heads/topic": "b"])
+        XCTAssertEqual(count.value, 2, "the branch moved")
+
+        await model.reload(branchTips: [:])
+        XCTAssertEqual(count.value, 3, "the branch is gone")
+
+        Thread.sleep(forTimeInterval: 0.01)
+        _ = try session.addReviewComment(
+            reviewId: review.id,
+            comment: NewReviewComment(path: "b.txt", lineStart: 1, lineEnd: 1, body: "Look"))
+        await model.reload()
+        XCTAssertEqual(count.value, 4, "the review changed")
+    }
+
+    func testRefreshesWhileReadingCoalesce() async throws {
+        try create(topic)
+        let count = Count()
+        let gate = LoadGate()
+        let model = tabModel { session, id in
+            count.add()
+            if count.value == 1 {
+                gate.started.signal()
+                gate.release.wait()
+            }
+            return try session.reviewView(reviewId: id)
+        }
+        model.isSelected = true
+        let first = Task { await model.reload(branchTips: ["refs/heads/topic": "a"]) }
+        await Task.detached { gate.started.wait() }.value
+
+        let more = ["b", "c", "d"].map { tip in
+            Task { await model.reload(branchTips: ["refs/heads/topic": tip]) }
+        }
+        for _ in 0..<10 { await Task.yield() }
+        gate.release.signal()
+        await first.value
+        for task in more { await task.value }
+
+        XCTAssertEqual(count.value, 2)
+    }
+
+    func testAnEqualListPublishesNothing() async throws {
+        try create(topic)
+        let model = tabModel()
+        model.isSelected = true
+        await model.reload()
+        var changes = 0
+        let watching = model.objectWillChange.sink { changes += 1 }
+        defer { watching.cancel() }
+
+        await model.reload()
+
+        XCTAssertEqual(changes, 0)
+    }
+
+    /// A review worktree with no run behind it, as a crash leaves one.
+    private func leftBehind(_ name: String) throws -> URL {
+        let folder = URL(fileURLWithPath: session.commonDir())
+            .appendingPathComponent("gitcraft/worktrees/\(name)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: folder.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try git(["worktree", "add", "-q", "--detach", folder.path, "topic"], in: repo)
+        return folder
+    }
+
+    func testALeftOverCopyIsListedAndRemovedOnlyWhenAsked() async throws {
+        try create(topic)
+        let first = try leftBehind("run-one")
+        let model = tabModel()
+        await model.reload()
+        XCTAssertEqual(model.leftovers.map(\.runId), ["run-one"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: first.path))
+
+        model.askToRemoveLeftovers()
+        // Left behind after the question was put, so not part of it.
+        let second = try leftBehind("run-two")
+        await model.removeLeftovers(try XCTUnwrap(model.leftoversAsked).map(\.runId))
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: first.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: second.path))
+        XCTAssertEqual(model.leftovers.map(\.runId), ["run-two"])
+        XCTAssertNil(model.failure)
+    }
+
+    func testACopyThatCannotBeRemovedSaysWhy() async throws {
+        try create(topic)
+        let model = tabModel()
+        await model.reload()
+
+        await model.removeLeftovers(["not-there"])
+
+        XCTAssertNotNil(model.failure)
+    }
+
+    func testAHiddenFileIsNotLeftSelected() async throws {
+        try git(["switch", "topic"], in: repo)
+        try "z\n".write(to: repo.appendingPathComponent("z.txt"), atomically: true, encoding: .utf8)
+        try git(["add", "z.txt"], in: repo)
+        try git(["commit", "-m", "z"], in: repo)
+        try git(["switch", "main"], in: repo)
+        let review = try create(topic)
+        let model = tabModel()
+        model.isSelected = true
+        await model.reload()
+        XCTAssertEqual(model.selectedPath, "b.txt")
+
+        _ = try session.addReviewComment(
+            reviewId: review.id,
+            comment: NewReviewComment(path: "z.txt", lineStart: 1, lineEnd: 1, body: "Look"))
+        await model.reload(force: true)
+
+        XCTAssertEqual(model.selectedPath, "z.txt")
+    }
+
+    func testTheListIsNeverSeenWithoutAShownReview() async throws {
+        try create(topic)
+        let model = tabModel()
+        var shownWhenListed: [Bool] = []
+        // A published list says so as it changes. What shows is looked at in the next step.
+        let watching = model.$summaries.dropFirst().sink { _ in
+            DispatchQueue.main.async { shownWhenListed.append(model.shownID != nil) }
+        }
+        defer { watching.cancel() }
+
+        await model.reload()
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        XCTAssertEqual(shownWhenListed, [true])
     }
 
     func testNoReviewsMeansNoTab() async {
@@ -266,7 +432,7 @@ final class ReviewTabModelTests: XCTestCase {
         XCTAssertEqual(model.selectedPath, "z.txt")
 
         model.selectedPath = "gone.txt"
-        await model.reload()
+        await model.reload(force: true)
         XCTAssertEqual(model.selectedPath, "b.txt")
     }
 }

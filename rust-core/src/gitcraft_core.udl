@@ -956,6 +956,10 @@ interface RepoSession {
   [Throws=GitCraftError]
   void discard_review_run([ByRef] string review_id, [ByRef] string run_id);
   [Throws=GitCraftError]
+  void abandon_review_runs_for_quit([ByRef] string review_id);
+  [Throws=GitCraftError]
+  u32 remove_discarded_review_worktrees();
+  [Throws=GitCraftError]
   sequence<ReviewLeftoverWorktree> abandoned_review_worktrees();
   [Throws=GitCraftError]
   void remove_abandoned_review_worktree([ByRef] string run_id);
