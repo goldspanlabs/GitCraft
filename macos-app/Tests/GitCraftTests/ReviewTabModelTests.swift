@@ -580,11 +580,12 @@ final class ReviewTabModelTests: XCTestCase {
         let (model, review, _) = try await copying(copied)
         let comments = URL(fileURLWithPath: session.commonDir())
             .appendingPathComponent("gitcraft/reviews/\(review.id)/comments.json")
+        await model.copyPrompt()
         try "not json".write(to: comments, atomically: true, encoding: .utf8)
 
         await model.copyPrompt()
 
-        XCTAssertEqual(copied.texts, [])
+        XCTAssertEqual(copied.texts.count, 1, "only the copy that worked")
         XCTAssertNotNil(model.failure)
         XCTAssertNil(model.copiedID)
     }
@@ -615,5 +616,34 @@ final class ReviewTabModelTests: XCTestCase {
 
         XCTAssertEqual(copied.texts.count, 1)
         XCTAssertFalse(copied.texts.first?.contains("Still open") ?? true)
+    }
+
+    func testAnEarlierCopyDoesNotOverwriteALaterOne() async throws {
+        let first = try create(other)
+        let second = try create(topic)
+        let gate = LoadGate()
+        let copied = Copied()
+        let model = ReviewTabModel(
+            session: session, defaults: defaults,
+            exporter: { _, review in
+                if review == first.id {
+                    gate.started.signal()
+                    gate.release.wait()
+                }
+                return review
+            },
+            copy: { copied.texts.append($0) })
+        await model.reload()
+        await model.show(first.id)
+
+        let earlier = Task { await model.copyPrompt() }
+        await Task.detached { gate.started.wait() }.value
+        await model.show(second.id)
+        await model.copyPrompt()
+        gate.release.signal()
+        await earlier.value
+
+        XCTAssertEqual(copied.texts, [second.id])
+        XCTAssertEqual(model.copiedID, second.id)
     }
 }

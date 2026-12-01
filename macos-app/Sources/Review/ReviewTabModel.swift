@@ -19,6 +19,8 @@ final class ReviewTabModel: ObservableObject {
         _ session: RepoSession, _ reviewID: String, _ commentID: String, _ status: ReviewCommentStatus
     ) throws -> Void
 
+    typealias Exporter = @Sendable (_ session: RepoSession, _ reviewID: String) throws -> String
+
     /// The review shown last, for each repository.
     static let shownKey = "shownReviews"
 
@@ -49,11 +51,13 @@ final class ReviewTabModel: ObservableObject {
     private let defaults: UserDefaults
     private let loader: Loader
     private let saver: Saver
+    private let exporter: Exporter
     /// The writes under way, by comment, which a copy waits for.
     private var saves: [String: Task<Void, Error>] = [:]
     private let copy: @MainActor (String) -> Void
     private let copiedFor: Duration
-    /// Counts copies, so that an earlier one does not cut a later one's notice short.
+    /// Counts copies, so that an earlier one neither overwrites a later one nor cuts its
+    /// notice short.
     private var copies = 0
     /// Bumped by every change to what shows, so that a late read of a diff changes nothing.
     private var generation = 0
@@ -74,7 +78,7 @@ final class ReviewTabModel: ObservableObject {
 
     init(
         session: RepoSession, defaults: UserDefaults = .standard, loader: Loader? = nil,
-        saver: Saver? = nil,
+        saver: Saver? = nil, exporter: Exporter? = nil,
         copy: @escaping @MainActor (String) -> Void = { Clipboard.copy($0) },
         copiedFor: Duration = .seconds(2)
     ) {
@@ -84,6 +88,7 @@ final class ReviewTabModel: ObservableObject {
         self.saver = saver ?? {
             _ = try $0.setReviewCommentStatus(reviewId: $1, commentId: $2, status: $3)
         }
+        self.exporter = exporter ?? { try $0.exportReviewPrompt(reviewId: $1, commentIds: nil) }
         self.copy = copy
         self.copiedFor = copiedFor
     }
@@ -281,20 +286,22 @@ final class ReviewTabModel: ObservableObject {
     func copyPrompt() async {
         guard let reviewID = shownID else { return }
         failure = nil
+        copiedID = nil
+        // Numbered before anything is awaited: the latest press wins.
+        copies += 1
+        let this = copies
         // A comment just resolved must not go out as unresolved.
         for save in Array(saves.values) { _ = await save.result }
         let session = self.session
+        let exporter = self.exporter
         do {
-            let prompt = try await Task.detached {
-                try session.exportReviewPrompt(reviewId: reviewID, commentIds: nil)
-            }.value
+            let prompt = try await Task.detached { try exporter(session, reviewID) }.value
+            guard copies == this else { return }
             copy(prompt)
         } catch {
-            if shownID == reviewID { failure = error.displayMessage }
+            if copies == this, shownID == reviewID { failure = error.displayMessage }
             return
         }
-        copies += 1
-        let this = copies
         copiedID = reviewID
         let wait = copiedFor
         Task {
