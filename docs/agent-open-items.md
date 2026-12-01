@@ -18,7 +18,7 @@ Everything the agent pull requests and specs left open, kept in one place so it 
 | C7 | If recording a failed preparation also fails, the run stays running until the app quits. | #97 | no |
 | C8 | One unreadable review stops the leftover-worktree list from loading. | #97 | no |
 | C9 | A worktree can briefly be listed as left over while its run is saved, and the notice can flash as a run ends. | #97, #98, #101 | no |
-| C10 | A second running copy of the app shows a change only when its Review tab is next selected, and keeps showing an earlier failure after the other copy's later run ended. | #101 | no |
+| C10 | A second running copy of the app shows a change only when its Review tab is next selected. | #101 | no |
 | C11 | A comment written by a person would be labelled "Reviewer". The app cannot create one yet. | #101 | no |
 | C12 | A lone carriage return in a quoted reply or explanation is not split into quoted lines in *Copy as Prompt*. | P9a | no |
 

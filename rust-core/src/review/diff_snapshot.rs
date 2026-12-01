@@ -2,7 +2,7 @@
 //! `docs/agent-phase2-spec.md`, "Snapshots"). It leaves out the same files the agent is not
 //! sent, so a secret is never written under `.git/gitcraft/`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{
     context::ReviewPlan,
@@ -72,17 +72,8 @@ impl RepoSession {
             Some(MAX_FILE_BYTES),
             &mut left_out,
         )?;
-        for file in &candidates {
-            let reason = left_out.iter().find_map(|entry| {
-                entry
-                    .strip_prefix(file.path.as_str())?
-                    .strip_prefix(" (")?
-                    .strip_suffix(')')
-            });
-            if let Some(reason) = reason {
-                reasons.insert(&file.path, reason.to_owned());
-            }
-        }
+        let candidate_paths: HashSet<&str> = candidates.iter().map(|f| f.path.as_str()).collect();
+        reasons.extend(omission_reasons(&left_out, &candidate_paths));
 
         // Indexed by path once, since a diff can have many thousands of files.
         // A file can have two sections, as when it becomes a link.
@@ -133,5 +124,61 @@ impl RepoSession {
             },
             patch,
         })
+    }
+}
+
+/// The reason each omitted file was left out. An entry reads "path (reason)", and a path may
+/// hold " (" itself, so every place it could split is tried against the known paths. Read
+/// once, since a diff can have many thousands of files.
+fn omission_reasons<'a>(left_out: &[String], paths: &HashSet<&'a str>) -> HashMap<&'a str, String> {
+    let mut reasons = HashMap::new();
+    for entry in left_out {
+        let Some(inner) = entry.strip_suffix(')') else {
+            continue;
+        };
+        for (at, _) in inner.match_indices(" (") {
+            if let Some(&path) = paths.get(&inner[..at]) {
+                reasons.insert(path, inner[at + 2..].to_owned());
+            }
+        }
+    }
+    reasons
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashSet, time::Instant};
+
+    use super::omission_reasons;
+
+    #[test]
+    fn each_omitted_file_gets_its_reason_even_when_its_name_holds_parentheses() {
+        let paths: HashSet<&str> = ["a.txt", "b (1).txt", "kept.txt"].into_iter().collect();
+        let left_out = vec![
+            "a.txt (too large)".to_owned(),
+            "b (1).txt (over the total size)".to_owned(),
+        ];
+
+        let reasons = omission_reasons(&left_out, &paths);
+
+        assert_eq!(reasons.get("a.txt").map(String::as_str), Some("too large"));
+        assert_eq!(
+            reasons.get("b (1).txt").map(String::as_str),
+            Some("over the total size")
+        );
+        assert!(!reasons.contains_key("kept.txt"));
+    }
+
+    #[test]
+    fn many_omitted_files_are_not_looked_up_one_by_one() {
+        let names: Vec<String> = (0..20_000).map(|i| format!("dir/file{i}.txt")).collect();
+        let paths: HashSet<&str> = names.iter().map(String::as_str).collect();
+        let left_out: Vec<String> = names.iter().map(|n| format!("{n} (too large)")).collect();
+
+        let started = Instant::now();
+        let reasons = omission_reasons(&left_out, &paths);
+
+        assert_eq!(reasons.len(), 20_000);
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
     }
 }

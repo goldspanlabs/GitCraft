@@ -39,7 +39,10 @@ enum ReviewRunStatus: Equatable {
         }
         let cancelled = ReviewRunStatus.cancelled(
             reviewed: runs.contains { $0.kind == .review && $0.state == .succeeded })
-        // A start that failed leaves no record, so what happened here comes first.
+        // A review recorded after the run this outcome is about, by another GitCraft, has the
+        // last word. An outcome with no record, or whose record is not read yet, still comes
+        // first: a start that failed leaves no record.
+        let outcome = Self.isSuperseded(outcome: outcomeRun, in: runs) ? nil : outcome
         switch outcome {
         case let .failed(why): return .problem(why)
         case let .tampered(failures): return .problem(tamperedText(failures))
@@ -62,6 +65,12 @@ enum ReviewRunStatus: Equatable {
         case .tampered:
             return .problem([tampered, latest.error].compactMap { $0 }.joined(separator: " "))
         }
+    }
+
+    /// Whether a review run is recorded after the one an outcome is about.
+    private static func isSuperseded(outcome run: String?, in runs: [ReviewRun]) -> Bool {
+        guard let run, let index = runs.firstIndex(where: { $0.id == run }) else { return false }
+        return runs[(index + 1)...].contains { $0.kind == .review }
     }
 
     /// The header's button, if there is anything to do.

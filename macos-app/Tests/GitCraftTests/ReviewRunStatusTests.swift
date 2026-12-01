@@ -112,6 +112,30 @@ final class ReviewRunStatusTests: XCTestCase {
     }
 
     /// A reply starts straight after a review run, before its record is read again.
+    /// Another GitCraft's later review ended well, so an earlier failure here is old news.
+    func testALaterReviewRecordedElsewhereOutranksAnEarlierFailureHere() {
+        let mine = run(.failed, error: "Broken.")
+        let theirs = run(.succeeded)
+        for outcome in [ReviewRunner.Outcome.failed("Broken."), .cancelled, .tampered(["x"])] {
+            XCTAssertEqual(status([mine, theirs], outcome: outcome, about: mine), .reviewed, "\(outcome)")
+        }
+        // A later one that failed or was cancelled is the latest word too.
+        XCTAssertEqual(
+            status([mine, run(.cancelled)], outcome: .failed("Broken."), about: mine),
+            .cancelled(reviewed: false))
+    }
+
+    /// What this GitCraft has not read back yet, or never recorded, still comes first.
+    func testAFailureNotYetReadBackOrNeverRecordedStillShows() {
+        let earlier = run(.succeeded)
+        let mine = run(.failed)
+        // Its record is not in the list yet.
+        XCTAssertEqual(
+            status([earlier], outcome: .failed("Broken."), about: mine), .problem("Broken."))
+        // It has no record at all.
+        XCTAssertEqual(status([earlier], outcome: .failed("Not found.")), .problem("Not found."))
+    }
+
     func testAReviewRunThatEndedHereIsNotElsewhere() {
         let mine = run(.running)
 

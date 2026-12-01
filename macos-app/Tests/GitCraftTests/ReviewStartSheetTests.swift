@@ -167,7 +167,8 @@ final class ReviewStartSheetTests: XCTestCase {
         let review = try stand.createReview(in: tab.session)
         let key = ReviewRunner.Key(repository: tab.commonDir, reviewID: review.id)
         tab.startReviewRun(review.id, agents: try stand.agents())
-        try await stand.waitFor("the agent") { stand.agentStarted }
+        // The stage follows the agent's first events, a moment after it starts.
+        try await stand.waitFor("the run") { runner.active[key]?.stage == .running }
 
         tab.stopWatcher()
 
