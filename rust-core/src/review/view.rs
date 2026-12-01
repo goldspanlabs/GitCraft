@@ -155,6 +155,21 @@ pub fn files_of(
         .collect()
 }
 
+/// The merge base and head of the diff a review shows: that of the latest successful review,
+/// or of its first snapshot before there is one. `review.head_oid` is not it, since it moves
+/// when a run starts, whether or not the run succeeds.
+pub(super) fn shown_diff(detail: &ReviewDetail) -> Result<(String, String), GitCraftError> {
+    match latest_review(&detail.runs) {
+        Some(run) => Ok((run.merge_base_oid.clone(), run.head_oid.clone())),
+        None => detail
+            .review
+            .snapshots
+            .first()
+            .map(|s| (s.merge_base_oid.clone(), s.head_oid.clone()))
+            .ok_or_else(|| GitCraftError::message("This review has no saved diff.")),
+    }
+}
+
 /// Puts a comment on the diff of `head_oid`, and counts it against its file.
 fn place(
     files: &mut [ReviewViewFile],
@@ -193,15 +208,7 @@ impl RepoSession {
     /// the review's first snapshot before there is one.
     pub fn review_view(&self, review_id: &str) -> Result<ReviewView, GitCraftError> {
         let detail = self.open_review(review_id)?;
-        let (merge_base_oid, head_oid) = match latest_review(&detail.runs) {
-            Some(run) => (run.merge_base_oid.clone(), run.head_oid.clone()),
-            None => detail
-                .review
-                .snapshots
-                .first()
-                .map(|s| (s.merge_base_oid.clone(), s.head_oid.clone()))
-                .ok_or_else(|| GitCraftError::message("This review has no saved diff."))?,
-        };
+        let (merge_base_oid, head_oid) = shown_diff(&detail)?;
         let (header, patch) =
             self.review_store()
                 .read_snapshot(review_id, &merge_base_oid, &head_oid)?;

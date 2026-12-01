@@ -5,6 +5,7 @@ use super::{
     context::{ContextRequest, ReviewContextPreview, ReviewRefChoice},
     markdown::{review_as_markdown, review_as_prompt, Selection},
     store::now_ms,
+    view::shown_diff,
     FinishedReview, ReviewComment, ReviewCommentOrigin, ReviewCommentPatch, ReviewCommentStatus,
     ReviewDecision, ReviewDetail, ReviewInstruction, ReviewMessage, ReviewMessageKind,
     ReviewMessageRole, ReviewMessageState, ReviewPointer, ReviewSettings, ReviewSeverity,
@@ -25,7 +26,7 @@ pub struct NewReviewComment {
 }
 
 impl RepoSession {
-    /// Adds the user's comment on the commit that was last reviewed, which is the one shown.
+    /// Adds the user's comment on the commit whose diff is shown.
     pub fn add_review_comment(
         &self,
         review_id: &str,
@@ -41,6 +42,7 @@ impl RepoSession {
             .take(MAX_TITLE_CHARS)
             .collect();
         let detail = self.open_review(review_id)?;
+        let (_, head_oid) = shown_diff(&detail)?;
         self.review_store().add_comment(
             review_id,
             ReviewComment {
@@ -48,7 +50,7 @@ impl RepoSession {
                 review_id: String::new(),
                 run_id: None,
                 origin: ReviewCommentOrigin::Human,
-                commit_oid: detail.reviewed_head().to_owned(),
+                commit_oid: head_oid,
                 path: comment.path,
                 line_start: comment.line_start,
                 line_end: comment.line_end,

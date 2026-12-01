@@ -210,3 +210,18 @@ fn store_calls_reach_the_review() {
     session.delete_review(id).unwrap();
     assert!(session.list_reviews().unwrap().is_empty());
 }
+
+#[test]
+fn a_new_comment_is_on_the_diff_shown_after_a_first_review_fails() {
+    let (repo, session, review) = reviewed_fixture();
+    move_topic(repo.path());
+    let run = session.prepare_review_run(&review.id, options()).unwrap();
+    finish(&session, &review, &run, done(RunState::Failed, ""));
+    let comment = session
+        .add_review_comment(&review.id, new_comment("Mine"))
+        .unwrap();
+    let view = session.review_view(&review.id).unwrap();
+    assert_eq!(comment.commit_oid, view.head_oid);
+    assert!(!view.comments[0].outdated);
+    assert!(view.comments[0].row_index.is_some());
+}
