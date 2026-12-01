@@ -56,7 +56,6 @@ final class ReviewStartModel: ObservableObject {
         let branch = self.branch
         isLoading = true
         failure = nil
-        defer { isLoading = false }
         do {
             let (candidates, suggested, reviews) = try await Task.detached {
                 (
@@ -72,12 +71,16 @@ final class ReviewStartModel: ObservableObject {
                 .filter { $0.branch == branch.name && $0.state == .active }
                 .map { Self.shortName($0.baseRef) }
                 .filter { seen.insert($0).inserted }
+            // From here the bases can be chosen, and a slow plan for the first one must not
+            // hold back another.
+            isLoading = false
             if let initial = ReviewPreferences.initialBase(
                 remembered: preferences.base(for: branch), candidates: candidates, suggested: suggested)
             {
                 await choose(initial)
             }
         } catch {
+            isLoading = false
             failure = error.displayMessage
         }
     }

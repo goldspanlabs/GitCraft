@@ -187,6 +187,30 @@ final class ReviewStartModelTests: XCTestCase {
         XCTAssertEqual(model.plan?.commitCount, 1)
     }
 
+    func testASlowFirstPlanDoesNotHoldBackABaseChosenSince() async throws {
+        let gate = PlanGate()
+        let session = self.session!
+        let model = startModel(try agents()) { branch, base in
+            if base.name == "main" {
+                gate.started.signal()
+                gate.release.wait()
+            }
+            return try session.planReview(branch: branch, base: base)
+        }
+        await model.checkAgent()
+        let loading = Task { await model.load() }
+        await Task.detached { gate.started.wait() }.value
+
+        await model.choose(older)
+        let blocker = model.blocker
+        gate.release.signal()
+        await loading.value
+
+        XCTAssertNil(blocker)
+        XCTAssertEqual(model.base, older)
+        XCTAssertEqual(model.plan?.commitCount, 2)
+    }
+
     func testEffortSetsDepthAndModel() async throws {
         let agents = try agents()
         let model = await loaded(agents)
