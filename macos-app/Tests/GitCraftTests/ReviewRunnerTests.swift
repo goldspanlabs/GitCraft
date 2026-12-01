@@ -266,6 +266,53 @@ final class ReviewRunnerTests: XCTestCase {
         XCTAssertEqual(stand.worktrees(), [])
     }
 
+    private func runner(failingDiscards failures: Int, _ tries: Saves) -> ReviewRunner {
+        ReviewRunner(retryDelay: .milliseconds(10), discard: { session, reviewID, runID in
+            if tries.next() <= failures {
+                throw GitCraftError.Message(msg: "The disk is full.")
+            }
+            try session.discardReviewRun(reviewId: reviewID, runId: runID)
+        }, finish: { _, _, _, _ in throw GitCraftError.Message(msg: "Cannot save.") })
+    }
+
+    func testARunThatCannotBeEndedAtOnceIsTriedAgain() async throws {
+        let tries = Saves()
+        runner = runner(failingDiscards: 1, tries)
+        let review = try stand.createReview(in: session)
+        try stand.letTheAgentAnswer()
+
+        start(review, try stand.agents())
+        await runner.wait(for: key(review))
+
+        XCTAssertEqual(tries.count, 2)
+        XCTAssertEqual(try runs(review).map(\.state), [.cancelled])
+        XCTAssertEqual(stand.worktrees(), [])
+    }
+
+    /// Otherwise the record stays active, and the review can never be run again.
+    func testARunThatCouldNotBeEndedIsEndedBeforeTheNextOne() async throws {
+        let tries = Saves()
+        runner = runner(failingDiscards: 3, tries)
+        let review = try stand.createReview(in: session)
+        try stand.letTheAgentAnswer()
+        let agents = try stand.agents()
+        start(review, agents)
+        await runner.wait(for: key(review))
+        guard case let .failed(why) = runner.outcomes[key(review)] else {
+            return XCTFail("\(String(describing: runner.outcomes[key(review)]))")
+        }
+        XCTAssertTrue(why.contains("could not be ended"), why)
+        XCTAssertEqual(try runs(review).map(\.state.isUnderWay), [true])
+
+        start(review, agents)
+        await runner.wait(for: key(review))
+
+        let states = try runs(review).map(\.state)
+        XCTAssertEqual(states.count, 2, "\(states)")
+        XCTAssertEqual(states.first, .cancelled)
+        XCTAssertFalse(states.contains { $0.isUnderWay })
+    }
+
     func testAnEndedRunIsAnnounced() async throws {
         let review = try stand.createReview(in: session)
         var ended: [ReviewRunner.Key] = []
@@ -278,4 +325,8 @@ final class ReviewRunnerTests: XCTestCase {
 
         XCTAssertEqual(ended, [key(review)])
     }
+}
+
+private extension ReviewRunOutcome {
+    var isUnderWay: Bool { self == .queued || self == .running }
 }

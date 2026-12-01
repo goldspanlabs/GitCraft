@@ -10,6 +10,8 @@ final class ReviewQuit {
     }
 
     private let runner: ReviewRunner
+    /// How many reviews are under way.
+    private let reviews: () -> Int
     private let ask: (_ reviews: Int) -> Answer
     private let isSystemShuttingDown: () -> Bool
     private let hide: () -> Void
@@ -18,11 +20,12 @@ final class ReviewQuit {
     private var waiting: AnyCancellable?
 
     init(
-        runner: ReviewRunner, ask: @escaping (Int) -> Answer,
+        runner: ReviewRunner, reviews: (() -> Int)? = nil, ask: @escaping (Int) -> Answer,
         isSystemShuttingDown: @escaping () -> Bool, hide: @escaping () -> Void,
         terminate: @escaping () -> Void
     ) {
         self.runner = runner
+        self.reviews = reviews ?? { runner.runCount }
         self.ask = ask
         self.isSystemShuttingDown = isSystemShuttingDown
         self.hide = hide
@@ -32,14 +35,17 @@ final class ReviewQuit {
     /// The answer to a request to quit.
     func reply() -> NSApplication.TerminateReply {
         // A shutdown or log out is never held up.
-        guard runner.runCount > 0, !isSystemShuttingDown() else { return .terminateNow }
-        switch ask(runner.runCount) {
+        guard reviews() > 0, !isSystemShuttingDown() else { return .terminateNow }
+        switch ask(reviews()) {
         case .quitAndCancel:
             return .terminateNow
         case .stay:
             waiting = nil
             return .terminateCancel
         case .finishInBackground:
+            // Reviews carry on while the question shows. With none left, no run will end to
+            // say it is time to quit.
+            guard reviews() > 0 else { return .terminateNow }
             waiting = runner.ended
                 // In a later step, once the run that ended is fully cleared away.
                 .receive(on: DispatchQueue.main)
@@ -58,7 +64,7 @@ final class ReviewQuit {
     }
 
     private func quitIfDone() {
-        guard waiting != nil, runner.runCount == 0 else { return }
+        guard waiting != nil, reviews() == 0 else { return }
         waiting = nil
         terminate()
     }

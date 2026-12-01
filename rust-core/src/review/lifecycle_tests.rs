@@ -1023,3 +1023,21 @@ fn quitting_leaves_the_runs_of_another_gitcraft_alone() {
     assert!(detail.runs[0].state.is_active());
     assert_eq!(session.remove_discarded_review_worktrees().unwrap(), 0);
 }
+
+/// Preparing runs off the thread that quits. One that has not recorded its run by then must
+/// not do so afterwards, when nothing would mark its copy.
+#[test]
+fn once_quitting_begins_no_run_is_recorded() {
+    let (_repo, session, review) = reviewed_fixture();
+
+    session.abandon_review_runs_for_quit(&review.id).unwrap();
+    let error = session
+        .prepare_review_run(&review.id, options())
+        .unwrap_err()
+        .to_string();
+
+    assert!(error.contains("quitting"), "{error}");
+    let detail = session.review_store().read_review(&review.id).unwrap();
+    assert!(detail.runs.is_empty());
+    assert_eq!(session.list_worktree_entries().unwrap().len(), 1);
+}

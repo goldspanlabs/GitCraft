@@ -70,6 +70,25 @@ final class ReviewQuitTests: XCTestCase {
         XCTAssertEqual(quit.reply(), .terminateNow)
     }
 
+    /// The question stays on screen while reviews carry on. With none left by the answer,
+    /// there is nothing to wait for, and no end of a run will come to say so.
+    func testAReviewThatEndsWhileTheQuestionIsAskedDoesNotKeepTheAppOpen() {
+        var running = 1
+        let quit = ReviewQuit(
+            runner: runner,
+            reviews: { running },
+            ask: { _ in
+                running = 0
+                return .finishInBackground
+            },
+            isSystemShuttingDown: { false },
+            hide: { [unowned self] in hidden += 1 },
+            terminate: { [unowned self] in terminated += 1 })
+
+        XCTAssertEqual(quit.reply(), .terminateNow)
+        XCTAssertEqual(hidden, 0)
+    }
+
     func testComingBackKeepsTheAppOpen() async throws {
         let key = try await startRun()
         let quit = quit(.finishInBackground)

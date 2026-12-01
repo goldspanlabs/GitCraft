@@ -2,7 +2,7 @@
 //! what the run found. The app starts and watches the agent itself, with the supervisor.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, OnceLock, PoisonError},
 };
@@ -251,7 +251,33 @@ impl RepoSession {
     }
 }
 
+/// The repositories, by common Git directory, whose runs are being given up as this
+/// GitCraft quits.
+fn quitting() -> MutexGuard<'static, HashSet<String>> {
+    static QUITTING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    QUITTING
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
 impl RepoSession {
+    /// Records a run, unless quitting has begun. Held across the write, so that every run is
+    /// either on record when quitting looks for runs to give up, or never recorded.
+    fn record_unless_quitting(
+        &self,
+        review_id: &str,
+        run: ReviewRun,
+    ) -> Result<ReviewRun, GitCraftError> {
+        let quitting = quitting();
+        if quitting.contains(&self.common_dir()) {
+            return Err(GitCraftError::message(
+                "No run was started, because GitCraft is quitting.",
+            ));
+        }
+        self.review_store().record_run(review_id, run)
+    }
+
     /// Records a review run of the branch as it is now, saves the diff it is made against,
     /// makes its worktree, and writes the request for the agent. A review has one run at a
     /// time.
@@ -269,7 +295,7 @@ impl RepoSession {
         refuse_empty(&plan)?;
 
         let store = self.review_store();
-        let run = store.record_run(
+        let run = self.record_unless_quitting(
             review_id,
             new_run(
                 ReviewRunKind::Review,
@@ -357,7 +383,7 @@ impl RepoSession {
             .cloned()
             .collect();
 
-        let run = self.review_store().record_run(
+        let run = self.record_unless_quitting(
             review_id,
             new_run(
                 ReviewRunKind::FollowUp,
@@ -653,6 +679,8 @@ impl RepoSession {
     /// prepared. Each is recorded as cancelled, and its worktree is marked for
     /// `remove_discarded_review_worktrees` and not removed here: that can take long.
     pub fn abandon_review_runs_for_quit(&self, review_id: &str) -> Result<(), GitCraftError> {
+        // From here no further run is recorded.
+        quitting().insert(self.common_dir());
         let store = self.review_store();
         let me = owner::current(&self.review_root())?;
         let mine = store

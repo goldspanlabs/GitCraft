@@ -51,15 +51,25 @@ final class ReviewRunner: ObservableObject {
         _ session: RepoSession, _ reviewID: String, _ runID: String, _ snapshot: RunSnapshot
     ) throws -> ReviewRunResult
 
+    typealias Discarder = @Sendable (
+        _ session: RepoSession, _ reviewID: String, _ runID: String
+    ) throws -> Void
+
     private static let activityLines = 20
-    /// How often saving what a run found is tried. The core keeps the run for another try.
-    private static let saveAttempts = 3
+    /// How often saving what a run found, or giving a run up, is tried. The core keeps the run
+    /// for another try.
+    private static let attempts = 3
 
     private let retryDelay: Duration
     private let finisher: Finisher
+    private let discarder: Discarder
+    /// Prepared runs that could not be given up. Each is still on record as under way, which
+    /// stops another run of its review until it is ended.
+    private var stranded: [Key: (session: RepoSession, runID: String)] = [:]
 
-    init(retryDelay: Duration = .seconds(1), finish: Finisher? = nil) {
+    init(retryDelay: Duration = .seconds(1), discard: Discarder? = nil, finish: Finisher? = nil) {
         self.retryDelay = retryDelay
+        discarder = discard ?? { try $0.discardReviewRun(reviewId: $1, runId: $2) }
         finisher = finish ?? { try $0.finishReviewRun(reviewId: $1, runId: $2, snapshot: $3) }
     }
 
@@ -116,9 +126,15 @@ final class ReviewRunner: ObservableObject {
         for run in underWay.values where run.agentRunID != nil {
             run.agents.stopRuns()
         }
+        // Also those that could not be ended before: their records are still active.
+        var sessions = stranded.mapValues(\.session)
         for (key, run) in underWay {
-            try? run.session.abandonReviewRunsForQuit(reviewId: key.reviewID)
+            sessions[key] = run.session
+        }
+        for (key, session) in sessions {
+            try? session.abandonReviewRunsForQuit(reviewId: key.reviewID)
             runs[key]?.preparedID = nil
+            stranded[key] = nil
         }
     }
 
@@ -136,6 +152,11 @@ final class ReviewRunner: ObservableObject {
         }
         do {
             let reviewID = key.reviewID
+            // A run left on record by an earlier failure is ended before another starts.
+            if let left = stranded[key] {
+                try await giveUp(left.runID, of: reviewID, session: left.session)
+                stranded[key] = nil
+            }
             let saved = try await Task.detached {
                 try session.readReview(reviewId: reviewID).review.settings.agent
             }.value
@@ -193,14 +214,19 @@ final class ReviewRunner: ObservableObject {
             guard runs[key]?.preparedID != nil else { return }
             guard let snapshot else {
                 await discard(key, session: session)
-                outcomes[key] = Task.isCancelled ? .cancelled : .failed("The agent's run was lost.")
+                // A run that could not be given up has said so.
+                if stranded[key] == nil {
+                    outcomes[key] = Task.isCancelled ? .cancelled : .failed("The agent's run was lost.")
+                }
                 return
             }
             if active[key]?.stage != .cancelling { active[key]?.stage = .saving }
             try await save(key, session: session, runID: prepared.runId, snapshot: snapshot)
         } catch {
-            // An error met while stopping is part of stopping.
-            outcomes[key] = Task.isCancelled ? .cancelled : .failed(error.displayMessage)
+            guard outcomes[key] == nil else { return }
+            // An error met while stopping is part of stopping, unless it leaves a run behind.
+            outcomes[key] = Task.isCancelled && stranded[key] == nil
+                ? .cancelled : .failed(error.displayMessage)
         }
     }
 
@@ -237,7 +263,7 @@ final class ReviewRunner: ObservableObject {
             } catch {
                 // Shutting down may have discarded it meanwhile.
                 guard runs[key]?.preparedID != nil else { return }
-                if attempt < Self.saveAttempts {
+                if attempt < Self.attempts {
                     attempt += 1
                     // In a task of its own: a cancelled task's sleep would end at once.
                     let delay = retryDelay
@@ -251,6 +277,7 @@ final class ReviewRunner: ObservableObject {
                         .contains { $0.id == runID && $0.state == .succeeded } == true
                 }.value
                 if saved {
+                    stranded[key] = nil
                     outcomes[key] = .saved
                     return
                 }
@@ -259,13 +286,35 @@ final class ReviewRunner: ObservableObject {
         }
     }
 
+    /// Gives up the prepared run of `key`. If that keeps failing, the run is remembered and
+    /// the failure shown.
     private func discard(_ key: Key, session: RepoSession) async {
         guard let id = runs[key]?.preparedID else { return }
         runs[key]?.preparedID = nil
-        let reviewID = key.reviewID
-        await Task.detached {
-            try? session.discardReviewRun(reviewId: reviewID, runId: id)
-        }.value
+        do {
+            try await giveUp(id, of: key.reviewID, session: session)
+        } catch {
+            stranded[key] = (session, id)
+            outcomes[key] = .failed(
+                "The run could not be ended: \(error.displayMessage) Try again to end it.")
+        }
+    }
+
+    private func giveUp(_ runID: String, of reviewID: String, session: RepoSession) async throws {
+        let discarder = self.discarder
+        let delay = retryDelay
+        var attempt = 1
+        while true {
+            do {
+                try await Task.detached { try discarder(session, reviewID, runID) }.value
+                return
+            } catch {
+                guard attempt < Self.attempts else { throw error }
+                attempt += 1
+                // In a task of its own: a cancelled task's sleep would end at once.
+                await Task.detached { try? await Task.sleep(for: delay) }.value
+            }
+        }
     }
 
     private static func outcome(of result: ReviewRunResult) -> Outcome {
