@@ -99,6 +99,9 @@ enum FileProblem {
     Missing,
     Newer(u32),
     Damaged(String),
+    /// It could not be opened or read, which says nothing about what it holds, such as when
+    /// permission is missing or the system is out of file handles. It is never moved.
+    Unreadable(String),
 }
 
 impl FileProblem {
@@ -108,6 +111,9 @@ impl FileProblem {
             FileProblem::Newer(_) => GitCraftError::message(
                 "This review was made by a newer version of GitCraft, so it was left unchanged.",
             ),
+            FileProblem::Unreadable(reason) => GitCraftError::message(format!(
+                "The review's {what} could not be read ({reason}). It was left as it is."
+            )),
             FileProblem::Damaged(reason) => GitCraftError::message(format!(
                 "The review's {what} could not be read ({reason}). The file was kept, renamed to end in .corrupt."
             )),
@@ -199,7 +205,7 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, FileProblem> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err(FileProblem::Missing),
-        Err(err) => return Err(FileProblem::Damaged(err.to_string())),
+        Err(err) => return Err(FileProblem::Unreadable(err.to_string())),
     };
     let value: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|e| FileProblem::Damaged(e.to_string()))?;
@@ -560,6 +566,7 @@ impl ReviewStore {
                         Err(FileProblem::Missing) => ReviewProblem::Damaged {
                             reason: "the main file is missing".into(),
                         },
+                        Err(FileProblem::Unreadable(reason)) => ReviewProblem::Damaged { reason },
                         Err(FileProblem::Damaged(reason)) => {
                             self.quarantine::<Review>(&path, false);
                             ReviewProblem::Damaged { reason }

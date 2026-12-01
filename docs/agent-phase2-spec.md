@@ -801,6 +801,7 @@ The core now carries a run from start to finish. Nothing is in the UDL yet (P4b)
 - Findings are checked against the files saved in the snapshot, which can be more than the prompt had room for.
 - An answer is read against the comments as they were sent. A saved result or reply wins over cancelling and over abandoned-run recovery, which wait when it cannot be read.
 - A reply to a comment removed during its run is not saved, and the run fails.
+- A review file that cannot be opened or read is left where it is. Only a file whose contents are wrong is set aside as damaged.
 - The left-over worktree list reads every review's runs, including a review that cannot be opened, and gives an error if a runs file cannot be read.
 - A run recorded as tampered lists the failed checks only in the result of the call that finished it. The record's error holds their descriptions.
 

@@ -2235,3 +2235,25 @@ fn a_reply_to_a_comment_that_was_removed_is_not_saved() {
     assert_eq!(detail.conversation.messages.len(), 1);
     assert_eq!(detail.runs[0], ended);
 }
+
+#[test]
+fn a_file_that_cannot_be_opened_for_now_is_not_set_aside() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, store) = store();
+    let review = make(&store);
+    let run = started(&store, &review);
+    apply_and_stop(&store, &review, &run, &parsed(vec![], 1), &[]);
+    let folder = review_dir(&dir, &review.id);
+    for name in ["comments.json", "runs.json", "review.json"] {
+        let path = folder.join(name);
+        let mode = |bits| fs::set_permissions(&path, fs::Permissions::from_mode(bits)).unwrap();
+        mode(0o000);
+        assert!(store.read_review(&review.id).is_err(), "{name}");
+        store.list_reviews().unwrap();
+        mode(0o600);
+        assert!(path.exists(), "{name} was moved away");
+    }
+    let detail = store.read_review(&review.id).unwrap();
+    assert_eq!(detail.comments.len(), 1);
+    assert_eq!(detail.runs[0].state, RunOutcome::Succeeded);
+}
