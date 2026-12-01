@@ -1,0 +1,150 @@
+/// A comment as its card shows it.
+struct ReviewCardModel: Equatable, Identifiable {
+    let id: String
+    /// "line 42", "lines 4–9", or "whole file", with the path for one outside the diff.
+    let place: String
+    let severity: ReviewSeverity
+    let title: String
+    let body: String
+    let suggestion: String?
+    /// Raised by the latest review.
+    let isNew: Bool
+    let resolvedBy: ReviewResolver?
+    /// Why the reviewer reported it fixed.
+    let resolvedReason: String?
+    /// Why it is not under its line.
+    let note: String?
+
+    var startsCollapsed: Bool {
+        resolvedBy != nil || severity == .low || severity == .info
+    }
+}
+
+/// What one review of the branch said.
+struct ReviewSummaryModel: Equatable, Identifiable {
+    /// The run's id.
+    let id: String
+    let text: String
+    let counts: String
+    let isEmpty: Bool
+}
+
+/// A review's results, worked out from what the core gives.
+enum ReviewResults {
+    /// The file list's entry for comments whose file is not in the diff. No path starts so.
+    static let outsidePath = "\u{0}outside"
+
+    static let nothingFound = "No findings. The reviewer found nothing to raise."
+
+    /// What each successful review said, newest first.
+    static func summaries(_ detail: ReviewDetail) -> [ReviewSummaryModel] {
+        reviews(detail).reversed().map { run in
+            let counts = run.counts
+            let parts: [String] = [
+                (counts?.new ?? 0, "new"), (counts?.fixed ?? 0, "fixed"),
+                (counts?.stillOpen ?? 0, "still open"),
+            ].filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }
+            return ReviewSummaryModel(
+                id: run.id, text: run.summary ?? "",
+                counts: parts.isEmpty ? nothingFound : parts.joined(separator: " · "),
+                isEmpty: parts.isEmpty)
+        }
+    }
+
+    /// The cards of one file, each with the row of `ReviewText.rows` it goes under, or -1 for
+    /// the top of the file. In the order they show.
+    static func cards(in view: ReviewView, path: String) -> [(afterRow: Int, card: ReviewCardModel)] {
+        guard let file = view.files.first(where: { $0.path == path }) else { return [] }
+        // Where each of the file's rows ends up once header lines are left out.
+        var shown: [Int: Int] = [:]
+        for (index, original) in ReviewText.shownRows(file.rows).enumerated() {
+            shown[original] = index
+        }
+        return placedComments(view)
+            .filter { $0.place.path == path }
+            .map { entry in
+                let row = entry.place.rowIndex.flatMap { shown[Int($0)] }
+                // A comment on the whole file sits on a header row, which is not drawn.
+                let note: String?
+                if entry.place.outdated {
+                    note = "Outdated"
+                } else if entry.place.rowIndex == nil {
+                    note = "Not in the shown lines"
+                } else {
+                    note = nil
+                }
+                return (row ?? -1, entry, note)
+            }
+            .sorted { first, second in
+                if first.0 != second.0 { return first.0 < second.0 }
+                return ordered(first.1.comment, second.1.comment)
+            }
+            .map { ($0.0, card($0.1, note: $0.2, in: view, withPath: false)) }
+    }
+
+    /// The comments whose file is not in the diff.
+    static func outsideDiff(_ view: ReviewView) -> [ReviewCardModel] {
+        let paths = Set(view.files.map(\.path))
+        return placedComments(view)
+            .filter { !paths.contains($0.place.path) }
+            .sorted { ($0.place.path, $0.place.lineStart) < ($1.place.path, $1.place.lineStart) }
+            .map { card($0, note: $0.place.outdated ? "Outdated" : "Not in the shown lines", in: view, withPath: true) }
+    }
+
+    private struct Placed {
+        let comment: ReviewComment
+        let place: ReviewPlacedComment
+    }
+
+    private static func placedComments(_ view: ReviewView) -> [Placed] {
+        let comments = Dictionary(
+            view.detail.comments.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return view.comments.compactMap { place in
+            comments[place.commentId].map { Placed(comment: $0, place: place) }
+        }
+    }
+
+    /// Reviews that succeeded, oldest first.
+    private static func reviews(_ detail: ReviewDetail) -> [ReviewRun] {
+        detail.runs.filter { $0.kind == .review && $0.state == .succeeded }
+    }
+
+    private static func rank(_ severity: ReviewSeverity) -> Int {
+        switch severity {
+        case .high: return 0
+        case .medium: return 1
+        case .low: return 2
+        case .info: return 3
+        }
+    }
+
+    private static func ordered(_ first: ReviewComment, _ second: ReviewComment) -> Bool {
+        (rank(first.severity), first.createdAtMs, first.id)
+            < (rank(second.severity), second.createdAtMs, second.id)
+    }
+
+    private static func card(
+        _ placed: Placed, note: String?, in view: ReviewView, withPath: Bool
+    ) -> ReviewCardModel {
+        let comment = placed.comment
+        let place = placed.place
+        var lines = "whole file"
+        if place.lineStart > 0 {
+            lines = place.lineEnd > place.lineStart
+                ? "lines \(place.lineStart)–\(place.lineEnd)" : "line \(place.lineStart)"
+        }
+        let resolvedBy = comment.status == .resolved ? comment.resolvedBy ?? .user : nil
+        return ReviewCardModel(
+            id: comment.id,
+            place: withPath ? "\(place.path), \(lines)" : lines,
+            severity: comment.severity,
+            title: comment.title,
+            body: comment.rationale,
+            suggestion: comment.suggestedPatch,
+            isNew: resolvedBy == nil && comment.runId != nil && comment.runId == reviews(view.detail).last?.id,
+            resolvedBy: resolvedBy,
+            resolvedReason: resolvedBy == .agent
+                ? comment.checks.last { $0.report == .fixed }?.reason : nil,
+            note: note)
+    }
+}

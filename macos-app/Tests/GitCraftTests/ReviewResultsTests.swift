@@ -1,0 +1,196 @@
+import XCTest
+@testable import GitCraft
+
+@MainActor
+final class ReviewResultsTests: XCTestCase {
+    private var stand: ReviewAgentStandIn!
+    /// A real view, whose files, runs, and comments each test replaces.
+    private var base: ReviewView!
+
+    override func setUp() async throws {
+        stand = try ReviewAgentStandIn()
+        let session = try RepoSession(path: stand.repo.path)
+        let review = try stand.createReview(in: session)
+        base = try session.reviewView(reviewId: review.id)
+    }
+
+    override func tearDown() async throws {
+        stand.remove()
+    }
+
+    private func row(_ kind: String, _ text: String, line: UInt32? = nil) -> ReviewDiffRow {
+        ReviewDiffRow(kind: kind, text: text, path: "a.txt", oldLine: nil, newLine: line, spans: [])
+    }
+
+    /// Two header lines, a hunk line, and two added lines.
+    private var rows: [ReviewDiffRow] {
+        [
+            row("header", "diff --git a/a.txt b/a.txt"), row("header", "+++ b/a.txt"),
+            row("hunk", "@@ -0,0 +1,2 @@"), row("addition", "+one", line: 1),
+            row("addition", "+two", line: 2),
+        ]
+    }
+
+    private func file(_ path: String) -> ReviewViewFile {
+        ReviewViewFile(
+            path: path, additions: 2, deletions: 0, stored: true, notStoredReason: nil, rows: rows,
+            diffHash: "h", viewed: false, openComments: 0, totalComments: 0, focusReasons: [])
+    }
+
+    private func comment(
+        _ id: String, severity: ReviewSeverity = .medium, run: String? = "r1",
+        status: ReviewCommentStatus = .open, resolvedBy: ReviewResolver? = nil,
+        checks: [ReviewCommentCheck] = [], created: UInt64 = 1
+    ) -> ReviewComment {
+        ReviewComment(
+            id: id, reviewId: "review", runId: run, origin: .agent, commitOid: "head", path: "a.txt",
+            lineStart: 1, lineEnd: 1, severity: severity, category: "bug", title: "Title \(id)",
+            rationale: "Why \(id)", suggestedPatch: nil, confidence: nil, status: status,
+            resolvedBy: resolvedBy, reopenedAtMs: nil, checks: checks, createdAtMs: created,
+            updatedAtMs: created)
+    }
+
+    private func placed(
+        _ id: String, row: UInt32?, path: String = "a.txt", start: UInt32 = 1, end: UInt32 = 1,
+        outdated: Bool = false
+    ) -> ReviewPlacedComment {
+        ReviewPlacedComment(
+            commentId: id, path: path, lineStart: start, lineEnd: end, rowIndex: row, outdated: outdated)
+    }
+
+    private func run(
+        _ id: String, state: ReviewRunOutcome = .succeeded, summary: String? = nil,
+        counts: ReviewCounts? = nil, kind: ReviewRunKind = .review
+    ) -> ReviewRun {
+        ReviewRun(
+            id: id, reviewId: "review", kind: kind, supervisorRunId: nil, headOid: "head", baseOid: "b",
+            mergeBaseOid: "m", state: state, startedAtMs: nil, finishedAtMs: nil, modelUsed: nil,
+            inputTokens: nil, outputTokens: nil, error: nil, droppedItems: 0, summary: summary,
+            suggestedVerdict: nil, counts: counts, owner: nil, rawOutput: nil)
+    }
+
+    private func view(
+        _ comments: [ReviewComment], _ places: [ReviewPlacedComment], runs: [ReviewRun] = []
+    ) -> ReviewView {
+        var view = base!
+        view.files = [file("a.txt")]
+        view.detail.comments = comments
+        view.detail.runs = runs
+        view.comments = places
+        return view
+    }
+
+    private func at(_ view: ReviewView, path: String = "a.txt") -> [String] {
+        ReviewResults.cards(in: view, path: path).map { "\($0.afterRow):\($0.card.id)" }
+    }
+
+    func testARowIsFoundAfterTheHeaderLinesAreLeftOut() {
+        XCTAssertEqual(ReviewText.rows(rows).map(\.text), ["@@ -0,0 +1,2 @@", "+one", "+two"])
+        let view = view([comment("c")], [placed("c", row: 4)])
+
+        XCTAssertEqual(at(view), ["2:c"])
+    }
+
+    func testEveryCommentIsShownExactlyOnce() {
+        let comments = ["header", "offDiff", "outdated", "gone", "line"].map { comment($0) }
+        let view = view(comments, [
+            placed("header", row: 0, start: 0, end: 0),
+            placed("offDiff", row: nil, start: 40, end: 40),
+            placed("outdated", row: nil, outdated: true),
+            placed("gone", row: nil, path: "gone.txt", outdated: true),
+            placed("line", row: 3),
+        ])
+
+        let inFile = ReviewResults.cards(in: view, path: "a.txt")
+        let outside = ReviewResults.outsideDiff(view)
+
+        XCTAssertEqual(inFile.map { "\($0.afterRow):\($0.card.id)" },
+                       ["-1:header", "-1:offDiff", "-1:outdated", "1:line"])
+        XCTAssertEqual(inFile.map(\.card.note), [nil, "Not in the shown lines", "Outdated", nil])
+        XCTAssertEqual(outside.map(\.id), ["gone"])
+        XCTAssertEqual(outside.first?.note, "Outdated")
+        XCTAssertEqual(outside.first?.place, "gone.txt, line 1")
+    }
+
+    func testCommentsOnOneLineAreOrderedBySeverityThenAge() {
+        let view = view(
+            [
+                comment("late", severity: .medium, created: 3), comment("high", severity: .high, created: 5),
+                comment("early", severity: .medium, created: 2),
+            ],
+            [placed("late", row: 3), placed("high", row: 3), placed("early", row: 3)])
+
+        XCTAssertEqual(at(view), ["1:high", "1:early", "1:late"])
+    }
+
+    func testACardSaysWhereAndWhatItIs() {
+        let view = view(
+            [comment("c")], [placed("c", row: 3, start: 4, end: 9)], runs: [run("r1")])
+
+        let card = ReviewResults.cards(in: view, path: "a.txt")[0].card
+
+        XCTAssertEqual(card.place, "lines 4–9")
+        XCTAssertEqual(card.title, "Title c")
+        XCTAssertEqual(card.body, "Why c")
+        XCTAssertTrue(card.isNew)
+        XCTAssertNil(card.resolvedBy)
+        XCTAssertFalse(card.startsCollapsed)
+    }
+
+    func testAWholeFileCommentSaysSo() {
+        let view = view([comment("c")], [placed("c", row: 0, start: 0, end: 0)])
+
+        XCTAssertEqual(ReviewResults.cards(in: view, path: "a.txt")[0].card.place, "whole file")
+    }
+
+    func testAFixedCommentIsResolvedWithItsReasonAndNotNew() {
+        let fixed = ReviewCommentCheck(
+            runId: "r2", headOid: "head", report: .fixed, anchor: nil, reason: "It checks now.")
+        let view = view(
+            [comment("c", run: "r1", status: .resolved, resolvedBy: .agent, checks: [fixed])],
+            [placed("c", row: 3)], runs: [run("r1"), run("r2")])
+
+        let card = ReviewResults.cards(in: view, path: "a.txt")[0].card
+
+        XCTAssertFalse(card.isNew)
+        XCTAssertEqual(card.resolvedBy, .agent)
+        XCTAssertEqual(card.resolvedReason, "It checks now.")
+        XCTAssertTrue(card.startsCollapsed)
+    }
+
+    func testLowSeverityStartsCollapsed() {
+        let view = view(
+            [comment("low", severity: .low), comment("info", severity: .info)],
+            [placed("low", row: 3), placed("info", row: 4)])
+
+        XCTAssertEqual(
+            ReviewResults.cards(in: view, path: "a.txt").map(\.card.startsCollapsed), [true, true])
+    }
+
+    func testSummariesAreNewestFirstAndCountWhatChanged() {
+        let view = view([], [], runs: [
+            run("r1", summary: "First.", counts: ReviewCounts(fixed: 0, stillOpen: 0, new: 3)),
+            run("r2", state: .failed),
+            run("r3", summary: "Second.", counts: ReviewCounts(fixed: 1, stillOpen: 2, new: 0)),
+            run("r4", kind: .followUp),
+        ])
+
+        let summaries = ReviewResults.summaries(view.detail)
+
+        XCTAssertEqual(summaries.map(\.id), ["r3", "r1"])
+        XCTAssertEqual(summaries.map(\.text), ["Second.", "First."])
+        XCTAssertEqual(summaries.map(\.counts), ["1 fixed · 2 still open", "3 new"])
+        XCTAssertEqual(summaries.map(\.isEmpty), [false, false])
+    }
+
+    func testAReviewWithNothingToRaiseSaysSo() {
+        let view = view([], [], runs: [
+            run("r1", summary: "Fine.", counts: ReviewCounts(fixed: 0, stillOpen: 0, new: 0))
+        ])
+
+        let summary = ReviewResults.summaries(view.detail)[0]
+
+        XCTAssertTrue(summary.isEmpty)
+        XCTAssertEqual(summary.counts, "No findings. The reviewer found nothing to raise.")
+    }
+}

@@ -189,7 +189,9 @@ final class ReviewTabModel: ObservableObject {
             guard asked == generation else { return }
             readFrom = from
             if content != .loaded(view) { content = .loaded(view) }
-            if !view.files.contains(where: { $0.path == selectedPath }) {
+            let outside = selectedPath == ReviewResults.outsidePath
+                && !ReviewResults.outsideDiff(view).isEmpty
+            if !outside, !view.files.contains(where: { $0.path == selectedPath }) {
                 selectedPath = view.files.first?.path
             }
         } catch {
