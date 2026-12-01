@@ -19,6 +19,11 @@ enum ReviewText {
         }
     }
 
+    /// Which commits the changes since the last review are between.
+    static func sinceLine(from: String, to: String) -> String {
+        "Changes since the last review (\(from.prefix(7)) → \(to.prefix(7)))"
+    }
+
     /// What was decided, with the summary after it.
     static func decisionLine(_ decided: ReviewDecisionModel) -> String {
         let said = decided.summary.trimmingCharacters(in: .whitespacesAndNewlines)

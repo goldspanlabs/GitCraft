@@ -66,6 +66,12 @@ Everything the agent pull requests and specs left open, kept in one place so it 
 | U39 | Only the first 8 KiB of instructions are sent, oldest first, and one over that drops the rest; the sheet lists them all as in force and does not say so. | P9d | no |
 | U40 | A failure to save an instruction is lost if the sheet closes meanwhile (another review shows). | P9d | no |
 | U41 | What is typed while an instruction is being added is erased when that add succeeds. | P9d | no |
+| U42 | The changes since the last review show no comments. A comment on a line changed since could be shown on it. | P9e | no |
+| U43 | The header now holds up to six buttons (see U33). | P9e | no |
+| U44 | Header counts and status chip still describe the whole review while the changes are shown. | P9e | no |
+| U45 | Back to review does not restore lines opened in the review's diff, or *Show full diff*. | P9e | no |
+| U46 | The changes button shows enabled when no review has succeeded, and a thrown error disables it until something reloads. | P9e | no |
+| U47 | The folder collapse state is shared by the review and the changes view, and comparing the changes on every update costs on large diffs. | P9e | no |
 
 ## 3. Performance and cleanup
 
@@ -136,7 +142,6 @@ Accepted so far. Listed so they are not rediscovered as bugs.
 | Milestone | Left |
 |---|---|
 | P8 | Stacked files, *Viewed*, and the J, K, and R keys. Resolve and unresolve are built. |
-| P9e | *Changes since last review*: a view of what changed between the last reviewed commit and the branch now. |
 | Later | *Open at location* (needs an open-in-editor setting first), retention (needs archiving back), keeping the worktree while a conversation is open. |
 | P10 | README note, `AGENTS.md` note on review state and worktrees, spec status. |
 | Later | A person's own comments, in the Changes tab. |

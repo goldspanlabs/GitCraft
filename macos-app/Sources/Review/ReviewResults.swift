@@ -42,6 +42,16 @@ struct ReviewProposalModel: Hashable, Identifiable {
     let severity: ReviewSeverity?
 }
 
+/// The changes since the commit last reviewed.
+enum ReviewSince: Equatable {
+    case off
+    case loading
+    /// The diff from `from`, the commit last reviewed, to `to`, the branch as it is now.
+    case shown(from: String, to: String, files: [ReviewViewFile])
+    /// Why it cannot be made.
+    case unavailable(String)
+}
+
 /// Which export a copy was.
 enum ReviewCopyKind { case prompt, markdown }
 

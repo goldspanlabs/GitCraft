@@ -82,8 +82,26 @@ struct ReviewPaneView: View {
         return nil
     }
 
+    /// The changes since the last review, while they are the ones looked at.
+    private var sinceFiles: [ReviewViewFile]? {
+        if case let .shown(_, _, files) = reviews.since { return files }
+        return nil
+    }
+
+    private var isLookingAtChanges: Bool {
+        switch reviews.since {
+        case .loading, .shown: return true
+        case .off, .unavailable: return false
+        }
+    }
+
+    /// The files of what is shown: the review's, or the changes since it.
+    private var activeFiles: [ReviewViewFile] {
+        sinceFiles ?? (isLookingAtChanges ? [] : view?.files ?? [])
+    }
+
     private var selectedFile: ReviewViewFile? {
-        view?.files.first { $0.path == reviews.selectedPath }
+        activeFiles.first { $0.path == reviews.selectedPath }
     }
 
     var body: some View {
@@ -119,6 +137,7 @@ struct ReviewPaneView: View {
         }
         .onChange(of: view, initial: true) { readView() }
         .onChange(of: reviews.selectedPath) { readView() }
+        .onChange(of: reviews.since) { readView() }
         .onChange(of: reviews.shownID) { collapsedFolderPaths = [] }
         .sheet(isPresented: $showsFinishSheet) {
             ReviewFinishSheet(
@@ -225,6 +244,9 @@ struct ReviewPaneView: View {
                 copyButton(view)
                 copyMarkdownButton(view)
             }
+            if let view, view.branch == .moved || isLookingAtChanges || sinceReason != nil {
+                sinceButton
+            }
             if let view, ReviewResults.canFinish(view.detail) {
                 Button("Finish Review…") { openFinishSheet() }
                     .help("Say how the review went, with a few words")
@@ -252,6 +274,48 @@ struct ReviewPaneView: View {
             .accessibilityIdentifier("review-actions")
         }
         .paneHeaderBar()
+    }
+
+    private var sinceTo: String? {
+        if case let .shown(_, to, _) = reviews.since { return String(to.prefix(7)) }
+        return nil
+    }
+
+    /// Why the changes since the last review cannot be shown.
+    private var sinceReason: String? {
+        if case let .unavailable(reason) = reviews.since { return reason }
+        return nil
+    }
+
+    private var sinceButton: some View {
+        Button(isLookingAtChanges ? "Back to review" : "Changes since last review") {
+            Task { await reviews.showChangesSinceLast(!isLookingAtChanges) }
+        }
+        .disabled(sinceReason != nil)
+        .help(sinceReason ?? "Only what changed since the commit last reviewed")
+        .accessibilityIdentifier("review-since")
+    }
+
+    @ViewBuilder private var sinceLine: some View {
+        if case let .shown(from, to, _) = reviews.since {
+            Text(ReviewText.sinceLine(from: from, to: to))
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .accessibilityIdentifier("review-since-line")
+            Divider()
+        } else if let reason = sinceReason {
+            Label("Changes since the last review are not available: \(reason)", systemImage: "info.circle")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .accessibilityIdentifier("review-since-line")
+            Divider()
+        }
     }
 
     private func openInstructionsSheet() {
@@ -365,15 +429,27 @@ struct ReviewPaneView: View {
             EmptyDiffView(message: why)
         case let .loaded(view):
             VStack(spacing: 0) {
-                decisionLine(view)
-                ReviewSummaryList(summaries: ReviewResults.summaries(view.detail))
-                files(view)
+                if isLookingAtChanges {
+                    sinceLine
+                    if case .loading = reviews.since {
+                        ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if activeFiles.isEmpty {
+                        EmptyDiffView(message: "No changes since the last review.")
+                    } else {
+                        files(view)
+                    }
+                } else {
+                    sinceLine
+                    decisionLine(view)
+                    ReviewSummaryList(summaries: ReviewResults.summaries(view.detail))
+                    files(view)
+                }
             }
         }
     }
 
     private func files(_ view: ReviewView) -> some View {
-        let listed = ReviewFileTree.shown(view.files, hasOutside: !outside.isEmpty)
+        let listed = ReviewFileTree.shown(activeFiles, hasOutside: !outside.isEmpty)
         return HSplitView {
             ReviewFileList(
                 files: listed, outsideCount: outside.count,
@@ -406,7 +482,7 @@ struct ReviewPaneView: View {
         } else {
             DiffPaneContainer(
                 filePath: reviews.selectedPath,
-                badgeText: String(view.headOid.prefix(7)),
+                badgeText: sinceTo ?? String(view.headOid.prefix(7)),
                 badgeColor: .blue,
                 diffRows: focus.rows,
                 diffRevision: revision,
@@ -510,7 +586,11 @@ struct ReviewPaneView: View {
             showsFullDiff = false
             focus = ReviewDiffFocus(rows: [], entries: [], gaps: [])
         }
-        if let view {
+        if isLookingAtChanges {
+            // The changes carry no comments: those stay in the review.
+            entries = []
+            outside = []
+        } else if let view {
             entries = reviews.selectedPath.map { path in
                 ReviewResults.cards(in: view, path: path).map {
                     ReviewCardEntry(afterRow: $0.afterRow, card: $0.card, firstRow: $0.firstRow)

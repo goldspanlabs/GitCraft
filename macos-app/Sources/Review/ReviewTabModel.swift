@@ -48,6 +48,8 @@ final class ReviewTabModel: ObservableObject {
     @Published private(set) var leftoversAsked: [ReviewLeftoverWorktree]?
     /// The comments whose resolution is being saved.
     @Published private(set) var changing: Set<String> = []
+    /// What the changes since the last review are, while that is being looked at.
+    @Published private(set) var since = ReviewSince.off
     /// A decision is being saved.
     @Published private(set) var isFinishing = false
     /// Why the last decision could not be saved, for the sheet that asked.
@@ -78,6 +80,10 @@ final class ReviewTabModel: ObservableObject {
     private let exporter: Exporter
     /// The writes under way, by comment, which a copy waits for.
     private var saves: [String: Task<Void, Error>] = [:]
+    private var sinceWanted = false
+    /// Counts the requests for the changes, so that only the last is taken.
+    private var sinceToken = 0
+    private var pathBeforeSince: String?
     private let poster: Poster
     private let finisher: Finisher
     private let markdownExporter: Exporter
@@ -154,6 +160,7 @@ final class ReviewTabModel: ObservableObject {
     /// Another checkout of the repository. Its reviews are the same ones, but a branch may
     /// stand elsewhere, so the diff is read again.
     func attach(_ session: RepoSession) {
+        endSince(restoring: false)
         generation += 1
         self.session = session
         content = .none
@@ -193,6 +200,7 @@ final class ReviewTabModel: ObservableObject {
         if listed != summaries { summaries = listed }
         if let left, left != leftovers { leftovers = left }
         guard !listed.isEmpty else {
+            endSince(restoring: false)
             generation += 1
             readFrom = nil
             if shownID != nil { shownID = nil }
@@ -206,6 +214,7 @@ final class ReviewTabModel: ObservableObject {
             listed.contains { $0.id == id }
         } ?? listed[0].id
         if next != shownID {
+            endSince(restoring: false)
             generation += 1
             shownID = next
             selectedPath = nil
@@ -235,6 +244,7 @@ final class ReviewTabModel: ObservableObject {
         generation += 1
         failure = nil
         if id != shownID {
+            endSince(restoring: false)
             shownID = id
             selectedPath = nil
             content = .none
@@ -269,14 +279,14 @@ final class ReviewTabModel: ObservableObject {
             guard asked == generation else { return }
             readFrom = from
             if content != .loaded(view) { content = .loaded(view) }
-            let hasOutside = !ReviewResults.outsideDiff(view).isEmpty
-            let shown = ReviewFileTree.shown(view.files, hasOutside: hasOutside)
-            let keeps = selectedPath == ReviewResults.outsidePath
-                ? hasOutside : shown.contains { $0.path == selectedPath }
-            if !keeps {
-                selectedPath = ReviewFileTree.firstPath(shown)
-                    ?? (hasOutside ? ReviewResults.outsidePath : nil)
+            // Whatever kept it from being made may be over.
+            if case .unavailable = since { since = .off }
+            if sinceWanted {
+                // The files shown are the changes', which are read again for the new head.
+                await loadSince()
+                return
             }
+            validateSelection(of: view)
         } catch {
             guard asked == generation else { return }
             content = .unreadable(error.displayMessage)
@@ -381,6 +391,93 @@ final class ReviewTabModel: ObservableObject {
         if draft.text == text { draft.text = "" }
         await reload(force: true)
         return messageID
+    }
+
+    /// Keeps the selected file to one the review's list shows, else the first of them.
+    private func validateSelection(of view: ReviewView) {
+        let hasOutside = !ReviewResults.outsideDiff(view).isEmpty
+        let shown = ReviewFileTree.shown(view.files, hasOutside: hasOutside)
+        let keeps = selectedPath == ReviewResults.outsidePath
+            ? hasOutside : shown.contains { $0.path == selectedPath }
+        if !keeps {
+            selectedPath = ReviewFileTree.firstPath(shown)
+                ?? (hasOutside ? ReviewResults.outsidePath : nil)
+        }
+    }
+
+    /// The review being shown, if it is loaded.
+    private var loadedView: ReviewView? {
+        if case let .loaded(view) = content { return view }
+        return nil
+    }
+
+    /// Starts or ends looking at what changed since the commit last reviewed.
+    func showChangesSinceLast(_ on: Bool) async {
+        guard on else {
+            endSince(restoring: true)
+            return
+        }
+        guard !sinceWanted else { return }
+        sinceWanted = true
+        pathBeforeSince = selectedPath
+        await loadSince()
+    }
+
+    private func endSince(restoring: Bool) {
+        guard sinceWanted || since != .off else { return }
+        // Whatever is still being read is not wanted.
+        sinceToken += 1
+        sinceWanted = false
+        since = .off
+        if restoring {
+            selectedPath = pathBeforeSince
+            // The review may have changed meanwhile, so its list may not show that file.
+            if let view = loadedView { validateSelection(of: view) }
+        }
+        pathBeforeSince = nil
+    }
+
+    private func restoreSelection() {
+        selectedPath = pathBeforeSince
+        pathBeforeSince = nil
+        if let view = loadedView { validateSelection(of: view) }
+    }
+
+    private func loadSince() async {
+        guard let reviewID = shownID else {
+            endSince(restoring: false)
+            return
+        }
+        sinceToken += 1
+        let token = sinceToken
+        if case .shown = since {} else { since = .loading }
+        let session = self.session
+        let result = await Task.detached {
+            Result { try session.reviewChangesSinceLast(reviewId: reviewID) }
+        }.value
+        guard token == sinceToken, shownID == reviewID, sinceWanted else { return }
+        switch result {
+        case let .failure(error):
+            since = .unavailable(error.displayMessage)
+            sinceWanted = false
+            restoreSelection()
+        case let .success(.unavailable(reason)):
+            since = .unavailable(reason)
+            // Not wanted once it is known to be impossible; asking again is possible once
+            // something changes.
+            sinceWanted = false
+            restoreSelection()
+        case let .success(.changed(from, to, files)):
+            // A new review run moves where the changes start from, so it is another view.
+            if case let .shown(before, _, _) = since, before != from {
+                endSince(restoring: true)
+                return
+            }
+            since = .shown(from: from, to: to, files: files)
+            if !files.contains(where: { $0.path == selectedPath }) {
+                selectedPath = ReviewFileTree.firstPath(files)
+            }
+        }
     }
 
     func clearInstructionFailure() {

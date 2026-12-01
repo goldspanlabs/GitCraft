@@ -949,6 +949,13 @@ P9d is smaller than the P9 list it came from. It is app-only apart from one sent
 - *Changes since last review* is P9e.
 - **Left out, with a reason.** *Open at location*: the app has no open-in-editor setting, so it could open a file but not at the line. *Retention*: it deletes archived reviews, and archiving was dropped in P6. *Keeping the worktree while a conversation is open*: a speed gain that keeps a copy of the code on disk; replay stays as D9 says.
 
+### Built in P9e, and where it differs from the plan
+
+- When the branch has moved since the last successful review, the header offers **Changes since last review**. It swaps the file list and diff for the diff from the commit last reviewed to the branch now, with a line saying *Changes since the last review (abc1234 → def5678)*, or *No changes since the last review.* **Back to review** returns. A new review run, another review, or another checkout leaves the mode (the changes are measured from the commit last reviewed, which a new run moves). The branch moving on only reads the changes again.
+- It is read-only: no comment cards or reply boxes. Comments stay in the review.
+- When it cannot be made (the branch was rewritten or is gone, the commit is gone, no review has finished) the button is off and says why. The reason clears at the next load.
+- P9 is done: P9a to P9e. Left out of it, with reasons: *Open at location*, retention, and keeping the worktree (see *Built in P9d*).
+
 ## 15a. Spike results
 
 Run on macOS 27.2.1 with Claude Code 2.1.330, codex-cli 0.171.0, and git 2.54, on 2026-11-30. Fixtures are in `rust-core/tests/fixtures/agents/review/`, cut to the fields an adapter reads, with ids and paths replaced.
