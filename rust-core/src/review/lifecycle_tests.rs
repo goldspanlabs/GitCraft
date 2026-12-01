@@ -940,6 +940,11 @@ fn retrying_a_finish_never_overwrites_a_saved_reply() {
 
 // ----- quitting -----
 
+/// What the next start sees once the process that quit has ended: its lock is gone.
+fn the_quitting_process_ends(session: &RepoSession) {
+    fs::remove_dir_all(session.review_root().join("owners")).unwrap();
+}
+
 /// A run recorded as under way, with its worktree, as one still being prepared is.
 fn preparing(session: &RepoSession, review: &Review, owner: String) -> ReviewRun {
     let run = session
@@ -979,6 +984,7 @@ fn quitting_records_a_run_as_cancelled_and_leaves_its_copy_for_later() {
         "nothing to ask about"
     );
 
+    the_quitting_process_ends(&session);
     assert_eq!(session.remove_discarded_review_worktrees().unwrap(), 1);
 
     assert!(!copy_of(&session, &run.run_id).exists());
@@ -993,6 +999,7 @@ fn quitting_marks_a_run_that_is_still_being_prepared() {
     let run = preparing(&session, &review, me);
 
     session.abandon_review_runs_for_quit(&review.id).unwrap();
+    the_quitting_process_ends(&session);
 
     assert_eq!(session.remove_discarded_review_worktrees().unwrap(), 1);
     assert!(!copy_of(&session, &run.id).exists());
@@ -1040,4 +1047,19 @@ fn once_quitting_begins_no_run_is_recorded() {
     let detail = session.review_store().read_review(&review.id).unwrap();
     assert!(detail.runs.is_empty());
     assert_eq!(session.list_worktree_entries().unwrap().len(), 1);
+}
+
+/// Another GitCraft may open the repository while the first is still quitting, and its
+/// preparation or save may still be using the copy.
+#[test]
+fn a_marked_copy_waits_until_the_process_that_ran_it_has_ended() {
+    let (_repo, session, review, run) = prepared();
+    session.abandon_review_runs_for_quit(&review.id).unwrap();
+
+    assert_eq!(session.remove_discarded_review_worktrees().unwrap(), 0);
+
+    assert!(copy_of(&session, &run.run_id).exists());
+    assert!(session.abandoned_review_worktrees().unwrap().is_empty());
+    the_quitting_process_ends(&session);
+    assert_eq!(session.remove_discarded_review_worktrees().unwrap(), 1);
 }

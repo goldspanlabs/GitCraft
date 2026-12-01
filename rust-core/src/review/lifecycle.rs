@@ -692,15 +692,16 @@ impl RepoSession {
             // once this GitCraft is gone.
             let marks = self.discarded_marks();
             std::fs::create_dir_all(&marks)?;
-            std::fs::write(marks.join(&run.id), b"")?;
+            // The mark names the owner, which says when this process has ended.
+            std::fs::write(marks.join(&run.id), me.as_bytes())?;
             pending_runs().remove(&(self.common_dir(), run.id.clone()));
             store.cancel_run(review_id, &run.id)?;
         }
         Ok(())
     }
 
-    /// Removes the worktrees of runs given up as GitCraft quit, and returns how many. It does
-    /// not ask: nobody was working in them. One that cannot be removed loses its mark, so
+    /// Removes the worktrees of runs given up as GitCraft quit, once that process has ended,
+    /// and returns how many. It does not ask: nobody was working in them. One that cannot be removed loses its mark, so
     /// that it is listed as left over.
     pub fn remove_discarded_review_worktrees(&self) -> Result<u32, GitCraftError> {
         let marked = self.discarded_run_ids()?;
@@ -713,7 +714,13 @@ impl RepoSession {
             .map(|left| left.run_id)
             .collect();
         let mut removed = 0;
+        let root = self.review_root();
         for run_id in marked {
+            // Until it ends, its preparation or save may still be using the copy.
+            let owner = std::fs::read_to_string(self.discarded_marks().join(&run_id))?;
+            if !owner.is_empty() && owner::is_alive(&root, &owner) {
+                continue;
+            }
             let present = self.review_root().join("worktrees").join(&run_id).exists();
             if unused.contains(&run_id) {
                 if self.remove_leftover_review_worktree(&run_id).is_ok() {

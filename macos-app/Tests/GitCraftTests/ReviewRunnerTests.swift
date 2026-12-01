@@ -188,6 +188,8 @@ final class ReviewRunnerTests: XCTestCase {
         XCTAssertEqual(try session.abandonedReviewWorktrees(), [], "nothing to ask about")
         await runner.wait(for: key(review))
 
+        // The copy waits for the process that ran it to end, which its lock file shows.
+        try FileManager.default.removeItem(atPath: session.commonDir() + "/gitcraft/owners")
         let opened = try RepoTab(url: stand.repo, reviewRunner: runner)
         defer { opened.stopWatcher() }
         try await stand.waitFor("the copy to go") { stand.worktrees().isEmpty }
