@@ -41,7 +41,6 @@ Everything the agent pull requests and specs left open, kept in one place so it 
 | U13 | The Commit/Changes choice carries over instead of resetting to Changes. | #100 | no |
 | U14 | The tab keeps spinning if the review list cannot be read. | #100 | no |
 | U15 | Delete Review stays enabled during a run and is then refused. | #101 | no |
-| U16 | The "Outside the diff" count includes resolved comments. | #101 | no |
 | U17 | Delete Review has no accessibility identifier of its own. | #100 | no |
 | U18 | The Test agent result stays on screen after the path or profile changes. | Phase 1 | no |
 | U19 | A generated commit message clears the description's undo history, unlike the phase 1 spec. | #88 | no |
@@ -110,8 +109,8 @@ Accepted so far. Listed so they are not rediscovered as bugs.
 
 | Milestone | Left |
 |---|---|
-| P8 | Resolve and unresolve (next). Later: stacked files, *Viewed*, J, K, and R keys. |
-| P9 | Replies and conversation, queued messages, proposals, standing instructions, Copy as prompt with comment threads, Copy as Markdown, finishing a review, open at location, retention, *Changes since last review*, keeping the worktree while a conversation is open. |
+| P8 | Stacked files, *Viewed*, and the J, K, and R keys. Resolve and unresolve are built. |
+| P9 | Replies and conversation, queued messages, proposals, standing instructions, comment threads in Copy as Prompt, Copy as Markdown, finishing a review, open at location, retention, *Changes since last review*, keeping the worktree while a conversation is open. |
 | P10 | README note, `AGENTS.md` note on review state and worktrees, spec status. |
 | Later | A person's own comments, in the Changes tab. |
 | Release | Merge `feature/agent-review` into `main`. |
