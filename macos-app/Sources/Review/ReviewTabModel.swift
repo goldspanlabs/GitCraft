@@ -22,7 +22,7 @@ final class ReviewTabModel: ObservableObject {
     @Published private(set) var summaries: [ReviewSummary] = []
     @Published private(set) var shownID: String?
     @Published private(set) var content = Content.none
-    /// Why the last delete was refused.
+    /// Why the last change was refused.
     @Published private(set) var failure: String?
     /// The review the delete question is about. It stays that one whatever shows meanwhile.
     @Published private(set) var pendingDelete: ReviewSummary?
@@ -30,6 +30,8 @@ final class ReviewTabModel: ObservableObject {
     @Published private(set) var leftovers: [ReviewLeftoverWorktree] = []
     /// The copies the removal question lists, and the only ones it removes.
     @Published private(set) var leftoversAsked: [ReviewLeftoverWorktree]?
+    /// The comments whose resolution is being saved.
+    @Published private(set) var changing: Set<String> = []
     @Published var selectedPath: String?
     /// Whether the bottom pane shows the review. Diffs are only read while it does.
     @Published var isSelected = false
@@ -226,6 +228,27 @@ final class ReviewTabModel: ObservableObject {
         return listed.first {
             $0.problem == nil && $0.branch == branch.name && $0.branchKind == kind
         }?.id
+    }
+
+    /// Resolves or reopens a comment of the shown review. True once that is saved.
+    @discardableResult
+    func setStatus(_ status: ReviewCommentStatus, of commentID: String) async -> Bool {
+        guard let reviewID = shownID, !changing.contains(commentID) else { return false }
+        changing.insert(commentID)
+        defer { changing.remove(commentID) }
+        failure = nil
+        let session = self.session
+        var saved = true
+        do {
+            _ = try await Task.detached {
+                try session.setReviewCommentStatus(reviewId: reviewID, commentId: commentID, status: status)
+            }.value
+        } catch {
+            saved = false
+            if shownID == reviewID { failure = error.displayMessage }
+        }
+        await reload(force: true)
+        return saved
     }
 
     func askToDelete() {

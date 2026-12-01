@@ -435,4 +435,99 @@ final class ReviewTabModelTests: XCTestCase {
         await model.reload(force: true)
         XCTAssertEqual(model.selectedPath, "b.txt")
     }
+
+    // MARK: - resolving
+
+    /// A selected tab showing a review of `topic` with one open comment on `b.txt`.
+    private func commented() async throws -> (ReviewTabModel, Review, ReviewComment) {
+        let review = try create(topic)
+        let comment = try session.addReviewComment(
+            reviewId: review.id,
+            comment: NewReviewComment(path: "b.txt", lineStart: 1, lineEnd: 1, body: "Check this"))
+        let model = tabModel()
+        model.isSelected = true
+        await model.reload()
+        return (model, review, comment)
+    }
+
+    private func shownComment(_ model: ReviewTabModel) -> ReviewComment? {
+        guard case let .loaded(view) = model.content else { return nil }
+        return view.detail.comments.first
+    }
+
+    /// Runs `body` while nothing can be written into the review's folder.
+    private func whileUnwritable(_ review: Review, _ body: () async throws -> Void) async throws {
+        let folder = URL(fileURLWithPath: session.commonDir())
+            .appendingPathComponent("gitcraft/reviews/\(review.id)", isDirectory: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+        }
+        try await body()
+    }
+
+    func testResolvingSavesAndShowsAtOnce() async throws {
+        let (model, _, comment) = try await commented()
+
+        let resolved = await model.setStatus(.resolved, of: comment.id)
+
+        XCTAssertTrue(resolved)
+        XCTAssertEqual(shownComment(model)?.status, .resolved)
+        XCTAssertEqual(shownComment(model)?.resolvedBy, .user)
+        guard case let .loaded(view) = model.content else { return XCTFail("not loaded") }
+        let file = view.files.first { $0.path == "b.txt" }
+        XCTAssertEqual(file?.openComments, 0)
+        XCTAssertEqual(file?.totalComments, 1)
+        XCTAssertEqual(model.changing, [])
+
+        let reopened = await model.setStatus(.open, of: comment.id)
+
+        XCTAssertTrue(reopened)
+        XCTAssertEqual(shownComment(model)?.status, .open)
+        guard case let .loaded(again) = model.content else { return XCTFail("not loaded") }
+        XCTAssertEqual(again.files.first { $0.path == "b.txt" }?.openComments, 1)
+    }
+
+    func testAChangeThatCannotBeSavedSaysWhy() async throws {
+        let (model, review, comment) = try await commented()
+
+        try await whileUnwritable(review) {
+            let saved = await model.setStatus(.resolved, of: comment.id)
+
+            XCTAssertFalse(saved)
+            XCTAssertNotNil(model.failure)
+            XCTAssertEqual(shownComment(model)?.status, .open)
+            XCTAssertEqual(model.changing, [])
+        }
+    }
+
+    func testASecondPressWhileSavingDoesNothing() async throws {
+        let (model, _, comment) = try await commented()
+
+        async let first = model.setStatus(.resolved, of: comment.id)
+        async let second = model.setStatus(.resolved, of: comment.id)
+        let results = await [first, second]
+
+        XCTAssertEqual(results.filter { $0 }.count, 1)
+        XCTAssertNil(model.failure)
+        XCTAssertEqual(shownComment(model)?.status, .resolved)
+    }
+
+    func testAFailureDoesNotShowOnAnotherReview() async throws {
+        try create(other)
+        let (model, review, comment) = try await commented()
+        let another = try XCTUnwrap(model.summaries.first { $0.id != review.id })
+        await model.show(review.id)
+
+        try await whileUnwritable(review) {
+            let saving = Task { await model.setStatus(.resolved, of: comment.id) }
+            // Let it start, so that the other review is chosen while it saves.
+            while model.changing.isEmpty { await Task.yield() }
+            await model.show(another.id)
+            let saved = await saving.value
+
+            XCTAssertFalse(saved)
+            XCTAssertNil(model.failure)
+        }
+    }
 }
