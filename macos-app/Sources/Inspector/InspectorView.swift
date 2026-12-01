@@ -53,8 +53,13 @@ struct InspectorView: View {
                 return isSingleCommit ? tab.commitPane : .changes
             },
             set: { chosen in
-                reviews.isSelected = chosen == .review
-                if chosen != .review, isSingleCommit { tab.commitPane = chosen }
+                if chosen == .review {
+                    reviews.beginNavigation()
+                    reviews.isSelected = true
+                } else {
+                    reviews.leave()
+                    if isSingleCommit { tab.commitPane = chosen }
+                }
             })
     }
 

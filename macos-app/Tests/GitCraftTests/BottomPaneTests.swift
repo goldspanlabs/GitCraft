@@ -92,6 +92,76 @@ final class BottomPaneTests: XCTestCase {
         XCTAssertTrue(tab.reviewTab.isSelected)
     }
 
+    /// A sidebar branch or tag, Go to HEAD, and Go to Working Changes. They select before the
+    /// table reports it, and even what is already selected is being asked for.
+    func testGoingSomewhereFromOutsideTheGraphLeavesTheReviewPane() {
+        let row = tab.commits[1]
+        tab.selectCommitsFromTable([row])
+        tab.reviewTab.isSelected = true
+        tab.scrollToCommit(oidHex: row.oidHex)
+        XCTAssertFalse(tab.reviewTab.isSelected, "the selected commit")
+
+        tab.reviewTab.isSelected = true
+        tab.scrollToCommit(oidHex: tab.commits[0].oidHex)
+        XCTAssertFalse(tab.reviewTab.isSelected, "another commit")
+
+        tab.selectCommitFromTable(nil)
+        tab.reviewTab.isSelected = true
+        tab.scrollToWorkingChanges()
+        XCTAssertFalse(tab.reviewTab.isSelected, "Working Changes")
+    }
+
+    func testAReloadRevealingAPendingCommitKeepsTheReviewPane() {
+        tab.reviewTab.isSelected = true
+        tab.pendingSelectionOid = tab.commits[1].oidHex
+
+        tab.reconcileSelection()
+
+        XCTAssertEqual(tab.selectedCommit?.oidHex, tab.commits[1].oidHex)
+        XCTAssertTrue(tab.reviewTab.isSelected)
+    }
+
+    /// Opens the shown review, and runs `meanwhile` while it is still being read.
+    private func openingShownReview(meanwhile: () async -> Void) async throws -> UserDefaults {
+        let id = try XCTUnwrap(tab.reviewTab.shownID)
+        let suite = "bottom-pane-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let before = tab.reviewTab.navigation
+        let tab = self.tab!
+        let opening = Task { await tab.openReview(id, defaults: defaults) }
+        while tab.reviewTab.navigation == before { await Task.yield() }
+        await meanwhile()
+        await opening.value
+        return defaults
+    }
+
+    func testACommitChosenWhileAReviewOpensWins() async throws {
+        let defaults = try await openingShownReview {
+            tab.selectCommitsFromTable([tab.commits[1]])
+        }
+
+        XCTAssertFalse(tab.reviewTab.isSelected)
+        XCTAssertFalse(defaults.bool(forKey: BottomPanelDefaults.maximizedKey))
+    }
+
+    func testAReviewChosenWhileAnotherOpensWins() async throws {
+        let older = try XCTUnwrap(tab.reviewTab.shownID)
+        try git(["branch", "second"], in: repo)
+        Thread.sleep(forTimeInterval: 0.01)
+        let newer = try tab.session.createReview(
+            branch: ReviewRefChoice(name: "second", kind: .local),
+            base: ReviewRefChoice(name: "main", kind: .local),
+            settings: tab.session.readReview(reviewId: older).review.settings)
+        await tab.reviewTab.reload()
+
+        _ = try await openingShownReview {
+            await tab.reviewTab.show(newer.id)
+        }
+
+        XCTAssertEqual(tab.reviewTab.shownID, newer.id)
+    }
+
     func testARefreshKeepsTheReviewPane() async throws {
         tab.selectCommitsFromTable([tab.commits[0]])
         tab.reviewTab.isSelected = true

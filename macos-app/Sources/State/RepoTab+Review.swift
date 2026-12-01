@@ -9,7 +9,10 @@ extension RepoTab {
     ) async {
         // Resolved here: a default argument can't read the main-actor `shared`.
         guard (agents ?? .shared).isEnabled else { return }
-        if let id = await reviewTab.reviewID(for: branch) {
+        let asked = reviewTab.beginNavigation()
+        let found = await reviewTab.reviewID(for: branch)
+        guard asked == reviewTab.navigation else { return }
+        if let id = found {
             await openReview(id, defaults: defaults)
         } else {
             activeSheet = .startReview(branch: branch)
@@ -18,8 +21,9 @@ extension RepoTab {
 
     /// Shows a saved review in the bottom pane, filling the window.
     func openReview(_ id: String, defaults: UserDefaults = .standard) async {
+        let asked = reviewTab.beginNavigation()
         await reviewTab.reload()
-        guard reviewTab.hasReviews else { return }
+        guard asked == reviewTab.navigation, reviewTab.hasReviews else { return }
         defaults.set(false, forKey: BottomPanelDefaults.collapsedKey)
         defaults.set(true, forKey: BottomPanelDefaults.maximizedKey)
         reviewTab.isSelected = true

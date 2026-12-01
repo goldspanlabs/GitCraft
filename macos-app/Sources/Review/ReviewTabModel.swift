@@ -29,6 +29,9 @@ final class ReviewTabModel: ObservableObject {
     @Published var selectedPath: String?
     /// Whether the bottom pane shows the review. Diffs are only read while it does.
     @Published var isSelected = false
+    /// Counts what the person asks to see, so that a review still being opened does not take
+    /// over from something chosen since.
+    private(set) var navigation = 0
 
     private var session: RepoSession
     private let defaults: UserDefaults
@@ -45,6 +48,19 @@ final class ReviewTabModel: ObservableObject {
         self.session = session
         self.defaults = defaults
         self.loader = loader ?? { try $0.reviewView(reviewId: $1) }
+    }
+
+    /// Notes a new request for something to show, and returns its number.
+    @discardableResult
+    func beginNavigation() -> Int {
+        navigation += 1
+        return navigation
+    }
+
+    /// The person asked for something else than the review.
+    func leave() {
+        beginNavigation()
+        if isSelected { isSelected = false }
     }
 
     var hasReviews: Bool { !summaries.isEmpty }
@@ -92,6 +108,7 @@ final class ReviewTabModel: ObservableObject {
 
     func show(_ id: String) async {
         guard summaries.contains(where: { $0.id == id }) else { return }
+        beginNavigation()
         generation += 1
         failure = nil
         if id != shownID {

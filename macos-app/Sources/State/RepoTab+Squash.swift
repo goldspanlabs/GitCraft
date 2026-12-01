@@ -23,7 +23,7 @@ extension RepoTab {
         let isSameSelection = rows.map(\.oidHex) == selectedCommits.map(\.oidHex)
         selectedCommits = rows
         guard !isSameSelection else { return }
-        reviewTab.isSelected = false
+        reviewTab.leave()
         selectedCommit = nil
         commitDetail = nil
         loadedDetailOid = nil
@@ -37,7 +37,7 @@ extension RepoTab {
     func reconcileSelection() {
         if let oid = pendingSelectionOid, commits.contains(where: { $0.oidHex == oid }) {
             pendingSelectionOid = nil
-            scrollToCommit(oidHex: oid)
+            showCommit(oidHex: oid)
             return
         }
         guard !selectedCommits.isEmpty else {
