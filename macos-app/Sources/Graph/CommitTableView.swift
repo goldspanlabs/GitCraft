@@ -55,6 +55,9 @@ struct CommitTableView: NSViewRepresentable {
     var onValidateGitDrop: (GitDragPayload, GitDropTarget, Bool) -> Bool = { _, _, _ in false }
     var onGitDrop: (GitDragPayload, GitDropTarget, Bool) -> Void = { _, _, _ in }
     var onEndGitDrag: () -> Void = {}
+    /// Asked as a menu opens, since AI features can be turned off at any time.
+    var reviewEnabled: () -> Bool = { false }
+    var onReviewBranch: (ReviewRefChoice) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
@@ -192,6 +195,8 @@ struct CommitTableView: NSViewRepresentable {
         coordinator.onValidateGitDrop = onValidateGitDrop
         coordinator.onGitDrop = onGitDrop
         coordinator.onEndGitDrag = onEndGitDrag
+        coordinator.reviewEnabled = reviewEnabled
+        coordinator.onReviewBranch = onReviewBranch
 
         if isAppendOnly {
             // Pagination or background indexing only grows the list at the bottom; inserting
@@ -284,6 +289,8 @@ struct CommitTableView: NSViewRepresentable {
         var onValidateGitDrop: (GitDragPayload, GitDropTarget, Bool) -> Bool = { _, _, _ in false }
         var onGitDrop: (GitDragPayload, GitDropTarget, Bool) -> Void = { _, _, _ in }
         var onEndGitDrag: () -> Void = {}
+        var reviewEnabled: () -> Bool = { false }
+        var onReviewBranch: (ReviewRefChoice) -> Void = { _ in }
 
         var lastHandledScrollID: UUID?
         var isRestoringSelection = false
@@ -473,6 +480,13 @@ struct CommitTableView: NSViewRepresentable {
                 self?.onCreateWorktreeAtCommit(oid)
             })
             entries.append(.item("Checkout Commit…") { [weak self] in self?.onCheckoutCommit(oid) })
+            // Never off while another action runs: a review leaves the checkout alone.
+            if let review = ReviewTargets.menuEntry(
+                ReviewTargets.choices(refs: commit.refs), enabled: reviewEnabled(),
+                present: { [weak self] in self?.onReviewBranch($0) })
+            {
+                entries.append(review)
+            }
 
             // Conditionally offer worktree removal when a linked worktree sits at this commit.
             let linkedHere = worktrees.filter { !$0.isMain && $0.headOidHex == oid }

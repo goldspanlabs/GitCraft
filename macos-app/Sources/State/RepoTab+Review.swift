@@ -9,6 +9,14 @@ extension RepoTab {
         activeSheet = .startReview(branch: branch)
     }
 
+    /// The sidebar's entry for `branch`. Nil with AI features off.
+    func reviewMenuItem(_ branch: BranchInfo, agents: AgentModel? = nil) -> MenuEntry? {
+        ReviewTargets.menuEntry(
+            [ReviewTargets.choice(for: branch)].compactMap { $0 },
+            enabled: (agents ?? .shared).isEnabled,
+            present: { [weak self] in self?.presentReview($0, agents: agents) })
+    }
+
     /// Says that a review was saved, unless the tab shows another checkout by now (`session`
     /// is the one it was created with).
     func reviewCreated(_ review: Review, from session: RepoSession) {

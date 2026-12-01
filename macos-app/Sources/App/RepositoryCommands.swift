@@ -40,6 +40,8 @@ struct RepositoryMenuItems: View {
                 Menu("Checkout Branch") {
                     Text("No Open Repository")
                 }
+                Button("Review Branch…") {}
+                    .keyboardShortcut("r", modifiers: [.command, .shift])
                 Divider()
                 Button("New Branch…") {}
                     .keyboardShortcut("b", modifiers: .command)
@@ -57,6 +59,13 @@ struct RepositoryMenuItems: View {
 private struct ActiveTabRepositoryMenuItems: View {
     @ObservedObject var tab: RepoTab
     @AppStorage(GitPreferences.autoStageOnCommitKey) private var autoStageOnCommit = true
+    @ObservedObject private var agents = AgentModel.shared
+
+    private var reviewChoice: ReviewRefChoice? {
+        guard agents.isEnabled else { return nil }
+        return ReviewTargets.menuBarChoice(
+            selected: tab.selectedCommit, currentBranch: tab.currentBranch)
+    }
 
     private var canCommit: Bool {
         tab.canCommit(autoStage: autoStageOnCommit)
@@ -138,6 +147,12 @@ private struct ActiveTabRepositoryMenuItems: View {
             }
         }
         .disabled(tab.isBusy)
+        // Never off while the tab is busy: a review leaves the checkout alone.
+        Button("Review Branch…") {
+            if let reviewChoice { tab.presentReview(reviewChoice) }
+        }
+        .keyboardShortcut("r", modifiers: [.command, .shift])
+        .disabled(reviewChoice == nil)
 
         Divider()
 
