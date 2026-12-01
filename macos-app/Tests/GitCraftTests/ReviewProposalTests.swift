@@ -191,4 +191,36 @@ final class ReviewProposalTests: XCTestCase {
             XCTAssertNil(model.failure)
         }
     }
+
+    /// A withdrawal being accepted resolves the comment, so a copy must not go out first.
+    func testACopyWaitsForAProposalBeingDecided() async throws {
+        let (_, review, comment, proposal) = try await proposed(withdraw: true)
+        final class Copied: @unchecked Sendable { var texts: [String] = [] }
+        let copied = Copied()
+        let gate = DispatchSemaphore(value: 0)
+        let started = DispatchSemaphore(value: 0)
+        let model = ReviewTabModel(
+            session: session, defaults: defaults,
+            decider: { session, review, proposal, accept in
+                started.signal()
+                gate.wait()
+                try session.resolveReviewProposal(reviewId: review, proposalId: proposal, accept: accept)
+            },
+            copy: { copied.texts.append($0) })
+        model.isSelected = true
+        await model.reload()
+        await model.show(review.id)
+
+        let deciding = Task { await model.decide(proposal.id, accept: true) }
+        await Task.detached { started.wait() }.value
+        let copying = Task { await model.copyPrompt() }
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(copied.texts, [])
+        gate.signal()
+        _ = await deciding.value
+        await copying.value
+
+        XCTAssertEqual(copied.texts.count, 1)
+        XCTAssertFalse(copied.texts[0].contains(comment.title), copied.texts[0])
+    }
 }

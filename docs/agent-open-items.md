@@ -72,6 +72,8 @@ Everything the agent pull requests and specs left open, kept in one place so it 
 | U45 | Back to review does not restore lines opened in the review's diff, or *Show full diff*. | P9e | no |
 | U46 | The changes button shows enabled when no review has succeeded, and a thrown error disables it until something reloads. | P9e | no |
 | U47 | The folder collapse state is shared by the review and the changes view, and comparing the changes on every update costs on large diffs. | P9e | no |
+| U48 | Cancel on one comment's card drops the whole review's queue, so replies waiting on other comments say *Not answered*. | P9 | no |
+| U49 | One failure field is shared by resolve, proposals, replies, copies, delete, and leftovers; a later action clears an earlier one's message. | P9 | no |
 
 ## 3. Performance and cleanup
 

@@ -615,7 +615,7 @@ Decided 2026-12-01. **Comments come only from the review agent.** The Review tab
 | P6 | No reviews list or closing the tab (see *The Review tab* above). The saved files and diff show read-only, and delete moves here from P9 |
 | P7 | Running a review, with its summary, read-only inline cards, and *Re-request review* (see *Who comments* above) |
 | P8 | Resolve and unresolve, and *Copy as prompt*. Cards are in the diff table since P7. Stacked files, *Viewed*, and keys come later |
-| P9 | Conversation is per comment only. Archive, reopen, and the reviews list are dropped. Copy as prompt gains comment threads (see *Finishing a review*). Built as P9a to P9e (see *Built in P9a*, *P9b*, *P9c*, and *P9d*) |
+| P9 | Conversation is per comment only. Archive, reopen, and the reviews list are dropped. Copy as prompt gains comment threads (see *Finishing a review*). Built as P9a to P9e (see *Built in P9a* to *P9e*) |
 
 ### Settled defaults
 
@@ -913,10 +913,10 @@ A review's comments can be resolved, reopened, and handed to a coding agent.
 
 A comment can be replied to, and the reviewer answers in its thread.
 
-- P9 is built in four parts: P9a replies and threads in *Copy as Prompt*; P9b the reviewer's proposals and queued replies; P9c *Finish review* and Copy as Markdown; P9d open at line, standing instructions, retention, and *Changes since last review*.
+- P9 was built in five parts: P9a replies and threads in *Copy as Prompt*; P9b the reviewer's proposals and queued replies; P9c *Finish review* and Copy as Markdown; P9d standing instructions; P9e *Changes since last review*. (Open at location, retention, and keeping the worktree were left out: see *Built in P9d*.)
 - An open card shows its thread, a reply box, and **Comment**, which saves the reply and asks the reviewer with the review's saved agent, model, effort, and depth, at the commit of the latest successful review. An answer changes no comment. Proposals are saved and not shown yet.
 - A reply's run shows on its card, with the time and **Cancel**. It is not shown as a review run, and the header's run button is off while it is under way.
-- One agent task per review: while a review or another reply is under way, here or in another GitCraft, **Comment** is off and says why. Nothing is queued yet.
+- One agent task per review: while a review or another reply is under way, here or in another GitCraft, **Comment** is off and says why. From P9b a reply sent while a run is under way in this GitCraft is queued instead.
 - A reply with no answer is marked *Not answered*, with **Ask again**. Why it failed is shown until the app quits.
 - Drafts are kept while the repository's window is open. The reply box has a fixed height and scrolls inside.
 - With AI features off, threads show and no reply can be sent.
@@ -929,7 +929,7 @@ A comment can be replied to, and the reviewer answers in its thread.
 
 - **Proposals.** A pending revision or withdrawal the reviewer makes shows in the comment's thread, with **Accept** and **Reject**. Accepting a revision changes the card; accepting a withdrawal resolves the comment as resolved by the reviewer. A decided proposal shows nothing more. Both work with AI features off.
 - **Queued replies.** **Comment** stays on while a review or another reply runs in this GitCraft. The reply is saved at once, shows *Queued*, and is asked about when the review's current run ends, oldest first, one at a time. A run in another GitCraft still turns it off.
-- **Cancel** stops the current run and drops that review's queue; its replies then say *Not answered* with **Ask again**. Quitting drops it too, including *Finish in Background*. A comment whose own reply is waiting takes no further reply, and turning AI features off drops the queue. The queue lives in the app and is not kept across quits (design D10 said a queued message is stored as `queued`; the core's state is not used for this).
+- **Cancel** stops the current run and drops that review's queue; its replies then say *Not answered* with **Ask again**. Quitting drops it too, including *Finish in Background*. A comment whose own reply is waiting takes no further reply, and turning AI features off drops the queue when the current run ends, and until then the replies show *Queued*. The queue lives in the app and is not kept across quits (design D10 said a queued message is stored as `queued`; the core's state is not used for this).
 - A reply already being asked about is not queued again.
 
 **Not checked.** The reviewer's proposals were made only by stand-in agents; no real agent has been asked for one.

@@ -26,6 +26,11 @@ final class ReviewTabModel: ObservableObject {
         _ session: RepoSession, _ reviewID: String, _ decision: ReviewDecision, _ summary: String
     ) throws -> Void
 
+    /// Accepts or rejects a proposal.
+    typealias Decider = @Sendable (
+        _ session: RepoSession, _ reviewID: String, _ proposalID: String, _ accept: Bool
+    ) throws -> Void
+
     /// Saves a reply and returns its id.
     typealias Poster = @Sendable (
         _ session: RepoSession, _ reviewID: String, _ commentID: String, _ text: String
@@ -88,6 +93,8 @@ final class ReviewTabModel: ObservableObject {
     private let finisher: Finisher
     private let markdownExporter: Exporter
     private var finishing: Task<Void, Error>?
+    private let decider: Decider
+    private var decisions: [String: Task<Void, Error>] = [:]
     private var posts: [String: Task<String, Error>] = [:]
     /// What is typed under each comment, kept for as long as the tab is.
     private var drafts: [String: ReviewDraft] = [:]
@@ -116,7 +123,7 @@ final class ReviewTabModel: ObservableObject {
     init(
         session: RepoSession, defaults: UserDefaults = .standard, loader: Loader? = nil,
         saver: Saver? = nil, exporter: Exporter? = nil, poster: Poster? = nil,
-        finisher: Finisher? = nil, markdownExporter: Exporter? = nil,
+        finisher: Finisher? = nil, markdownExporter: Exporter? = nil, decider: Decider? = nil,
         copy: @escaping @MainActor (String) -> Void = { Clipboard.copy($0) },
         copiedFor: Duration = .seconds(2)
     ) {
@@ -129,6 +136,9 @@ final class ReviewTabModel: ObservableObject {
         self.exporter = exporter ?? { try $0.exportReviewPrompt(reviewId: $1, commentIds: nil) }
         self.poster = poster ?? {
             try $0.addReviewMessage(reviewId: $1, commentId: $2, text: $3).id
+        }
+        self.decider = decider ?? {
+            try $0.resolveReviewProposal(reviewId: $1, proposalId: $2, accept: $3)
         }
         self.finisher = finisher ?? {
             _ = try $0.finishReview(reviewId: $1, decision: $2, summary: $3)
@@ -342,11 +352,12 @@ final class ReviewTabModel: ObservableObject {
         failure = nil
         let session = self.session
         var decided = true
+        let decider = self.decider
+        let write = Task.detached { try decider(session, reviewID, proposalID, accept) }
+        decisions[proposalID] = write
+        defer { decisions[proposalID] = nil }
         do {
-            try await Task.detached {
-                try session.resolveReviewProposal(
-                    reviewId: reviewID, proposalId: proposalID, accept: accept)
-            }.value
+            try await write.value
         } catch {
             decided = false
             if shownID == reviewID { failure = error.displayMessage }
@@ -575,6 +586,7 @@ final class ReviewTabModel: ObservableObject {
         for post in Array(posts.values) { _ = await post.result }
         // Nor a decision just made.
         if let finishing { _ = await finishing.result }
+        for decision in Array(decisions.values) { _ = await decision.result }
         let session = self.session
         do {
             let prompt = try await Task.detached { try exporter(session, reviewID) }.value
