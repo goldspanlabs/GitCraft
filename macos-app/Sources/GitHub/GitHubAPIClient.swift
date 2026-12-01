@@ -61,8 +61,8 @@ final class GitHubAPIClient: Sendable {
     // MARK: - Pull requests & review comments (GraphQL)
 
     /// Fetches pull requests for `repo`, optionally filtered to a specific branch (`headRef`),
-    /// including requested reviewers, top-level reviews, and all paginated inline review threads
-    /// and comments.
+    /// including requested reviewers and all paginated top-level reviews, inline review threads,
+    /// and thread comments.
     func fetchPullRequests(
         for repo: GitHubRepositoryID,
         headRef: String? = nil,
@@ -73,10 +73,12 @@ final class GitHubAPIClient: Sendable {
             let name: String
             let headRef: String?
             let states: [String]
+            let after: String?
         }
         struct ResponseData: Decodable {
             struct Repository: Decodable {
                 struct PullRequestConnection: Decodable {
+                    let pageInfo: GraphQLPageInfo?
                     let nodes: [GraphQLPullRequest?]
                 }
                 let pullRequests: PullRequestConnection
@@ -84,16 +86,38 @@ final class GitHubAPIClient: Sendable {
             let repository: Repository?
         }
 
-        let data: ResponseData = try await executeGraphQL(
-            host: repo.host,
-            query: Self.pullRequestsQuery,
-            variables: Variables(owner: repo.owner, name: repo.name, headRef: headRef, states: states)
-        )
-        guard let repository = data.repository else {
-            throw GitHubAPIError.notFound
+        var rawPullRequests: [GraphQLPullRequest] = []
+        var cursor: String?
+        var pagesFetched = 0
+
+        while pagesFetched < Self.maxPaginationPages {
+            let data: ResponseData = try await executeGraphQL(
+                host: repo.host,
+                query: Self.pullRequestsQuery,
+                variables: Variables(
+                    owner: repo.owner,
+                    name: repo.name,
+                    headRef: headRef,
+                    states: states,
+                    after: cursor
+                )
+            )
+            guard let repository = data.repository else {
+                throw GitHubAPIError.notFound
+            }
+            rawPullRequests.append(contentsOf: repository.pullRequests.nodes.compactMap { $0 })
+            pagesFetched += 1
+            if repository.pullRequests.pageInfo?.hasNextPage == true,
+               let nextCursor = repository.pullRequests.pageInfo?.endCursor
+            {
+                cursor = nextCursor
+            } else {
+                break
+            }
         }
+
         var results: [GitHubPullRequest] = []
-        for raw in repository.pullRequests.nodes.compactMap({ $0 }) {
+        for raw in rawPullRequests {
             results.append(try await hydratePullRequest(raw, host: repo.host))
         }
         return results
@@ -302,6 +326,24 @@ final class GitHubAPIClient: Sendable {
     // MARK: - GraphQL pagination helpers
 
     private func hydratePullRequest(_ raw: GraphQLPullRequest, host: String) async throws -> GitHubPullRequest {
+        var hydratedReviews = raw.reviews.nodes.compactMap { $0?.toModel() }
+        var reviewPageInfo = raw.reviews.pageInfo
+        var reviewPages = 1
+
+        while reviewPageInfo?.hasNextPage == true,
+              let cursor = reviewPageInfo?.endCursor,
+              reviewPages < Self.maxPaginationPages
+        {
+            let nextReviews = try await fetchMoreReviews(
+                host: host,
+                pullRequestID: raw.id,
+                after: cursor
+            )
+            hydratedReviews.append(contentsOf: nextReviews.nodes.compactMap { $0?.toModel() })
+            reviewPageInfo = nextReviews.pageInfo
+            reviewPages += 1
+        }
+
         var rawThreads = raw.reviewThreads.nodes.compactMap { $0 }
         var threadPageInfo = raw.reviewThreads.pageInfo
         var threadPages = 1
@@ -343,7 +385,34 @@ final class GitHubAPIClient: Sendable {
             hydratedThreads.append(thread.toModel(comments: comments))
         }
 
-        return raw.toModel(reviewThreads: hydratedThreads)
+        return raw.toModel(reviews: hydratedReviews, reviewThreads: hydratedThreads)
+    }
+
+    private func fetchMoreReviews(
+        host: String,
+        pullRequestID: String,
+        after cursor: String
+    ) async throws -> GraphQLPullRequest.ReviewConnection {
+        struct Variables: Encodable {
+            let pullRequestId: String
+            let cursor: String
+        }
+        struct ResponseData: Decodable {
+            struct Node: Decodable {
+                let reviews: GraphQLPullRequest.ReviewConnection?
+            }
+            let node: Node?
+        }
+
+        let data: ResponseData = try await executeGraphQL(
+            host: host,
+            query: Self.pullRequestReviewsQuery,
+            variables: Variables(pullRequestId: pullRequestID, cursor: cursor)
+        )
+        guard let connection = data.node?.reviews else {
+            throw GitHubAPIError.invalidResponse
+        }
+        return connection
     }
 
     private func fetchMoreReviewThreads(
@@ -601,6 +670,18 @@ final class GitHubAPIClient: Sendable {
     }
     """
 
+    private static let reviewFieldsFragment = """
+    id
+    state
+    body
+    submittedAt
+    url
+    author {
+      login
+      avatarUrl
+    }
+    """
+
     private static let pullRequestFieldsFragment = """
     id
     number
@@ -635,16 +716,12 @@ final class GitHubAPIClient: Sendable {
       }
     }
     reviews(first: 50) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
       nodes {
-        id
-        state
-        body
-        submittedAt
-        url
-        author {
-          login
-          avatarUrl
-        }
+        \(reviewFieldsFragment)
       }
     }
     reviewThreads(first: 100) {
@@ -659,9 +736,13 @@ final class GitHubAPIClient: Sendable {
     """
 
     private static let pullRequestsQuery = """
-    query PullRequests($owner: String!, $name: String!, $headRef: String, $states: [PullRequestState!]) {
+    query PullRequests($owner: String!, $name: String!, $headRef: String, $states: [PullRequestState!], $after: String) {
       repository(owner: $owner, name: $name) {
-        pullRequests(headRefName: $headRef, states: $states, first: 20, orderBy: { field: UPDATED_AT, direction: DESC }) {
+        pullRequests(headRefName: $headRef, states: $states, first: 20, after: $after, orderBy: { field: UPDATED_AT, direction: DESC }) {
+          pageInfo {
+            hasNextPage
+            endCursor
+          }
           nodes {
             \(pullRequestFieldsFragment)
           }
@@ -675,6 +756,24 @@ final class GitHubAPIClient: Sendable {
       repository(owner: $owner, name: $name) {
         pullRequest(number: $number) {
           \(pullRequestFieldsFragment)
+        }
+      }
+    }
+    """
+
+    private static let pullRequestReviewsQuery = """
+    query PullRequestReviews($pullRequestId: ID!, $cursor: String!) {
+      node(id: $pullRequestId) {
+        ... on PullRequest {
+          reviews(first: 50, after: $cursor) {
+            pageInfo {
+              hasNextPage
+              endCursor
+            }
+            nodes {
+              \(reviewFieldsFragment)
+            }
+          }
         }
       }
     }
@@ -888,6 +987,7 @@ private struct GraphQLPullRequest: Decodable {
         let nodes: [Node?]
     }
     struct ReviewConnection: Decodable {
+        let pageInfo: GraphQLPageInfo?
         let nodes: [GraphQLReview?]
     }
     struct ReviewThreadConnection: Decodable {
@@ -912,7 +1012,10 @@ private struct GraphQLPullRequest: Decodable {
     let reviews: ReviewConnection
     let reviewThreads: ReviewThreadConnection
 
-    func toModel(reviewThreads resolvedThreads: [GitHubReviewThread]) -> GitHubPullRequest {
+    func toModel(
+        reviews resolvedReviews: [GitHubReview],
+        reviewThreads resolvedThreads: [GitHubReviewThread]
+    ) -> GitHubPullRequest {
         GitHubPullRequest(
             id: id,
             number: number,
@@ -928,7 +1031,7 @@ private struct GraphQLPullRequest: Decodable {
             author: author?.toUser(),
             reviewDecision: reviewDecision,
             requestedReviewers: reviewRequests.nodes.compactMap { $0?.requestedReviewer?.toModel() },
-            reviews: reviews.nodes.compactMap { $0?.toModel() },
+            reviews: resolvedReviews,
             reviewThreads: resolvedThreads
         )
     }

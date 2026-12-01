@@ -269,6 +269,117 @@ final class GitHubAPIClientTests: XCTestCase {
         XCTAssertEqual(pr.unresolvedThreadCount, 1)
     }
 
+    func testFetchPullRequestsPaginatesPullRequestsAndReviews() async throws {
+        let page1PRs = jsonData([
+            "data": [
+                "repository": [
+                    "pullRequests": [
+                        "pageInfo": ["hasNextPage": true, "endCursor": "PR_CURSOR_1"],
+                        "nodes": [
+                            [
+                                "id": "PR_1",
+                                "number": 1,
+                                "title": "First PR",
+                                "body": "",
+                                "state": "OPEN",
+                                "isDraft": false,
+                                "headRefName": "feat/one",
+                                "baseRefName": "main",
+                                "reviewRequests": ["nodes": []],
+                                "reviews": [
+                                    "pageInfo": ["hasNextPage": true, "endCursor": "REVIEW_CURSOR_1"],
+                                    "nodes": [
+                                        ["id": "REV_1", "state": "COMMENTED", "body": "Initial pass"],
+                                    ],
+                                ],
+                                "reviewThreads": [
+                                    "pageInfo": ["hasNextPage": false, "endCursor": NSNull()],
+                                    "nodes": [],
+                                ],
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+        ])
+
+        let page2PRs = jsonData([
+            "data": [
+                "repository": [
+                    "pullRequests": [
+                        "pageInfo": ["hasNextPage": false, "endCursor": NSNull()],
+                        "nodes": [
+                            [
+                                "id": "PR_2",
+                                "number": 2,
+                                "title": "Second PR",
+                                "body": "",
+                                "state": "OPEN",
+                                "isDraft": false,
+                                "headRefName": "feat/two",
+                                "baseRefName": "main",
+                                "reviewRequests": ["nodes": []],
+                                "reviews": [
+                                    "pageInfo": ["hasNextPage": false, "endCursor": NSNull()],
+                                    "nodes": [],
+                                ],
+                                "reviewThreads": [
+                                    "pageInfo": ["hasNextPage": false, "endCursor": NSNull()],
+                                    "nodes": [],
+                                ],
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+        ])
+
+        let nextReviewsPage = jsonData([
+            "data": [
+                "node": [
+                    "reviews": [
+                        "pageInfo": ["hasNextPage": false, "endCursor": NSNull()],
+                        "nodes": [
+                            ["id": "REV_2", "state": "APPROVED", "body": "Looks good!"],
+                        ],
+                    ],
+                ],
+            ],
+        ])
+
+        let stub = SequentialFetchStub([
+            { request in
+                let json = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
+                let variables = json?["variables"] as? [String: Any]
+                XCTAssertNil(variables?["after"])
+                return makeStubHTTPResponse(data: page1PRs)
+            },
+            { request in
+                let json = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
+                let variables = json?["variables"] as? [String: Any]
+                XCTAssertEqual(variables?["after"] as? String, "PR_CURSOR_1")
+                return makeStubHTTPResponse(data: page2PRs)
+            },
+            { request in
+                let json = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
+                let variables = json?["variables"] as? [String: Any]
+                XCTAssertEqual(variables?["pullRequestId"] as? String, "PR_1")
+                XCTAssertEqual(variables?["cursor"] as? String, "REVIEW_CURSOR_1")
+                return makeStubHTTPResponse(data: nextReviewsPage)
+            },
+        ])
+
+        let client = GitHubAPIClient(
+            tokenProvider: { _ in "gho_test" },
+            fetch: { try await stub.fetch($0) }
+        )
+
+        let prs = try await client.fetchPullRequests(for: repo)
+        XCTAssertEqual(prs.map(\.number), [1, 2])
+        XCTAssertEqual(prs[0].reviews.map(\.id), ["REV_1", "REV_2"])
+        XCTAssertEqual(prs[0].reviews.last?.state, .approved)
+    }
+
     func testFetchReviewCandidatesFollowsLinkNextPagination() async throws {
         let page1Data = jsonData([
             ["login": "alice", "avatar_url": "https://avatars.githubusercontent.com/u/1?v=4"],
