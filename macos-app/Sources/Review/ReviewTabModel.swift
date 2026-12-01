@@ -26,6 +26,10 @@ final class ReviewTabModel: ObservableObject {
     @Published private(set) var failure: String?
     /// The review the delete question is about. It stays that one whatever shows meanwhile.
     @Published private(set) var pendingDelete: ReviewSummary?
+    /// Review worktrees that no run accounts for.
+    @Published private(set) var leftovers: [ReviewLeftoverWorktree] = []
+    /// The copies the removal question lists, and the only ones it removes.
+    @Published private(set) var leftoversAsked: [ReviewLeftoverWorktree]?
     @Published var selectedPath: String?
     /// Whether the bottom pane shows the review. Diffs are only read while it does.
     @Published var isSelected = false
@@ -112,6 +116,12 @@ final class ReviewTabModel: ObservableObject {
         // A list that cannot be read says nothing about which reviews there are.
         guard let listed else { return }
         if listed != summaries { summaries = listed }
+        // One that cannot be listed is looked for again at the next reload.
+        if let left = await Task.detached(operation: { try? session.abandonedReviewWorktrees() }).value,
+           left != leftovers
+        {
+            leftovers = left
+        }
         guard !listed.isEmpty else {
             generation += 1
             readFrom = nil
@@ -222,6 +232,33 @@ final class ReviewTabModel: ObservableObject {
 
     func cancelDelete() {
         pendingDelete = nil
+    }
+
+    func askToRemoveLeftovers() {
+        leftoversAsked = leftovers.isEmpty ? nil : leftovers
+    }
+
+    func cancelRemovingLeftovers() {
+        leftoversAsked = nil
+    }
+
+    /// Removes the left-over worktrees of these runs. The core refuses one that is in use.
+    func removeLeftovers(_ runIDs: [String]) async {
+        failure = nil
+        leftoversAsked = nil
+        let session = self.session
+        let errors = await Task.detached {
+            runIDs.compactMap { id -> String? in
+                do {
+                    try session.removeAbandonedReviewWorktree(runId: id)
+                    return nil
+                } catch {
+                    return error.displayMessage
+                }
+            }
+        }.value
+        failure = errors.first
+        await reload()
     }
 
     func delete(_ id: String) async {

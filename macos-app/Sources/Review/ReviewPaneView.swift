@@ -70,6 +70,7 @@ struct ReviewPaneView: View {
                     status: status, agent: adapter.map { agentDisplayName(adapter: $0) } ?? "The agent",
                     blocked: blocked)
             }
+            leftoverNotice
             notes
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -106,6 +107,38 @@ struct ReviewPaneView: View {
             Button("Cancel", role: .cancel) {}
         } message: { _ in
             Text("Its comments and history will be lost. This cannot be undone.")
+        }
+    }
+
+    @ViewBuilder private var leftoverNotice: some View {
+        if !reviews.leftovers.isEmpty {
+            HStack(spacing: 8) {
+                Label(ReviewText.leftovers(reviews.leftovers.count), systemImage: "folder.badge.questionmark")
+                    .foregroundStyle(.secondary)
+                Button("Remove…") { reviews.askToRemoveLeftovers() }
+                    .accessibilityIdentifier("review-leftovers")
+                Spacer()
+            }
+            .font(.system(size: 12))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            // On a view of its own, so that it does not displace the delete question.
+            .confirmationDialog(
+                "Remove the left-over copies?",
+                isPresented: Binding(
+                    get: { reviews.leftoversAsked != nil },
+                    set: { if !$0 { reviews.cancelRemovingLeftovers() } }),
+                presenting: reviews.leftoversAsked
+            ) { asked in
+                Button("Remove", role: .destructive) {
+                    Task { await reviews.removeLeftovers(asked.map(\.runId)) }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { asked in
+                Text("These folders and any changes in them will be deleted:\n"
+                    + asked.map(\.path).joined(separator: "\n"))
+            }
+            Divider()
         }
     }
 

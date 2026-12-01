@@ -66,6 +66,12 @@ enum ReviewText {
         return ref
     }
 
+    static func leftovers(_ count: Int) -> String {
+        count == 1
+            ? "A temporary copy of the code from an earlier review was left behind."
+            : "\(count) temporary copies of the code from earlier reviews were left behind."
+    }
+
     /// A review that cannot be read has no branch to name.
     static func deleteTitle(branch: String) -> String {
         branch.isEmpty ? "Delete this review?" : "Delete the review of '\(branch)'?"

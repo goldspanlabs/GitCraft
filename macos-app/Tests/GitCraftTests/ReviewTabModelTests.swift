@@ -161,6 +161,45 @@ final class ReviewTabModelTests: XCTestCase {
         XCTAssertEqual(changes, 0)
     }
 
+    /// A review worktree with no run behind it, as a crash leaves one.
+    private func leftBehind(_ name: String) throws -> URL {
+        let folder = URL(fileURLWithPath: session.commonDir())
+            .appendingPathComponent("gitcraft/worktrees/\(name)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: folder.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try git(["worktree", "add", "-q", "--detach", folder.path, "topic"], in: repo)
+        return folder
+    }
+
+    func testALeftOverCopyIsListedAndRemovedOnlyWhenAsked() async throws {
+        try create(topic)
+        let first = try leftBehind("run-one")
+        let model = tabModel()
+        await model.reload()
+        XCTAssertEqual(model.leftovers.map(\.runId), ["run-one"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: first.path))
+
+        model.askToRemoveLeftovers()
+        // Left behind after the question was put, so not part of it.
+        let second = try leftBehind("run-two")
+        await model.removeLeftovers(try XCTUnwrap(model.leftoversAsked).map(\.runId))
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: first.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: second.path))
+        XCTAssertEqual(model.leftovers.map(\.runId), ["run-two"])
+        XCTAssertNil(model.failure)
+    }
+
+    func testACopyThatCannotBeRemovedSaysWhy() async throws {
+        try create(topic)
+        let model = tabModel()
+        await model.reload()
+
+        await model.removeLeftovers(["not-there"])
+
+        XCTAssertNotNil(model.failure)
+    }
+
     func testNoReviewsMeansNoTab() async {
         let model = tabModel()
         model.isSelected = true

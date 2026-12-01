@@ -196,6 +196,18 @@ final class ReviewRunnerTests: XCTestCase {
         }
     }
 
+    func testARunUnderWayIsNotListedAsLeftOver() async throws {
+        let review = try stand.createReview(in: session)
+        start(review, try stand.agents())
+        try await stand.waitFor("the agent") { stand.agentStarted }
+
+        XCTAssertEqual(stand.worktrees().count, 1)
+        XCTAssertEqual(try session.abandonedReviewWorktrees(), [])
+
+        try stand.letTheAgentAnswer()
+        await runner.wait(for: key(review))
+    }
+
     func testAnEndedRunIsAnnounced() async throws {
         let review = try stand.createReview(in: session)
         var ended: [ReviewRunner.Key] = []
