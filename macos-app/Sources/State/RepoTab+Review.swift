@@ -46,7 +46,19 @@ extension RepoTab {
             })
     }
 
-    func reviewCreated(_ review: Review, defaults: UserDefaults = .standard) async {
+    /// Asks the agent to review the branch as it is now. Nothing happens with AI features off.
+    func startReviewRun(_ reviewID: String, agents: AgentModel? = nil) {
+        let agents = agents ?? .shared
+        guard agents.isEnabled else { return }
+        reviewRunner.start(
+            reviewID: reviewID, session: session, owner: ObjectIdentifier(self), agents: agents)
+    }
+
+    /// Starts the run of a review just saved, and shows it.
+    func reviewCreated(
+        _ review: Review, agents: AgentModel? = nil, defaults: UserDefaults = .standard
+    ) async {
+        startReviewRun(review.id, agents: agents)
         await openReview(review.id, defaults: defaults)
     }
 }

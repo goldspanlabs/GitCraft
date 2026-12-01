@@ -22,7 +22,7 @@ struct ReviewStartSheet: View {
         ActionSheetLayout(
             title: "Review '\(model.branch.name)'",
             subtitle: "",
-            confirmLabel: "Create Review",
+            confirmLabel: "Start Review",
             confirmDisabled: model.blocker != nil || model.isCreating,
             // A review being saved can no longer be given up.
             onCancel: { if !model.isCreating { dismiss() } },
@@ -81,7 +81,7 @@ struct ReviewStartSheet: View {
         .background {
             // An alert of its own, on its own view.
             Color.clear.alert("Review this very large diff?", isPresented: $showSizeConfirmation) {
-                Button("Create Review") { create() }
+                Button("Start Review") { create() }
                 Button("Cancel", role: .cancel) {}
             } message: {
                 Text("It may take a long time, cost more, and miss things.")
@@ -135,7 +135,7 @@ struct ReviewStartSheet: View {
         Task {
             guard let review = await model.create() else { return }
             dismiss()
-            await tab.reviewCreated(review)
+            await tab.reviewCreated(review, agents: agents)
         }
     }
 }

@@ -56,7 +56,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_: NSApplication) -> NSApplication.TerminateReply {
         WorkspaceState.isTerminating = true
-        // Agents the app started must not outlive it. This stops them and waits for that.
+        // Agents the app started must not outlive it. Reviews first record their runs as
+        // cancelled, then every agent is stopped, and this waits for that.
+        ReviewRunner.shutdownIfStarted()
         AgentModel.shutdownIfStarted()
         return .terminateNow
     }

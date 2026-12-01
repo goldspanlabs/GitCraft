@@ -158,6 +158,9 @@ final class RepoTab: ObservableObject, Identifiable {
     let commitMessageGeneration = CommitMessageGeneration()
     /// Which saved review the Review tab shows, and its diff.
     let reviewTab: ReviewTabModel
+    /// Carries this app's review runs.
+    let reviewRunner: ReviewRunner
+    private var runsObserver: AnyCancellable?
     /// Mirrors `reviewTab.hasReviews`, for the views that only need to know there is a tab.
     @Published private(set) var hasReviews = false
     private var reviewsObserver: AnyCancellable?
@@ -291,7 +294,7 @@ final class RepoTab: ObservableObject, Identifiable {
         return url.standardizedFileURL.path
     }
 
-    init(url: URL) throws {
+    init(url: URL, reviewRunner: ReviewRunner? = nil) throws {
         let canonical = Self.canonicalPath(for: url.path)
         let session = try RepoSession(path: canonical)
         self.url = URL(fileURLWithPath: canonical)
@@ -306,10 +309,18 @@ final class RepoTab: ObservableObject, Identifiable {
         // names the repository after its main folder.
         self.repoPath = listed.first?.path ?? canonical
         self.reviewTab = ReviewTabModel(session: session)
+        self.reviewRunner = reviewRunner ?? .shared
         reviewsObserver = reviewTab.$summaries
             .map { !$0.isEmpty }
             .removeDuplicates()
             .sink { [weak self] in self?.hasReviews = $0 }
+        // A run of this repository ending, whoever started it, changes what its review holds.
+        let repository = self.commonDir
+        runsObserver = self.reviewRunner.ended
+            .filter { $0.repository == repository }
+            .sink { [weak self] _ in
+                Task { await self?.reviewTab.reload() }
+            }
     }
 
     /// Adds a note below any already showing. The same text again moves that note to the
@@ -596,8 +607,10 @@ final class RepoTab: ObservableObject, Identifiable {
     }
 
     func stopWatcher() {
-        // A commit message being drafted is stopped with the tab, along with its agent run.
+        // A commit message being drafted is stopped with the tab, along with its agent run,
+        // and so are the reviews the tab started.
         cancelCommitMessageGeneration()
+        reviewRunner.cancelRuns(ownedBy: ObjectIdentifier(self))
         autoFetchTask?.cancel()
         autoFetchTask = nil
         if let sortObserver {

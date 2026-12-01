@@ -103,10 +103,69 @@ final class ReviewStartSheetTests: XCTestCase {
         let review = try create(topic, in: tab)
         tab.switchCheckout(to: linked.path)
 
-        await tab.reviewCreated(review, defaults: defaults)
+        await tab.reviewCreated(review, agents: agents(enabled: false), defaults: defaults)
 
         assertOpened(review, in: tab)
         XCTAssertTrue(tab.toasts.isEmpty)
+    }
+
+    func testACreatedReviewOpensAndStartsItsRun() async throws {
+        let stand = try ReviewAgentStandIn()
+        defer { stand.remove(); defaults.removePersistentDomain(forName: suite) }
+        let runner = ReviewRunner()
+        defer { runner.shutdown() }
+        let tab = try RepoTab(url: stand.repo, reviewRunner: runner)
+        defer { tab.stopWatcher() }
+        let review = try stand.createReview(in: tab.session)
+        try stand.letTheAgentAnswer()
+
+        await tab.reviewCreated(review, agents: try stand.agents(), defaults: defaults)
+
+        XCTAssertTrue(tab.reviewTab.isSelected)
+        let key = ReviewRunner.Key(repository: tab.commonDir, reviewID: review.id)
+        await runner.wait(for: key)
+        try await stand.waitFor("the tab to show the result") {
+            if case let .loaded(view) = tab.reviewTab.content { return !view.detail.comments.isEmpty }
+            return false
+        }
+    }
+
+    func testClosingATabCancelsOnlyItsRuns() async throws {
+        let stand = try ReviewAgentStandIn()
+        defer { stand.remove() }
+        let runner = ReviewRunner()
+        defer { runner.shutdown() }
+        let closing = try RepoTab(url: stand.repo, reviewRunner: runner)
+        let staying = try RepoTab(url: stand.repo, reviewRunner: runner)
+        defer { staying.stopWatcher() }
+        try git(["branch", "second", "topic"], in: stand.repo)
+        let first = try stand.createReview(in: closing.session)
+        let second = try stand.createReview(in: staying.session, branch: "second")
+        let agents = try stand.agents()
+        closing.startReviewRun(first.id, agents: agents)
+        staying.startReviewRun(second.id, agents: agents)
+        let firstKey = ReviewRunner.Key(repository: closing.commonDir, reviewID: first.id)
+        let secondKey = ReviewRunner.Key(repository: staying.commonDir, reviewID: second.id)
+
+        closing.stopWatcher()
+        await runner.wait(for: firstKey)
+
+        XCTAssertNil(runner.active[firstKey])
+        XCTAssertNotNil(runner.active[secondKey])
+        try stand.letTheAgentAnswer()
+        await runner.wait(for: secondKey)
+        XCTAssertEqual(runner.outcomes[secondKey], .saved)
+    }
+
+    func testWithAIOffNoRunStarts() throws {
+        let runner = ReviewRunner()
+        let tab = try RepoTab(url: repo, reviewRunner: runner)
+        defer { tab.stopWatcher() }
+        let review = try create(topic, in: tab)
+
+        tab.startReviewRun(review.id, agents: agents(enabled: false))
+
+        XCTAssertTrue(runner.active.isEmpty)
     }
 
     func testBaseSearchIgnoresCaseAndKeepsTheOrder() {
