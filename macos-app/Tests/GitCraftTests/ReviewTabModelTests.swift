@@ -530,4 +530,62 @@ final class ReviewTabModelTests: XCTestCase {
             XCTAssertNil(model.failure)
         }
     }
+
+    // MARK: - copying
+
+    private final class Copied {
+        var texts: [String] = []
+    }
+
+    private func copying(_ copied: Copied, for duration: Duration = .seconds(60)) async throws
+        -> (ReviewTabModel, Review, ReviewComment)
+    {
+        let review = try create(topic)
+        let comment = try session.addReviewComment(
+            reviewId: review.id,
+            comment: NewReviewComment(path: "b.txt", lineStart: 1, lineEnd: 1, body: "Still open"))
+        let model = ReviewTabModel(
+            session: session, defaults: defaults, copy: { copied.texts.append($0) }, copiedFor: duration)
+        await model.reload()
+        return (model, review, comment)
+    }
+
+    func testCopyingGivesTheOpenCommentsOnly() async throws {
+        let copied = Copied()
+        let (model, review, _) = try await copying(copied)
+        let done = try session.addReviewComment(
+            reviewId: review.id,
+            comment: NewReviewComment(path: "b.txt", lineStart: 1, lineEnd: 1, body: "Dealt with"))
+        await model.setStatus(.resolved, of: done.id)
+
+        await model.copyPrompt()
+
+        XCTAssertEqual(copied.texts.count, 1)
+        XCTAssertTrue(copied.texts[0].contains("Still open"))
+        XCTAssertFalse(copied.texts[0].contains("Dealt with"))
+        XCTAssertEqual(model.copiedID, review.id)
+    }
+
+    func testCopiedIsSaidForAWhile() async throws {
+        let (model, _, _) = try await copying(Copied(), for: .milliseconds(20))
+
+        await model.copyPrompt()
+        try await Task.sleep(for: .milliseconds(300))
+
+        XCTAssertNil(model.copiedID)
+    }
+
+    func testACopyThatFailsCopiesNothingAndSaysWhy() async throws {
+        let copied = Copied()
+        let (model, review, _) = try await copying(copied)
+        let comments = URL(fileURLWithPath: session.commonDir())
+            .appendingPathComponent("gitcraft/reviews/\(review.id)/comments.json")
+        try "not json".write(to: comments, atomically: true, encoding: .utf8)
+
+        await model.copyPrompt()
+
+        XCTAssertEqual(copied.texts, [])
+        XCTAssertNotNil(model.failure)
+        XCTAssertNil(model.copiedID)
+    }
 }

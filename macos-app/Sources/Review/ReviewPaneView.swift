@@ -178,6 +178,9 @@ struct ReviewPaneView: View {
                     .background(Capsule().fill(Color.primary.opacity(0.1)))
             }
             Spacer()
+            if let view, !view.detail.comments.isEmpty {
+                copyButton(view)
+            }
             if let status = runStatus, let key = runKey {
                 ReviewRunButton(
                     status: status, blocked: blocked, aiEnabled: agents.isEnabled,
@@ -196,6 +199,19 @@ struct ReviewPaneView: View {
             .accessibilityIdentifier("review-actions")
         }
         .paneHeaderBar()
+    }
+
+    private func copyButton(_ view: ReviewView) -> some View {
+        let anyOpen = view.detail.comments.contains { $0.status == .open }
+        let copied = reviews.copiedID == view.detail.review.id
+        return Button(copied ? "Copied" : "Copy as Prompt") {
+            Task { await reviews.copyPrompt() }
+        }
+        .disabled(!anyOpen)
+        .help(anyOpen
+            ? "Copies the unresolved comments as instructions for a coding agent"
+            : "Every comment is resolved.")
+        .accessibilityIdentifier("review-copy-prompt")
     }
 
     private var switcher: some View {

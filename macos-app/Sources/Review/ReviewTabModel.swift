@@ -32,6 +32,8 @@ final class ReviewTabModel: ObservableObject {
     @Published private(set) var leftoversAsked: [ReviewLeftoverWorktree]?
     /// The comments whose resolution is being saved.
     @Published private(set) var changing: Set<String> = []
+    /// The review whose prompt was just copied.
+    @Published private(set) var copiedID: String?
     @Published var selectedPath: String?
     /// Whether the bottom pane shows the review. Diffs are only read while it does.
     @Published var isSelected = false
@@ -42,6 +44,10 @@ final class ReviewTabModel: ObservableObject {
     private var session: RepoSession
     private let defaults: UserDefaults
     private let loader: Loader
+    private let copy: @MainActor (String) -> Void
+    private let copiedFor: Duration
+    /// Counts copies, so that an earlier one does not cut a later one's notice short.
+    private var copies = 0
     /// Bumped by every change to what shows, so that a late read of a diff changes nothing.
     private var generation = 0
     /// The reload under way. Requests made meanwhile are answered by one more pass of it.
@@ -59,10 +65,16 @@ final class ReviewTabModel: ObservableObject {
         let branchTip: String?
     }
 
-    init(session: RepoSession, defaults: UserDefaults = .standard, loader: Loader? = nil) {
+    init(
+        session: RepoSession, defaults: UserDefaults = .standard, loader: Loader? = nil,
+        copy: @escaping @MainActor (String) -> Void = { Clipboard.copy($0) },
+        copiedFor: Duration = .seconds(2)
+    ) {
         self.session = session
         self.defaults = defaults
         self.loader = loader ?? { try $0.reviewView(reviewId: $1) }
+        self.copy = copy
+        self.copiedFor = copiedFor
     }
 
     /// Notes a new request for something to show, and returns its number.
@@ -249,6 +261,31 @@ final class ReviewTabModel: ObservableObject {
         }
         await reload(force: true)
         return saved
+    }
+
+    /// Puts the shown review's unresolved comments on the clipboard, as a prompt for a coding
+    /// agent.
+    func copyPrompt() async {
+        guard let reviewID = shownID else { return }
+        failure = nil
+        let session = self.session
+        do {
+            let prompt = try await Task.detached {
+                try session.exportReviewPrompt(reviewId: reviewID, commentIds: nil)
+            }.value
+            copy(prompt)
+        } catch {
+            if shownID == reviewID { failure = error.displayMessage }
+            return
+        }
+        copies += 1
+        let this = copies
+        copiedID = reviewID
+        let wait = copiedFor
+        Task {
+            try? await Task.sleep(for: wait)
+            if copies == this { copiedID = nil }
+        }
     }
 
     func askToDelete() {
