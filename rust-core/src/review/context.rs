@@ -221,14 +221,26 @@ pub struct DataBlock {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewContextPreview {
     pub included_files: Vec<String>,
-    pub excluded_files: Vec<(String, String)>,
+    pub excluded_files: Vec<ReviewExcludedFile>,
     pub patch_truncated: bool,
     pub context_truncated: bool,
     pub commits_omitted: u32,
     pub detected_references: Vec<String>,
     /// Each block with its size in bytes, exactly as the prompt will carry it.
-    pub blocks: Vec<(String, usize)>,
-    pub total_bytes: usize,
+    pub blocks: Vec<ReviewBlockSize>,
+    pub total_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewExcludedFile {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewBlockSize {
+    pub label: String,
+    pub bytes: u64,
 }
 
 impl ReviewContext {
@@ -338,10 +350,13 @@ impl ReviewContext {
     }
 
     pub fn preview(&self) -> ReviewContextPreview {
-        let blocks: Vec<(String, usize)> = self
+        let blocks: Vec<ReviewBlockSize> = self
             .data_blocks()
             .into_iter()
-            .map(|b| (b.label, b.text.len()))
+            .map(|b| ReviewBlockSize {
+                bytes: b.text.len() as u64,
+                label: b.label,
+            })
             .collect();
         ReviewContextPreview {
             included_files: self
@@ -354,18 +369,16 @@ impl ReviewContext {
                 .files
                 .iter()
                 .filter(|f| !f.included)
-                .map(|f| {
-                    (
-                        f.path.clone(),
-                        f.excluded_reason.clone().unwrap_or_default(),
-                    )
+                .map(|f| ReviewExcludedFile {
+                    path: f.path.clone(),
+                    reason: f.excluded_reason.clone().unwrap_or_default(),
                 })
                 .collect(),
             patch_truncated: self.patch_truncated,
             context_truncated: self.context_truncated,
             commits_omitted: self.commits_omitted,
             detected_references: self.detected_references.clone(),
-            total_bytes: blocks.iter().map(|(_, n)| n).sum(),
+            total_bytes: blocks.iter().map(|b| b.bytes).sum(),
             blocks,
         }
     }

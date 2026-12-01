@@ -435,12 +435,15 @@ fn the_preview_matches_the_blocks_exactly() {
     let blocks = context.data_blocks();
     let preview = context.preview();
     assert_eq!(preview.blocks.len(), blocks.len());
-    for ((label, size), block) in preview.blocks.iter().zip(&blocks) {
-        assert_eq!((label, *size), (&block.label, block.text.len()));
+    for (shown, block) in preview.blocks.iter().zip(&blocks) {
+        assert_eq!(
+            (&shown.label, shown.bytes),
+            (&block.label, block.text.len() as u64)
+        );
     }
     assert_eq!(
         preview.total_bytes,
-        blocks.iter().map(|b| b.text.len()).sum::<usize>()
+        blocks.iter().map(|b| b.text.len() as u64).sum::<u64>()
     );
     let kinds: Vec<_> = blocks.iter().map(|b| b.kind).collect();
     assert_eq!(
@@ -458,7 +461,7 @@ fn the_preview_matches_the_blocks_exactly() {
     assert!(preview
         .excluded_files
         .iter()
-        .any(|(p, r)| p == ".env" && r == "looks like a secret"));
+        .any(|f| f.path == ".env" && f.reason == "looks like a secret"));
     assert!(preview.included_files.contains(&"src/auth.rs".to_owned()));
     assert!(preview.patch_truncated);
 }

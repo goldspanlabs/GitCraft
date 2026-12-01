@@ -10,6 +10,7 @@ pub mod anchor;
 pub mod context;
 mod diff_snapshot;
 pub mod focus;
+pub mod interface;
 pub mod lifecycle;
 pub mod markdown;
 pub mod model;

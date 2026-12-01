@@ -280,6 +280,9 @@ impl RepoSession {
             .find(|m| m.id == message_id && m.role == ReviewMessageRole::User)
             .cloned()
             .ok_or_else(gone)?;
+        if message.state == ReviewMessageState::Delivered {
+            return Err(GitCraftError::message("That message was already answered."));
+        }
         let comment = message
             .pointer
             .as_ref()
