@@ -259,7 +259,8 @@ struct ReviewPaneView: View {
         let listed = ReviewFileTree.shown(view.files, hasOutside: !outside.isEmpty)
         return HSplitView {
             ReviewFileList(
-                files: listed, outsideCount: outside.count, selection: $reviews.selectedPath,
+                files: listed, outsideCount: outside.count,
+                outsideOpen: ReviewResults.openCount(outside), selection: $reviews.selectedPath,
                 collapsedFolderPaths: $collapsedFolderPaths,
                 // A file clicked again goes back to its comment. Another file does so once
                 // its rows are read.
@@ -293,7 +294,7 @@ struct ReviewPaneView: View {
                 diffRows: focus.rows,
                 diffRevision: revision,
                 emptyMessage: ReviewText.emptyDiff(selectedFile),
-                cards: cardState.diffCards(focus.entries)
+                cards: cardState.diffCards(focus.entries, saving: reviews.changing)
                     + focus.gaps.map { DiffCard(id: $0.id, afterRow: $0.afterRow, revision: $0.hidden.count) },
                 cardView: { id in
                     if let gap = focus.gaps.first(where: { $0.id == id }) {
@@ -333,7 +334,15 @@ struct ReviewPaneView: View {
     }
 
     private func commentCard(_ card: ReviewCardModel) -> ReviewCommentCard {
-        ReviewCommentCard(card: card, isOpen: cardState.isOpen(card)) { cardState.toggle(card) }
+        ReviewCommentCard(
+            card: card, isOpen: cardState.isOpen(card), isSaving: reviews.changing.contains(card.id),
+            onToggle: { cardState.toggle(card) },
+            onSetStatus: {
+                Task {
+                    // A card opened or closed by hand goes back to how its new status starts.
+                    if await reviews.setStatus(card.statusChange, of: card.id) { cardState.reset(card.id) }
+                }
+            })
     }
 
     /// Takes the selected file's rows and comments from the view. The rows are replaced only

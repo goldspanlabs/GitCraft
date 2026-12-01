@@ -182,6 +182,51 @@ final class ReviewResultsTests: XCTestCase {
         XCTAssertEqual(collapsed, ["low": false, "info": false, "done": true])
     }
 
+    private func cards(_ comments: [ReviewComment]) -> [ReviewCardModel] {
+        let view = view(comments, comments.map { placed($0.id, row: 3) })
+        return ReviewResults.cards(in: view, path: "a.txt").map(\.card)
+    }
+
+    func testAnOpenCardOffersToResolveAndAResolvedOneToUnresolve() {
+        let open = cards([comment("c")])[0]
+        XCTAssertEqual(open.statusTitle, "Resolve conversation")
+        XCTAssertEqual(open.statusChange, .resolved)
+        for resolver in [ReviewResolver.user, .agent] {
+            let resolved = cards([comment("c", status: .resolved, resolvedBy: resolver)])[0]
+            XCTAssertEqual(resolved.statusTitle, "Unresolve conversation")
+            XCTAssertEqual(resolved.statusChange, .open)
+        }
+    }
+
+    func testAResetCardStartsAsItsStatusSays() {
+        let open = cards([comment("c")])[0]
+        let resolved = cards([comment("c", status: .resolved, resolvedBy: .user)])[0]
+        for presses in 1...2 {
+            var state = ReviewCardState()
+            for _ in 0..<presses { state.toggle(open) }
+
+            state.reset("c")
+
+            XCTAssertFalse(state.isOpen(resolved))
+            XCTAssertTrue(state.isOpen(open))
+        }
+    }
+
+    func testOnlyOpenCardsAreCounted() {
+        let done = comment("done", status: .resolved, resolvedBy: .user)
+
+        XCTAssertEqual(ReviewResults.openCount(cards([comment("c"), done])), 1)
+        XCTAssertEqual(ReviewResults.openCount(cards([done])), 0)
+    }
+
+    func testACardBeingSavedIsDrawnAgain() {
+        let entries = [ReviewCardEntry(afterRow: 0, card: cards([comment("c")])[0])]
+        let state = ReviewCardState()
+
+        XCTAssertNotEqual(
+            state.diffCards(entries, saving: ["c"])[0].revision, state.diffCards(entries)[0].revision)
+    }
+
     func testSummariesAreNewestFirstAndCountWhatChanged() {
         let view = view([], [], runs: [
             run("r1", summary: "First.", counts: ReviewCounts(fixed: 0, stillOpen: 0, new: 3)),
