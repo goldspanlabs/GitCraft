@@ -1,0 +1,172 @@
+use std::fs;
+
+use super::*;
+use crate::{
+    agents::RunState,
+    review::{test_support::*, Review, ReviewComment, ReviewCommentOrigin, ReviewViewedFile},
+};
+use std::path::Path;
+
+/// A saved review whose one comment is on `line` of `path`.
+fn reviewed_with_comment(path: &str, line: u32) -> (tempfile::TempDir, RepoSession, Review) {
+    let (repo, session, review, run) = prepared();
+    let answer = ANSWER.replace("b.txt", path).replace(
+        "\"line_start\":1,\"line_end\":1",
+        &format!("\"line_start\":{line},\"line_end\":{line}"),
+    );
+    finish(&session, &review, &run, done(RunState::Succeeded, &answer));
+    (repo, session, review)
+}
+
+fn review_again(session: &RepoSession, review: &Review) {
+    let run = session.prepare_review_run(&review.id, options()).unwrap();
+    let answer =
+        r#"{"summary":"s","intent":null,"suggested_verdict":null,"findings":[],"prior":[]}"#;
+    finish(session, review, &run, done(RunState::Succeeded, answer));
+}
+
+/// Commits `text` as `path` on `topic`, and returns to `main`.
+fn commit_on_topic(root: &Path, path: &str, text: &str) {
+    git(root, &["switch", "-q", "topic"]);
+    fs::write(root.join(path), text).unwrap();
+    git(root, &["add", "-f", path]);
+    git(root, &["commit", "-qm", "change"]);
+    git(root, &["switch", "-q", "main"]);
+}
+
+fn file<'a>(view: &'a ReviewView, path: &str) -> &'a ReviewViewFile {
+    view.files.iter().find(|f| f.path == path).unwrap()
+}
+
+fn mark(session: &RepoSession, review: &Review, path: &str) {
+    let view = session.review_view(&review.id).unwrap();
+    let mark = ReviewViewedFile {
+        path: path.into(),
+        diff_hash: file(&view, path).diff_hash.clone(),
+    };
+    session
+        .review_store()
+        .set_viewed(&review.id, mark, true)
+        .unwrap();
+}
+
+fn viewed(session: &RepoSession, review: &Review, path: &str) -> bool {
+    file(&session.review_view(&review.id).unwrap(), path).viewed
+}
+
+#[test]
+fn the_view_groups_the_saved_diff_by_file_and_places_comments() {
+    let (_repo, session, review) = reviewed_with_comment("b.txt", 1);
+    let view = session.review_view(&review.id).unwrap();
+    assert_eq!(view.head_oid, review.head_oid);
+    assert_eq!(view.branch, ReviewBranchState::Current);
+    let b = file(&view, "b.txt");
+    assert!(b.stored && !b.viewed && b.rows.iter().any(|r| r.text == "+bravo"));
+    assert_eq!((b.open_comments, b.total_comments), (1, 1));
+    let placed = &view.comments[0];
+    assert_eq!(b.rows[placed.row_index.unwrap() as usize].text, "+bravo");
+    assert!(!placed.outdated);
+    let secret = file(&view, ".env");
+    assert!(!secret.stored && secret.rows.is_empty());
+}
+
+#[test]
+fn a_review_that_has_not_run_shows_its_first_diff() {
+    let (_repo, session, review) = reviewed_fixture();
+    let view = session.review_view(&review.id).unwrap();
+    assert_eq!(view.head_oid, review.head_oid);
+    assert!(file(&view, "b.txt").stored && view.comments.is_empty());
+}
+
+#[test]
+fn a_viewed_file_stays_viewed_until_its_diff_changes() {
+    let (repo, session, review) = reviewed_with_comment("b.txt", 1);
+    commit_on_topic(repo.path(), "c.txt", "charlie\n");
+    review_again(&session, &review);
+    mark(&session, &review, "b.txt");
+    mark(&session, &review, "c.txt");
+    assert!(viewed(&session, &review, "b.txt"));
+    commit_on_topic(repo.path(), "c.txt", "charlie two\n");
+    review_again(&session, &review);
+    assert!(viewed(&session, &review, "b.txt"), "unchanged");
+    assert!(!viewed(&session, &review, "c.txt"), "changed");
+}
+
+#[test]
+fn a_file_without_a_patch_is_not_viewed_after_the_next_review() {
+    let (repo, session, review) = reviewed_with_comment("b.txt", 1);
+    mark(&session, &review, "big.txt");
+    assert!(viewed(&session, &review, "big.txt"));
+    commit_on_topic(repo.path(), "c.txt", "charlie\n");
+    review_again(&session, &review);
+    assert!(!viewed(&session, &review, "big.txt"));
+}
+
+#[test]
+fn a_long_diff_keeps_every_files_rows() {
+    let (repo, session) = fixture();
+    commit_on_topic(repo.path(), "one.txt", &"x\n".repeat(15_000));
+    commit_on_topic(
+        repo.path(),
+        "two.txt",
+        &format!("{}last\n", "y\n".repeat(15_000)),
+    );
+    let review = session
+        .create_review(topic(), main_ref(), settings())
+        .unwrap();
+    let run = session.prepare_review_run(&review.id, options()).unwrap();
+    let answer = ANSWER.replace("b.txt", "two.txt").replace(
+        "\"line_start\":1,\"line_end\":1",
+        "\"line_start\":15001,\"line_end\":15001",
+    );
+    finish(&session, &review, &run, done(RunState::Succeeded, &answer));
+    let view = session.review_view(&review.id).unwrap();
+    assert_eq!(
+        file(&view, "one.txt").rows.last().unwrap().new_line,
+        Some(15_000)
+    );
+    let two = file(&view, "two.txt");
+    let row = view.comments[0].row_index.unwrap() as usize;
+    assert_eq!(two.rows[row].text, "+last");
+}
+
+#[test]
+fn a_moved_and_a_deleted_branch_are_reported() {
+    let (repo, session, review) = reviewed_with_comment("b.txt", 1);
+    commit_on_topic(repo.path(), "c.txt", "charlie\n");
+    let view = session.review_view(&review.id).unwrap();
+    assert_eq!(view.branch, ReviewBranchState::Moved);
+    assert_eq!(view.head_oid, review.head_oid, "still the reviewed diff");
+    assert!(view.files.iter().all(|f| f.path != "c.txt"));
+    git(repo.path(), &["branch", "-qD", "topic"]);
+    assert_eq!(
+        session.review_view(&review.id).unwrap().branch,
+        ReviewBranchState::Missing
+    );
+}
+
+#[test]
+fn a_comment_with_no_place_is_outdated_and_one_off_the_diff_is_not() {
+    let (_repo, session, review) = reviewed_with_comment("b.txt", 1);
+    let store = session.review_store();
+    let first = store.read_review(&review.id).unwrap().comments[0].clone();
+    let mine = |commit: &str, line: u32| ReviewComment {
+        run_id: None,
+        origin: ReviewCommentOrigin::Human,
+        commit_oid: commit.to_owned(),
+        line_start: line,
+        line_end: line,
+        ..first.clone()
+    };
+    let old = store
+        .add_comment(&review.id, mine(&"9".repeat(40), 1))
+        .unwrap();
+    let off = store
+        .add_comment(&review.id, mine(&review.head_oid, 40))
+        .unwrap();
+    let view = session.review_view(&review.id).unwrap();
+    let of = |id: &str| view.comments.iter().find(|c| c.comment_id == id).unwrap();
+    assert!(of(&old.id).outdated && of(&old.id).row_index.is_none());
+    assert!(!of(&off.id).outdated && of(&off.id).row_index.is_none());
+    assert_eq!(of(&off.id).line_start, 40);
+}

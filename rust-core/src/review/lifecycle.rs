@@ -115,7 +115,7 @@ fn new_run(kind: ReviewRunKind, commits: (&str, &str, &str), owner: String) -> R
 }
 
 /// The branch and base of a review, as the context builder takes them.
-fn context_request(detail: &ReviewDetail) -> Result<ContextRequest, GitCraftError> {
+pub(super) fn context_request(detail: &ReviewDetail) -> Result<ContextRequest, GitCraftError> {
     let review = &detail.review;
     let base = ReviewRefChoice::from_full(&review.base_ref)
         .ok_or_else(|| GitCraftError::message("The review's base is not a branch or a tag."))?;

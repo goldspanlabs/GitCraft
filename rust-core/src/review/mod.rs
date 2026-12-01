@@ -21,6 +21,9 @@ pub mod rows;
 mod run_e2e_tests;
 pub mod snapshot;
 pub mod store;
+#[cfg(test)]
+mod test_support;
+pub mod view;
 pub mod viewed;
 pub mod worktree_run;
 
