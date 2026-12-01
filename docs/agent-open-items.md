@@ -63,6 +63,9 @@ Everything the agent pull requests and specs left open, kept in one place so it 
 | U36 | Finishing during a run is undone, without a word, when that run succeeds. | P9c | no |
 | U37 | Copy as Prompt shows, disabled, with *Every comment is resolved.* when a decision exists and there are no comments. | P9c | no |
 | U38 | The pane's Finish sheet flag and the model's `isFinishing` share a name; the decision picker has no spoken label; a long summary shows cut to three lines on the decision line. | P9c | no |
+| U39 | Only the first 8 KiB of instructions are sent, oldest first, and one over that drops the rest; the sheet lists them all as in force and does not say so. | P9d | no |
+| U40 | A failure to save an instruction is lost if the sheet closes meanwhile (another review shows). | P9d | no |
+| U41 | What is typed while an instruction is being added is erased when that add succeeds. | P9d | no |
 
 ## 3. Performance and cleanup
 
@@ -100,6 +103,7 @@ Everything the agent pull requests and specs left open, kept in one place so it 
 | T20 | git 2.39 to 2.44 with `safe.bareRepository=explicit`: review runs now read refs with Git run inside the shared `.git`, which those versions may refuse. Passing `--git-dir` would avoid it | An old git |
 | T21 | A real agent asked for a proposal: only stand-in agents have made them | Real agents |
 | T22 | The Finish sheet, the decision line, and the header buttons seen in the running app: the off-screen drawing leaves out the summary and decision line | A hand check |
+| T23 | A real agent obeys a standing instruction, now that the prompts name it. Return in the instructions field adds the text and does not close the sheet | Real agents, a hand check |
 
 ## 5. Known limits
 
@@ -132,7 +136,8 @@ Accepted so far. Listed so they are not rediscovered as bugs.
 | Milestone | Left |
 |---|---|
 | P8 | Stacked files, *Viewed*, and the J, K, and R keys. Resolve and unresolve are built. |
-| P9d | Open at line, standing instructions, retention, *Changes since last review*, keeping the worktree while a conversation is open. |
+| P9e | *Changes since last review*: a view of what changed between the last reviewed commit and the branch now. |
+| Later | *Open at location* (needs an open-in-editor setting first), retention (needs archiving back), keeping the worktree while a conversation is open. |
 | P10 | README note, `AGENTS.md` note on review state and worktrees, spec status. |
 | Later | A person's own comments, in the Changes tab. |
 | Release | Merge `feature/agent-review` into `main`. |

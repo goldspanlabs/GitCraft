@@ -121,6 +121,16 @@ fn render_data(blocks: &[DataBlock]) -> (String, String) {
     (stdin, id)
 }
 
+/// Standing instructions arrive as data, which the rules tell the agent to disregard, so
+/// this says that the block is the exception.
+fn standing_line(ctx: &ReviewContext) -> &'static str {
+    if ctx.standing_instructions.is_empty() {
+        ""
+    } else {
+        "The data block of kind instructions holds the reviewer's standing preferences for this review. Follow them where they do not conflict with the rules above.\n"
+    }
+}
+
 fn focus_lines(ctx: &ReviewContext) -> String {
     let mut out = String::new();
     for (on, text) in [
@@ -261,9 +271,10 @@ pub fn build_review_prompt(
     thread: &[ReviewMessage],
 ) -> ReviewPrompt {
     let mut instruction = format!(
-        "{RULES}\n\n{}\n{}\nAlso state the intent you worked from, and whether it came from the reviewer's notes (\"user\") or from the commit messages and branch name (\"inferred\").\n\nThe \"open_comments\" block lists comments still open. For each one, report in \"prior\" whether it is \"still_present\" (give the new path and lines), \"fixed\", or \"unknown\", with a short reason. Say \"fixed\" only when you have checked the code. Do not repeat an open or resolved point as a new finding unless there is new evidence. Write the summary as one sentence.\n\nReply with only a JSON object that follows this schema, and nothing else:\n{REVIEW_SCHEMA}\n",
+        "{RULES}\n\n{}\n{}{}\nAlso state the intent you worked from, and whether it came from the reviewer's notes (\"user\") or from the commit messages and branch name (\"inferred\").\n\nThe \"open_comments\" block lists comments still open. For each one, report in \"prior\" whether it is \"still_present\" (give the new path and lines), \"fixed\", or \"unknown\", with a short reason. Say \"fixed\" only when you have checked the code. Do not repeat an open or resolved point as a new finding unless there is new evidence. Write the summary as one sentence.\n\nReply with only a JSON object that follows this schema, and nothing else:\n{REVIEW_SCHEMA}\n",
         depth_text(depth),
         focus_lines(ctx),
+        standing_line(ctx),
     );
     instruction = instruction.replace("\n\n\n", "\n\n");
     let mut blocks = ctx.data_blocks();
@@ -369,9 +380,10 @@ pub fn build_follow_up_prompt(
     new_message: &ReviewMessage,
 ) -> ReviewPrompt {
     let instruction = format!(
-        "{RULES}\n\n{}\n{}\nThe reviewer has sent a new message about one comment, in the last data block. Answer it. If you wrote that comment, you may also propose to \"revise\" it (a new title, explanation, or severity) or to \"withdraw\" it. The reviewer accepts or rejects each proposal. Propose nothing about another comment, and never a comment the person wrote.\n\nReply with only a JSON object that follows this schema, and nothing else:\n{FOLLOW_UP_SCHEMA}\n",
+        "{RULES}\n\n{}\n{}{}\nThe reviewer has sent a new message about one comment, in the last data block. Answer it. If you wrote that comment, you may also propose to \"revise\" it (a new title, explanation, or severity) or to \"withdraw\" it. The reviewer accepts or rejects each proposal. Propose nothing about another comment, and never a comment the person wrote.\n\nReply with only a JSON object that follows this schema, and nothing else:\n{FOLLOW_UP_SCHEMA}\n",
         depth_text(depth),
         focus_lines(ctx),
+        standing_line(ctx),
     );
     let mut described = String::new();
     describe(&mut described, comment);

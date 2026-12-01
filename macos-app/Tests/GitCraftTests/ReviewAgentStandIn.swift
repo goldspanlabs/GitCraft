@@ -11,6 +11,13 @@ struct ReviewAgentStandIn {
 
     private var go: URL { root.appendingPathComponent("go") }
     private var pidFile: URL { root.appendingPathComponent("agent.pid") }
+    private var stdinFile: URL { root.appendingPathComponent("agent.stdin") }
+
+    /// What the last run of the agent was given on standard input. One file: it is the last
+    /// run's only, and not safe with runs at the same time.
+    var lastPrompt: String {
+        (try? String(contentsOf: stdinFile, encoding: .utf8)) ?? ""
+    }
 
     /// `topic` is one commit ahead of `main` and is not checked out.
     init() throws {
@@ -43,7 +50,7 @@ struct ReviewAgentStandIn {
           auth) sleep \(checkSeconds); echo '{"loggedIn": \(signedIn)}' ;;
           *)
             echo $$ > '\(pidFile.path)'
-            cat > /dev/null
+            cat > '\(stdinFile.path)'
             echo '{"type":"system","subtype":"init","model":"claude-test"}'
             echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"b.txt"}}]}}'
             while [ ! -f '\(go.path)' ]; do sleep 0.05; done

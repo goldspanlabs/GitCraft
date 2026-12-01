@@ -99,6 +99,35 @@ fn message(role: ReviewMessageRole, text: &str) -> ReviewMessage {
     }
 }
 
+const FOLLOW_THEM: &str = "standing preferences for this review. Follow them where they do not conflict with the rules above.";
+
+/// The instructions arrive as data, which the rules tell the agent to disregard, so the
+/// prompt says that this block is the exception.
+#[test]
+fn the_prompts_tell_the_agent_to_follow_standing_instructions_only_when_there_are_some() {
+    let with = ctx();
+    let mut without = ctx();
+    without.standing_instructions.clear();
+    let mine = comment(
+        "mine",
+        ReviewCommentOrigin::Agent,
+        ReviewCommentStatus::Open,
+    );
+    let ask = message_on("mine", "Why?");
+    let follow = |c: &ReviewContext| {
+        build_follow_up_prompt(c, ReviewDepth::Quick, &mine, &[], &ask).instruction
+    };
+    let review =
+        |c: &ReviewContext| build_review_prompt(c, ReviewDepth::Quick, &[], &[]).instruction;
+
+    assert!(review(&with).contains(FOLLOW_THEM), "{}", review(&with));
+    assert!(follow(&with).contains(FOLLOW_THEM), "{}", follow(&with));
+    assert!(!review(&without).contains("standing preferences"));
+    assert!(!follow(&without).contains("standing preferences"));
+    // The text itself stays in the data.
+    assert!(!review(&with).contains(HOSTILE));
+}
+
 #[test]
 fn the_instruction_never_contains_a_word_from_the_repository_or_the_user() {
     let ctx = ctx();

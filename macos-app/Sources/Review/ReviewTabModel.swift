@@ -54,6 +54,10 @@ final class ReviewTabModel: ObservableObject {
     @Published private(set) var finishFailure: String?
     /// What was last copied, for the review in `copiedID`.
     @Published private(set) var copiedKind: ReviewCopyKind?
+    /// The standing instructions being saved: each id being removed, and "" while one is added.
+    @Published private(set) var changingInstructions: Set<String> = []
+    /// Why the last change to the instructions could not be saved, for the sheet that asked.
+    @Published private(set) var instructionFailure: String?
     /// The proposals being decided.
     @Published private(set) var deciding: Set<String> = []
     /// The comments whose reply is being saved.
@@ -377,6 +381,48 @@ final class ReviewTabModel: ObservableObject {
         if draft.text == text { draft.text = "" }
         await reload(force: true)
         return messageID
+    }
+
+    func clearInstructionFailure() {
+        instructionFailure = nil
+    }
+
+    /// Adds a standing instruction to a review, the shown one unless the sheet that asked was
+    /// opened on another. True once that is saved. A blank one is not added.
+    @discardableResult
+    func addInstruction(_ text: String, reviewID: String? = nil) async -> Bool {
+        let said = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return await changeInstructions(key: "", reviewID: reviewID, skip: said.isEmpty) {
+            _ = try $0.addReviewInstruction(reviewId: $1, text: said)
+        }
+    }
+
+    @discardableResult
+    func removeInstruction(_ id: String, reviewID: String? = nil) async -> Bool {
+        await changeInstructions(key: id, reviewID: reviewID, skip: false) {
+            try $0.removeReviewInstruction(reviewId: $1, instructionId: id)
+        }
+    }
+
+    private func changeInstructions(
+        key: String, reviewID: String?, skip: Bool,
+        _ change: @escaping @Sendable (RepoSession, String) throws -> Void
+    ) async -> Bool {
+        guard !skip, let reviewID = reviewID ?? shownID, !changingInstructions.contains(key)
+        else { return false }
+        changingInstructions.insert(key)
+        defer { changingInstructions.remove(key) }
+        instructionFailure = nil
+        let session = self.session
+        var saved = true
+        do {
+            try await Task.detached { try change(session, reviewID) }.value
+        } catch {
+            saved = false
+            instructionFailure = error.displayMessage
+        }
+        await reload(force: true)
+        return saved
     }
 
     func clearFinishFailure() {

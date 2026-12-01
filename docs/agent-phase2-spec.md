@@ -615,7 +615,7 @@ Decided 2026-12-01. **Comments come only from the review agent.** The Review tab
 | P6 | No reviews list or closing the tab (see *The Review tab* above). The saved files and diff show read-only, and delete moves here from P9 |
 | P7 | Running a review, with its summary, read-only inline cards, and *Re-request review* (see *Who comments* above) |
 | P8 | Resolve and unresolve, and *Copy as prompt*. Cards are in the diff table since P7. Stacked files, *Viewed*, and keys come later |
-| P9 | Conversation is per comment only. Archive, reopen, and the reviews list are dropped. Copy as prompt gains comment threads (see *Finishing a review*). Built as P9a to P9d (see *Built in P9a*, *P9b*, and *P9c*) |
+| P9 | Conversation is per comment only. Archive, reopen, and the reviews list are dropped. Copy as prompt gains comment threads (see *Finishing a review*). Built as P9a to P9e (see *Built in P9a*, *P9b*, *P9c*, and *P9d*) |
 
 ### Settled defaults
 
@@ -940,6 +940,14 @@ A comment can be replied to, and the reviewer answers in its thread.
 - The status chip follows the decision, and a line under the run banner says what was decided, with **Edit…**. A newer successful review run ends the decision's effect.
 - **Copy as Markdown** sits beside **Copy as Prompt**, with the decision and summary. A copy waits for a decision being saved.
 - The sheet's field, the decision line, and the header's room in a narrow window were checked in tests and off-screen drawings only.
+
+### Built in P9d, and where it differs from the plan
+
+P9d is smaller than the P9 list it came from. It is app-only apart from one sentence in the review and reply prompts.
+
+- **Standing Instructions…** in the Review tab's ⋯ menu lists the review's instructions, each with **Remove**, and adds one. They go into every later review run and reply of that review, as data. A run under way is not changed. The prompts now say that the instructions block holds the reviewer's standing preferences, to be followed where they do not conflict with the rules; before that the rules told the agent to treat every data block as data, so the instructions had no effect. The block stays data. They work with AI off. A failure shows in the sheet only, and the sheet closes if another review shows.
+- *Changes since last review* is P9e.
+- **Left out, with a reason.** *Open at location*: the app has no open-in-editor setting, so it could open a file but not at the line. *Retention*: it deletes archived reviews, and archiving was dropped in P6. *Keeping the worktree while a conversation is open*: a speed gain that keeps a copy of the code on disk; replay stays as D9 says.
 
 ## 15a. Spike results
 

@@ -26,6 +26,9 @@ struct ReviewPaneView: View {
     @State private var showsFinishSheet = false
     /// The review the Finish sheet was opened on.
     @State private var finishReviewID: String?
+    @State private var showsInstructions = false
+    /// The review the instructions sheet was opened on.
+    @State private var instructionsReviewID: String?
     /// Folders start open.
     @State private var collapsedFolderPaths: Set<String> = []
 
@@ -129,8 +132,21 @@ struct ReviewPaneView: View {
                 },
                 onCancel: { showsFinishSheet = false })
         }
-        // The sheet is about the review it was opened on.
-        .onChange(of: reviews.shownID) { showsFinishSheet = false }
+        .sheet(isPresented: $showsInstructions) {
+            ReviewInstructionsSheet(
+                instructions: view?.detail.instructions ?? [],
+                changing: reviews.changingInstructions, failure: reviews.instructionFailure,
+                onAdd: { await reviews.addInstruction($0, reviewID: instructionsReviewID) },
+                onRemove: { id in
+                    Task { await reviews.removeInstruction(id, reviewID: instructionsReviewID) }
+                },
+                onDone: { showsInstructions = false })
+        }
+        // The sheets are about the review they were opened on.
+        .onChange(of: reviews.shownID) {
+            showsFinishSheet = false
+            showsInstructions = false
+        }
         .confirmationDialog(
             ReviewText.deleteTitle(branch: reviews.pendingDelete?.branch ?? ""),
             isPresented: Binding(
@@ -221,6 +237,10 @@ struct ReviewPaneView: View {
                     onCancel: { runner.cancel(key) })
             }
             Menu {
+                Button("Standing Instructions…") { openInstructionsSheet() }
+                    .disabled(view == nil)
+                    .accessibilityIdentifier("review-instructions")
+                Divider()
                 Button("Delete Review…", role: .destructive) { reviews.askToDelete() }
             } label: {
                 Image(systemName: "ellipsis.circle")
@@ -232,6 +252,12 @@ struct ReviewPaneView: View {
             .accessibilityIdentifier("review-actions")
         }
         .paneHeaderBar()
+    }
+
+    private func openInstructionsSheet() {
+        reviews.clearInstructionFailure()
+        instructionsReviewID = reviews.shownID
+        showsInstructions = true
     }
 
     private func openFinishSheet() {
