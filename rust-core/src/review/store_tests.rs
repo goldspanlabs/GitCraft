@@ -2317,3 +2317,25 @@ fn saved_names_do_not_follow_type_names() {
     );
     assert!(conversation.contains(r#""kind":"text""#), "{conversation}");
 }
+
+#[test]
+fn the_list_says_whether_a_review_is_of_a_local_or_remote_branch() {
+    let (_dir, store) = store();
+    let local = store
+        .create_review(new_review(), snapshot_for(HEAD))
+        .unwrap();
+    let remote = store
+        .create_review(
+            NewReview {
+                branch: "origin/feature-x".into(),
+                branch_kind: ReviewBranchKind::Remote,
+                ..new_review()
+            },
+            snapshot_for(HEAD),
+        )
+        .unwrap();
+    let list = store.list_reviews().unwrap();
+    let kind = |id: &str| list.iter().find(|r| r.id == id).unwrap().branch_kind;
+    assert_eq!(kind(&local.id), ReviewBranchKind::Local);
+    assert_eq!(kind(&remote.id), ReviewBranchKind::Remote);
+}
