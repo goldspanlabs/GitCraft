@@ -127,12 +127,14 @@ pub fn files_of(
             }
         })
         .collect();
+    // A review can list tens of thousands of files, too many to search once per file.
+    let mut listed = HashMap::new();
+    for file in &header.files {
+        listed.entry(file.path.as_str()).or_insert(file);
+    }
     focus_map(&inputs)
         .into_iter()
-        .filter_map(|entry| {
-            let file = header.files.iter().find(|f| f.path == entry.path)?;
-            Some((file, entry.reasons))
-        })
+        .filter_map(|entry| Some((*listed.get(entry.path.as_str())?, entry.reasons)))
         .map(|(file, focus_reasons)| {
             let section = section_of(&file.path);
             let (rows, diff_hash) = match section {

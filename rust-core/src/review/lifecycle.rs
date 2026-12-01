@@ -199,6 +199,36 @@ impl RepoSession {
         settings: ReviewSettings,
     ) -> Result<Review, GitCraftError> {
         let plan = self.plan_review(&branch, &base)?;
+        self.save_review(plan, branch, base, settings)
+    }
+
+    /// `create_review` for the commits a person was shown and agreed to. Nothing is saved if
+    /// the branch or the base points elsewhere by now.
+    pub fn create_confirmed_review(
+        &self,
+        branch: ReviewRefChoice,
+        base: ReviewRefChoice,
+        settings: ReviewSettings,
+        head_oid: &str,
+        base_oid: &str,
+    ) -> Result<Review, GitCraftError> {
+        // Checked on the plan the snapshot is made from, so a ref moving later changes nothing.
+        let plan = self.plan_review(&branch, &base)?;
+        if plan.head_oid != head_oid || plan.base_oid != base_oid {
+            return Err(GitCraftError::message(
+                "The branch or the base changed. Check the new changes, then create the review again.",
+            ));
+        }
+        self.save_review(plan, branch, base, settings)
+    }
+
+    fn save_review(
+        &self,
+        plan: ReviewPlan,
+        branch: ReviewRefChoice,
+        base: ReviewRefChoice,
+        settings: ReviewSettings,
+    ) -> Result<Review, GitCraftError> {
         refuse_empty(&plan)?;
         let snapshot = self.review_snapshot(&plan)?;
         let branch_kind = match branch.kind {

@@ -6,6 +6,7 @@ use crate::{
     review::{
         lifecycle::new_run,
         parse::{parse_review_result, ReviewedFiles},
+        snapshot::{SnapshotFile, SnapshotHeader},
         test_support::*,
         Review, ReviewComment, ReviewCommentOrigin, ReviewRunKind, ReviewRunOutcome,
         ReviewViewedFile,
@@ -74,6 +75,49 @@ fn the_view_groups_the_saved_diff_by_file_and_places_comments() {
     assert!(!placed.outdated);
     let secret = file(&view, ".env");
     assert!(!secret.stored && secret.rows.is_empty());
+}
+
+#[test]
+fn files_follow_the_reading_order_and_keep_their_reasons() {
+    let listed = |path: &str, stored: bool| SnapshotFile {
+        path: path.into(),
+        not_stored_reason: (!stored).then(|| "lockfile".to_owned()),
+        additions: 1,
+        deletions: 0,
+        stored,
+        patch_bytes: 0,
+    };
+    let header = SnapshotHeader {
+        schema_version: 1,
+        head_oid: "head".into(),
+        base_oid: "base".into(),
+        merge_base_oid: "base".into(),
+        files: vec![
+            listed("a.txt", true),
+            listed("auth/login.rs", true),
+            listed("z.lock", false),
+        ],
+    };
+    let patch: String = ["a.txt", "auth/login.rs"]
+        .map(|path| {
+            format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1 @@\n+x\n")
+        })
+        .concat();
+    let files = files_of(&header, &patch).unwrap();
+    let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths[0], "auth/login.rs");
+    assert!(!files[0].focus_reasons.is_empty());
+    let mut each = paths.clone();
+    each.sort_unstable();
+    assert_eq!(each, ["a.txt", "auth/login.rs", "z.lock"]);
+    assert_eq!(
+        file_in(&files, "z.lock").not_stored_reason.as_deref(),
+        Some("lockfile")
+    );
+}
+
+fn file_in<'a>(files: &'a [ReviewViewFile], path: &str) -> &'a ReviewViewFile {
+    files.iter().find(|f| f.path == path).unwrap()
 }
 
 #[test]

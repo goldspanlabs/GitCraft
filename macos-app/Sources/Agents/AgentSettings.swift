@@ -84,6 +84,25 @@ struct AgentSettings: Codable, Equatable {
         return (presets.first { $0.id == id } ?? presets.first)?.instruction ?? ""
     }
 
+    /// The adapter used for reviews, as a raw name. Its own choice, whatever writes commit
+    /// messages.
+    var reviewAdapter = AgentSettings.claudeKey
+    /// The effort last used for a review, as a tier's saved name.
+    var reviewTier: String?
+    /// Set once the person has seen the notice about what a review lets the agent read.
+    var reviewPrivacyNoticeAcknowledged = false
+
+    var reviewAgent: AgentAdapter { AgentSettings.adapter(forKey: reviewAdapter) }
+
+    /// The effort a new review starts at. The review agent's own until one has been used.
+    var reviewEffort: AgentModelTier {
+        get {
+            AgentModelTier.allChoices.first { $0.savedName == reviewTier }
+                ?? choice(for: reviewAgent).modelTier
+        }
+        set { reviewTier = newValue.savedName }
+    }
+
     static let claudeKey = "claudeCode"
     static let codexKey = "codex"
 
@@ -129,6 +148,9 @@ extension AgentSettings {
         try read(.commitMessageAdapter, into: &commitMessageAdapter)
         try read(.commitMessagePresetID, into: &commitMessagePresetID)
         try read(.customPrompt, into: &customPrompt)
+        try read(.reviewAdapter, into: &reviewAdapter)
+        reviewTier = try values.decodeIfPresent(String.self, forKey: .reviewTier)
+        try read(.reviewPrivacyNoticeAcknowledged, into: &reviewPrivacyNoticeAcknowledged)
     }
 }
 

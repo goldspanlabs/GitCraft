@@ -43,6 +43,39 @@ fn a_new_review_saves_the_diff_without_secrets_or_oversize_files() {
 }
 
 #[test]
+fn a_confirmed_review_is_saved_only_for_the_commits_that_were_shown() {
+    let (repo, session) = fixture();
+    let shown = session.plan_review(&topic(), &main_ref()).unwrap();
+    let create = || {
+        session.create_confirmed_review(
+            topic(),
+            main_ref(),
+            settings(),
+            &shown.head_oid,
+            &shown.base_oid,
+        )
+    };
+
+    git(repo.path(), &["switch", "-q", "topic"]);
+    git(repo.path(), &["commit", "-qm", "more", "--allow-empty"]);
+    git(repo.path(), &["switch", "-q", "main"]);
+    let error = create().unwrap_err().to_string();
+    assert!(error.contains("changed"), "{error}");
+    assert!(session.list_reviews().unwrap().is_empty());
+
+    git(repo.path(), &["branch", "-qf", "topic", &shown.head_oid]);
+    git(
+        repo.path(),
+        &["commit", "-qm", "base moves", "--allow-empty"],
+    );
+    assert!(create().is_err());
+    assert!(session.list_reviews().unwrap().is_empty());
+
+    git(repo.path(), &["reset", "-q", "--soft", &shown.base_oid]);
+    assert_eq!(create().unwrap().head_oid, shown.head_oid);
+}
+
+#[test]
 fn a_branch_with_nothing_to_review_creates_nothing() {
     let (_repo, session) = fixture();
     assert!(session

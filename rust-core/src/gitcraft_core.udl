@@ -933,6 +933,10 @@ interface RepoSession {
   [Throws=GitCraftError]
   Review create_review(ReviewRefChoice branch, ReviewRefChoice base, ReviewSettings settings);
   [Throws=GitCraftError]
+  Review create_confirmed_review(
+      ReviewRefChoice branch, ReviewRefChoice base, ReviewSettings settings,
+      [ByRef] string head_oid, [ByRef] string base_oid);
+  [Throws=GitCraftError]
   ReviewDetail read_review([ByRef] string review_id);
   [Throws=GitCraftError]
   void update_review_settings([ByRef] string review_id, ReviewSettings settings);

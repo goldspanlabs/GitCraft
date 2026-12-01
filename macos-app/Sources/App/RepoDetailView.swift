@@ -155,7 +155,9 @@ struct RepoDetailView: View {
                             return result.isAllowed
                         },
                         onGitDrop: { tab.receiveGitDrop($0, target: $1, option: $2) },
-                        onEndGitDrag: { tab.showGitDragHint(nil) }
+                        onEndGitDrag: { tab.showGitDragHint(nil) },
+                        reviewEnabled: { AgentModel.shared.isEnabled },
+                        onReviewBranch: { tab.presentReview($0) }
                     )
 
                     if let hint = tab.gitDragHint {
@@ -274,6 +276,8 @@ private struct RepoSheets: ViewModifier {
                     RemotesSheet(tab: tab, editing: nil)
                 case let .editRemote(remote):
                     RemotesSheet(tab: tab, editing: remote)
+                case let .startReview(branch):
+                    ReviewStartSheet(tab: tab, branch: branch)
                 }
             }
             .confirmationDialog(
