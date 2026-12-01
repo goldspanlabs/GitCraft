@@ -1,20 +1,14 @@
-use std::{
-    fs,
-    os::unix::io::AsRawFd,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::{fs, os::unix::io::AsRawFd, path::Path};
 
 use super::*;
 use crate::review::test_support::*;
 use crate::{
-    agents::{AgentAdapter, AgentTaskKind, EnvVar, RunSnapshot, RunState},
+    agents::{AgentAdapter, AgentTaskKind, RunState},
     review::{
-        context::ReviewRefKind, parse::parse_follow_up_result, worktree_run::ReviewTamperCheck,
-        ReviewAgent, ReviewComment, ReviewCommentOrigin, ReviewCommentPatch, ReviewCommentStatus,
-        ReviewCounts, ReviewDepth, ReviewFocusToggles, ReviewMessage, ReviewMessageKind,
-        ReviewMessageRole, ReviewMessageState, ReviewPointer, ReviewProposalState, ReviewRunKind,
-        ReviewRunOutcome, ReviewSeverity,
+        parse::parse_follow_up_result, worktree_run::ReviewTamperCheck, ReviewComment,
+        ReviewCommentOrigin, ReviewCommentPatch, ReviewCommentStatus, ReviewCounts, ReviewMessage,
+        ReviewMessageKind, ReviewMessageRole, ReviewMessageState, ReviewPointer,
+        ReviewProposalState, ReviewRunKind, ReviewRunOutcome, ReviewSeverity,
     },
 };
 

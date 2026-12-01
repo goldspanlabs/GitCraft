@@ -5,8 +5,10 @@ use super::{
     context::{ContextRequest, ReviewContextPreview, ReviewRefChoice},
     markdown::{review_as_markdown, review_as_prompt, Selection},
     store::now_ms,
-    ReviewComment, ReviewCommentOrigin, ReviewCommentStatus, ReviewMessage, ReviewMessageKind,
+    FinishedReview, ReviewComment, ReviewCommentOrigin, ReviewCommentPatch, ReviewCommentStatus,
+    ReviewDecision, ReviewDetail, ReviewInstruction, ReviewMessage, ReviewMessageKind,
     ReviewMessageRole, ReviewMessageState, ReviewPointer, ReviewSettings, ReviewSeverity,
+    ReviewState, ReviewSummary, ReviewViewedFile,
 };
 use crate::{GitCraftError, RepoSession};
 
@@ -157,6 +159,118 @@ impl RepoSession {
             .as_deref()
             .map_or(Selection::Open, Selection::Ids);
         Ok(review_as_prompt(&detail, selection))
+    }
+
+    // ----- calls that go straight to the store -----
+
+    pub fn list_reviews(&self) -> Result<Vec<ReviewSummary>, GitCraftError> {
+        self.review_store().list_reviews()
+    }
+
+    pub fn search_reviews(&self, query: String) -> Result<Vec<String>, GitCraftError> {
+        self.review_store().search_reviews(&query)
+    }
+
+    /// Reads a review, first failing any run that a GitCraft that quit left behind.
+    pub fn read_review(&self, review_id: &str) -> Result<ReviewDetail, GitCraftError> {
+        self.open_review(review_id)
+    }
+
+    pub fn update_review_settings(
+        &self,
+        review_id: &str,
+        settings: ReviewSettings,
+    ) -> Result<(), GitCraftError> {
+        self.review_store()
+            .update_review_settings(review_id, settings)
+    }
+
+    pub fn set_review_state(
+        &self,
+        review_id: &str,
+        state: ReviewState,
+    ) -> Result<(), GitCraftError> {
+        self.review_store().set_review_state(review_id, state)
+    }
+
+    pub fn delete_review(&self, review_id: &str) -> Result<(), GitCraftError> {
+        self.review_store().delete_review(review_id)
+    }
+
+    pub fn edit_review_comment(
+        &self,
+        review_id: &str,
+        comment_id: &str,
+        patch: ReviewCommentPatch,
+    ) -> Result<ReviewComment, GitCraftError> {
+        self.review_store()
+            .update_comment(review_id, comment_id, patch)
+    }
+
+    pub fn delete_review_comment(
+        &self,
+        review_id: &str,
+        comment_id: &str,
+    ) -> Result<(), GitCraftError> {
+        self.review_store()
+            .delete_human_comment(review_id, comment_id)
+    }
+
+    pub fn set_review_comment_status(
+        &self,
+        review_id: &str,
+        comment_id: &str,
+        status: ReviewCommentStatus,
+    ) -> Result<ReviewComment, GitCraftError> {
+        self.review_store()
+            .set_comment_status(review_id, comment_id, status)
+    }
+
+    pub fn resolve_review_proposal(
+        &self,
+        review_id: &str,
+        proposal_id: &str,
+        accept: bool,
+    ) -> Result<(), GitCraftError> {
+        self.review_store()
+            .resolve_proposal(review_id, proposal_id, accept)
+    }
+
+    pub fn set_review_file_viewed(
+        &self,
+        review_id: &str,
+        file: ReviewViewedFile,
+        viewed: bool,
+    ) -> Result<(), GitCraftError> {
+        self.review_store().set_viewed(review_id, file, viewed)
+    }
+
+    pub fn add_review_instruction(
+        &self,
+        review_id: &str,
+        text: String,
+    ) -> Result<ReviewInstruction, GitCraftError> {
+        self.review_store()
+            .add_standing_instruction(review_id, &text)
+    }
+
+    pub fn remove_review_instruction(
+        &self,
+        review_id: &str,
+        instruction_id: &str,
+    ) -> Result<(), GitCraftError> {
+        self.review_store()
+            .remove_standing_instruction(review_id, instruction_id)
+    }
+
+    pub fn finish_review(
+        &self,
+        review_id: &str,
+        decision: ReviewDecision,
+        summary: String,
+    ) -> Result<FinishedReview, GitCraftError> {
+        self.review_store()
+            .finish_review(review_id, decision, &summary)
     }
 }
 

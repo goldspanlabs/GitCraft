@@ -29,6 +29,7 @@ pub struct Placement {
 }
 
 /// The row a line of `path` is shown on, if any. Deletion rows have no new-side line.
+#[cfg(test)]
 pub fn row_for_line(rows: &[ReviewDiffRow], path: &str, line: u32) -> Option<usize> {
     rows.iter()
         .position(|row| row.path.as_deref() == Some(path) && row.new_line == Some(line))

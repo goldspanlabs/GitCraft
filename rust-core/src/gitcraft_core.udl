@@ -467,6 +467,159 @@ interface AgentSupervisor {
   void shutdown();
 };
 
+// Reviews. See docs/agent-phase2-spec.md.
+enum ReviewRefKind { "Local", "Remote", "Tag" };
+dictionary ReviewRefChoice { string name; ReviewRefKind kind; };
+dictionary ReviewBaseCandidate { ReviewRefChoice choice; string? disabled_reason; };
+enum ReviewPlanProblem { "UnrelatedHistory", "NoCommits", "NoChanges" };
+enum ReviewSizeLevel { "Normal", "Large", "VeryLarge" };
+dictionary ReviewPlan {
+  string head_oid; string base_oid; string merge_base_oid;
+  u32 commit_count; u32 files_changed; u32 additions; u32 deletions;
+  u64 patch_bytes; ReviewSizeLevel size_level; ReviewPlanProblem? problem;
+};
+dictionary ReviewExcludedFile { string path; string reason; };
+dictionary ReviewBlockSize { string label; u64 bytes; };
+dictionary ReviewContextPreview {
+  sequence<string> included_files; sequence<ReviewExcludedFile> excluded_files;
+  boolean patch_truncated; boolean context_truncated; u32 commits_omitted;
+  sequence<string> detected_references; sequence<ReviewBlockSize> blocks; u64 total_bytes;
+};
+
+enum ReviewBranchKind { "Local", "Remote" };
+enum ReviewState { "Active", "Archived" };
+enum ReviewDepth { "Quick", "Standard", "Thorough" };
+dictionary ReviewFocusToggles { boolean security; boolean tests; boolean api; boolean scope; };
+dictionary ReviewAgent {
+  string adapter; string? profile_id; string? model; string? effort; ReviewDepth depth;
+};
+enum ReviewIntentSource { "User", "Inferred" };
+dictionary ReviewIntent { string text; ReviewIntentSource source; };
+dictionary ReviewSettings { ReviewAgent agent; ReviewFocusToggles focus; string context_text; };
+dictionary ReviewSnapshotKey { string merge_base_oid; string head_oid; };
+enum ReviewDecision { "Comment", "Approve", "RequestChanges" };
+dictionary FinishedReview {
+  string run_id; ReviewDecision decision; string summary; u64 finished_at_ms;
+};
+dictionary Review {
+  u32 schema_version; string id; string repo_path_hint; string branch;
+  ReviewBranchKind branch_kind; string base_ref; string base_oid; string merge_base_oid;
+  string head_oid; u64 created_at_ms; u64 updated_at_ms; u64? last_reviewed_at_ms;
+  ReviewState state; sequence<FinishedReview> finished; ReviewSettings settings;
+  ReviewIntent? intent; sequence<ReviewSnapshotKey> snapshots; u64 size_bytes;
+  u32 open_comments; u32 resolved_comments;
+};
+enum ReviewPhase { "NeedsReview", "Reviewing", "ToTriage", "ChangesRequested", "Ready" };
+
+enum ReviewRunKind { "Review", "FollowUp" };
+enum ReviewRunOutcome {
+  "Queued", "Running", "Succeeded", "Failed", "Cancelled", "TimedOut", "Tampered"
+};
+dictionary ReviewCounts { u32 fixed; u32 still_open; u32 new; };
+dictionary ReviewRun {
+  string id; string review_id; ReviewRunKind kind; string? supervisor_run_id;
+  string head_oid; string base_oid; string merge_base_oid; ReviewRunOutcome state;
+  u64? started_at_ms; u64? finished_at_ms; string? model_used;
+  u64? input_tokens; u64? output_tokens; string? error; u32 dropped_items;
+  string? summary; string? suggested_verdict; ReviewCounts? counts;
+  string? owner; string? raw_output;
+};
+
+enum ReviewCommentOrigin { "Agent", "Human" };
+enum ReviewSeverity { "Info", "Low", "Medium", "High" };
+enum ReviewCommentStatus { "Open", "Resolved" };
+enum ReviewResolver { "User", "Agent" };
+enum ReviewReport { "StillPresent", "Fixed", "Unknown" };
+dictionary ReviewAnchor { string path; u32 line_start; u32 line_end; };
+dictionary ReviewCommentCheck {
+  string run_id; string head_oid; ReviewReport report; ReviewAnchor? anchor; string reason;
+};
+dictionary ReviewComment {
+  string id; string review_id; string? run_id; ReviewCommentOrigin origin; string commit_oid;
+  string path; u32 line_start; u32 line_end; ReviewSeverity severity; string category;
+  string title; string rationale; string? suggested_patch; float? confidence;
+  ReviewCommentStatus status; ReviewResolver? resolved_by; u64? reopened_at_ms;
+  sequence<ReviewCommentCheck> checks; u64 created_at_ms; u64 updated_at_ms;
+};
+dictionary ReviewCommentPatch { string? title; string? rationale; ReviewSeverity? severity; };
+dictionary NewReviewComment { string path; u32 line_start; u32 line_end; string body; };
+
+enum ReviewMessageRole { "User", "Agent", "System" };
+enum ReviewMessageKind {
+  "Context", "Text", "Pasted", "Pointer", "StandingInstruction", "Answer", "ProposalNotice"
+};
+enum ReviewMessageState { "Sent", "Queued", "Delivered" };
+dictionary ReviewPointer { string? comment_id; string? path; u32? line_start; u32? line_end; };
+dictionary ReviewMessage {
+  string id; string review_id; ReviewMessageRole role; ReviewMessageKind kind; string text;
+  ReviewPointer? pointer; ReviewMessageState state; string? run_id; u64 created_at_ms;
+};
+enum ReviewProposalKind { "Revise", "Withdraw" };
+enum ReviewProposalState { "Pending", "Accepted", "Rejected" };
+dictionary ReviewProposal {
+  string id; string review_id; string run_id; ReviewProposalKind kind;
+  string? target_comment_id; string? new_title; string? new_rationale;
+  ReviewSeverity? new_severity; ReviewProposalState state;
+};
+dictionary ReviewConversation {
+  sequence<ReviewMessage> messages; sequence<ReviewProposal> proposals; u32 dropped_lines;
+};
+dictionary ReviewInstruction { string id; string review_id; string text; u64 created_at_ms; };
+dictionary ReviewViewedFile { string path; string diff_hash; };
+dictionary ReviewDetail {
+  Review review; sequence<ReviewRun> runs; sequence<ReviewComment> comments;
+  ReviewConversation conversation; sequence<ReviewInstruction> instructions;
+  sequence<ReviewViewedFile> viewed; ReviewPhase phase;
+};
+[Enum]
+interface ReviewProblem {
+  NewerVersion(u32 found);
+  Damaged(string reason);
+};
+dictionary ReviewSummary {
+  string id; string branch; string base_ref; ReviewState state; u64? last_reviewed_at_ms;
+  u64 updated_at_ms; string agent_adapter; u64 size_bytes;
+  u32 open_comments; u32 resolved_comments; ReviewProblem? problem;
+};
+
+dictionary ReviewDiffRow {
+  string kind; string text; string? path; u32? old_line; u32? new_line;
+  sequence<StyleSpan> spans;
+};
+enum ReviewBranchState { "Current", "Moved", "Missing" };
+dictionary ReviewViewFile {
+  string path; u32 additions; u32 deletions; boolean stored; sequence<ReviewDiffRow> rows;
+  string diff_hash; boolean viewed; u32 open_comments; u32 total_comments;
+  sequence<string> focus_reasons;
+};
+dictionary ReviewPlacedComment {
+  string comment_id; string path; u32 line_start; u32 line_end; u32? row_index; boolean outdated;
+};
+dictionary ReviewView {
+  ReviewDetail detail; string head_oid; string merge_base_oid;
+  sequence<ReviewViewFile> files; sequence<ReviewPlacedComment> comments;
+  ReviewBranchState branch;
+};
+[Enum]
+interface ReviewChanges {
+  Changed(string from_oid, string to_oid, sequence<ReviewViewFile> files);
+  Unavailable(string reason);
+};
+
+dictionary ReviewRunOptions {
+  AgentAdapter adapter; string? binary_path; string? binary_version; ReviewDepth depth;
+  string? model; string? effort; sequence<EnvVar> profile_env; sequence<EnvVar> secret_env;
+};
+dictionary PreparedReviewRun { string run_id; RunRequest request; };
+enum ReviewTamperCheck { "GitFile", "Head", "Index", "Files", "Refs" };
+dictionary ReviewTamperFailure { ReviewTamperCheck check; string detail; };
+[Enum]
+interface ReviewRunResult {
+  Saved(ReviewRun run);
+  Failed(ReviewRun run);
+  Tampered(ReviewRun run, sequence<ReviewTamperFailure> failures);
+};
+
 interface RepoSession {
   [Throws=GitCraftError]
   constructor(string path);
@@ -757,4 +910,81 @@ interface RepoSession {
   boolean take_dirty();
   boolean take_graph_dirty();
   boolean take_worktrees_dirty();
+
+  // Reviews. All of these can block, so call them off the main thread.
+  [Throws=GitCraftError]
+  sequence<ReviewBaseCandidate> review_base_candidates([ByRef] ReviewRefChoice branch);
+  [Throws=GitCraftError]
+  ReviewRefChoice? default_review_base([ByRef] ReviewRefChoice branch);
+  [Throws=GitCraftError]
+  ReviewPlan plan_review([ByRef] ReviewRefChoice branch, [ByRef] ReviewRefChoice base);
+  [Throws=GitCraftError]
+  ReviewContextPreview preview_review_context(
+      ReviewRefChoice branch, ReviewRefChoice base, ReviewSettings settings);
+
+  [Throws=GitCraftError]
+  sequence<ReviewSummary> list_reviews();
+  [Throws=GitCraftError]
+  sequence<string> search_reviews(string query);
+  [Throws=GitCraftError]
+  Review create_review(ReviewRefChoice branch, ReviewRefChoice base, ReviewSettings settings);
+  [Throws=GitCraftError]
+  ReviewDetail read_review([ByRef] string review_id);
+  [Throws=GitCraftError]
+  void update_review_settings([ByRef] string review_id, ReviewSettings settings);
+  [Throws=GitCraftError]
+  void set_review_state([ByRef] string review_id, ReviewState state);
+  [Throws=GitCraftError]
+  void delete_review([ByRef] string review_id);
+
+  [Throws=GitCraftError]
+  PreparedReviewRun prepare_review_run([ByRef] string review_id, ReviewRunOptions options);
+  [Throws=GitCraftError]
+  PreparedReviewRun prepare_follow_up_run(
+      [ByRef] string review_id, [ByRef] string message_id, ReviewRunOptions options);
+  [Throws=GitCraftError]
+  ReviewRunResult finish_review_run(
+      [ByRef] string review_id, [ByRef] string run_id, RunSnapshot snapshot);
+  [Throws=GitCraftError]
+  void discard_review_run([ByRef] string review_id, [ByRef] string run_id);
+  [Throws=GitCraftError]
+  sequence<string> abandoned_review_worktrees();
+  [Throws=GitCraftError]
+  void remove_abandoned_review_worktree([ByRef] string run_id);
+
+  [Throws=GitCraftError]
+  ReviewView review_view([ByRef] string review_id);
+  [Throws=GitCraftError]
+  ReviewChanges review_changes_since_last([ByRef] string review_id);
+
+  [Throws=GitCraftError]
+  ReviewComment add_review_comment([ByRef] string review_id, NewReviewComment comment);
+  [Throws=GitCraftError]
+  ReviewComment edit_review_comment(
+      [ByRef] string review_id, [ByRef] string comment_id, ReviewCommentPatch patch);
+  [Throws=GitCraftError]
+  void delete_review_comment([ByRef] string review_id, [ByRef] string comment_id);
+  [Throws=GitCraftError]
+  ReviewComment set_review_comment_status(
+      [ByRef] string review_id, [ByRef] string comment_id, ReviewCommentStatus status);
+  [Throws=GitCraftError]
+  ReviewMessage add_review_message(
+      [ByRef] string review_id, [ByRef] string comment_id, [ByRef] string text);
+  [Throws=GitCraftError]
+  void resolve_review_proposal(
+      [ByRef] string review_id, [ByRef] string proposal_id, boolean accept);
+  [Throws=GitCraftError]
+  void set_review_file_viewed(
+      [ByRef] string review_id, ReviewViewedFile file, boolean viewed);
+  [Throws=GitCraftError]
+  ReviewInstruction add_review_instruction([ByRef] string review_id, string text);
+  [Throws=GitCraftError]
+  void remove_review_instruction([ByRef] string review_id, [ByRef] string instruction_id);
+  [Throws=GitCraftError]
+  FinishedReview finish_review(
+      [ByRef] string review_id, ReviewDecision decision, string summary);
+  [Throws=GitCraftError]
+  string export_review_markdown([ByRef] string review_id, sequence<string>? comment_ids);
+  [Throws=GitCraftError]
+  string export_review_prompt([ByRef] string review_id, sequence<string>? comment_ids);
 };

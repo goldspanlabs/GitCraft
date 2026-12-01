@@ -4,8 +4,8 @@ use super::*;
 use crate::{
     agents::RunState,
     review::{
-        test_support::*, Review, ReviewCommentOrigin, ReviewCommentStatus, ReviewMessageState,
-        ReviewSeverity,
+        test_support::*, Review, ReviewCommentOrigin, ReviewCommentPatch, ReviewCommentStatus,
+        ReviewDecision, ReviewMessageState, ReviewSeverity, ReviewState, ReviewViewedFile,
     },
 };
 
@@ -148,4 +148,65 @@ fn exports_default_to_open_comments() {
         .export_review_markdown(&review.id, Some(vec![first]))
         .unwrap();
     assert!(chosen.contains("Check this") && !chosen.contains("Still open"));
+}
+
+#[test]
+fn store_calls_reach_the_review() {
+    let (_repo, session) = fixture();
+    let review = session
+        .create_review(topic(), main_ref(), settings())
+        .unwrap();
+    let id = review.id.as_str();
+    let detail = || session.read_review(id).unwrap();
+    assert_eq!(session.list_reviews().unwrap().len(), 1);
+    assert_eq!(
+        session.search_reviews("topic".into()).unwrap(),
+        std::slice::from_ref(&review.id)
+    );
+
+    let comment = session.add_review_comment(id, new_comment("Mine")).unwrap();
+    let patch = ReviewCommentPatch {
+        title: Some("Edited".into()),
+        ..Default::default()
+    };
+    session.edit_review_comment(id, &comment.id, patch).unwrap();
+    session
+        .set_review_comment_status(id, &comment.id, ReviewCommentStatus::Resolved)
+        .unwrap();
+    assert_eq!(detail().comments[0].title, "Edited");
+    assert_eq!(detail().comments[0].status, ReviewCommentStatus::Resolved);
+
+    let mark = ReviewViewedFile {
+        path: "b.txt".into(),
+        diff_hash: "00".into(),
+    };
+    session
+        .set_review_file_viewed(id, mark.clone(), true)
+        .unwrap();
+    assert_eq!(detail().viewed, [mark]);
+
+    let instruction = session
+        .add_review_instruction(id, "No nits".into())
+        .unwrap();
+    assert_eq!(detail().instructions.len(), 1);
+    session
+        .remove_review_instruction(id, &instruction.id)
+        .unwrap();
+    assert!(detail().instructions.is_empty());
+
+    let mut changed = settings();
+    changed.context_text = "Notes".into();
+    session.update_review_settings(id, changed).unwrap();
+    session.set_review_state(id, ReviewState::Archived).unwrap();
+    assert_eq!(detail().review.settings.context_text, "Notes");
+    assert_eq!(detail().review.state, ReviewState::Archived);
+
+    // Finishing needs a finished run.
+    assert!(session
+        .finish_review(id, ReviewDecision::Approve, String::new())
+        .is_err());
+    session.delete_review_comment(id, &comment.id).unwrap();
+    assert!(detail().comments.is_empty());
+    session.delete_review(id).unwrap();
+    assert!(session.list_reviews().unwrap().is_empty());
 }

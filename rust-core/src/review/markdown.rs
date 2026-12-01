@@ -16,6 +16,7 @@ pub enum Selection<'a> {
     /// These, whatever their status.
     Ids(&'a [String]),
     /// Every comment, resolved ones included.
+    #[cfg(test)]
     All,
 }
 
@@ -37,6 +38,7 @@ fn selected<'a>(detail: &'a ReviewDetail, selection: Selection<'_>) -> Vec<Place
         .filter(|c| match selection {
             Selection::Open => c.status == ReviewCommentStatus::Open,
             Selection::Ids(ids) => ids.contains(&c.id),
+            #[cfg(test)]
             Selection::All => true,
         })
         .map(|comment| {

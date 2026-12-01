@@ -24,6 +24,7 @@ pub use agents::interface::{
 pub use agents::tasks::commit_message::{
     CommitMessageDraft, CommitMessageInput, CommitMessageOptions, CommitMessagePreset,
 };
+pub use agents::tasks::review::ReviewRunOptions;
 pub use agents::AgentSupervisor;
 pub use agents::{
     AgentAdapter, AgentAuthState, AgentError, AgentFoundVia, AgentListedModel, AgentModelSetting,
@@ -32,6 +33,24 @@ pub use agents::{
 };
 pub use models::*;
 pub use ops::{clone_repository, init_repository};
+pub use review::{
+    context::{
+        ReviewBaseCandidate, ReviewBlockSize, ReviewContextPreview, ReviewExcludedFile, ReviewPlan,
+        ReviewPlanProblem, ReviewRefChoice, ReviewRefKind, ReviewSizeLevel,
+    },
+    interface::NewReviewComment,
+    lifecycle::{PreparedReviewRun, ReviewRunResult},
+    view::{ReviewBranchState, ReviewChanges, ReviewPlacedComment, ReviewView, ReviewViewFile},
+    worktree_run::{ReviewTamperCheck, ReviewTamperFailure},
+    FinishedReview, Review, ReviewAgent, ReviewAnchor, ReviewBranchKind, ReviewComment,
+    ReviewCommentCheck, ReviewCommentOrigin, ReviewCommentPatch, ReviewCommentStatus,
+    ReviewConversation, ReviewCounts, ReviewDecision, ReviewDepth, ReviewDetail, ReviewDiffRow,
+    ReviewFocusToggles, ReviewInstruction, ReviewIntent, ReviewIntentSource, ReviewMessage,
+    ReviewMessageKind, ReviewMessageRole, ReviewMessageState, ReviewPhase, ReviewPointer,
+    ReviewProblem, ReviewProposal, ReviewProposalKind, ReviewProposalState, ReviewReport,
+    ReviewResolver, ReviewRun, ReviewRunKind, ReviewRunOutcome, ReviewSettings, ReviewSeverity,
+    ReviewSnapshotKey, ReviewState, ReviewSummary, ReviewViewedFile,
+};
 pub use worktree::WorktreeInfo;
 
 /// Checks whether the `git` CLI is installed, runnable and recent enough.
