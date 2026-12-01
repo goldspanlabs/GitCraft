@@ -21,6 +21,26 @@ private func jsonData(_ object: Any) -> Data {
     try! JSONSerialization.data(withJSONObject: object)
 }
 
+private final class SequentialFetchStub: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handlers: [(URLRequest) throws -> (Data, URLResponse)]
+
+    init(_ handlers: [(URLRequest) throws -> (Data, URLResponse)]) {
+        self.handlers = handlers
+    }
+
+    func fetch(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        lock.lock()
+        guard !handlers.isEmpty else {
+            lock.unlock()
+            fatalError("Unexpected request: \(request.url?.absoluteString ?? "nil")")
+        }
+        let handler = handlers.removeFirst()
+        lock.unlock()
+        return try handler(request)
+    }
+}
+
 final class GitHubAPIClientTests: XCTestCase {
     private let repo = GitHubRepositoryID(owner: "goldspanlabs", name: "GitCraft")
 
@@ -61,7 +81,7 @@ final class GitHubAPIClientTests: XCTestCase {
                                             "requestedReviewer": [
                                                 "__typename": "Team",
                                                 "slug": "core-reviewers",
-                                                "name": "Core Reviewers",
+                                                "teamName": "Core Reviewers",
                                             ],
                                         ],
                                     ],
@@ -79,6 +99,7 @@ final class GitHubAPIClientTests: XCTestCase {
                                     ],
                                 ],
                                 "reviewThreads": [
+                                    "pageInfo": ["hasNextPage": false, "endCursor": NSNull()],
                                     "nodes": [
                                         [
                                             "id": "PRRT_1",
@@ -89,6 +110,7 @@ final class GitHubAPIClientTests: XCTestCase {
                                             "startLine": NSNull(),
                                             "diffSide": "RIGHT",
                                             "comments": [
+                                                "pageInfo": ["hasNextPage": false, "endCursor": NSNull()],
                                                 "nodes": [
                                                     [
                                                         "id": "PRRC_1",
@@ -139,6 +161,150 @@ final class GitHubAPIClientTests: XCTestCase {
         XCTAssertEqual(pr.unresolvedThreadCount, 1)
         XCTAssertEqual(pr.reviewThreads.first?.id, "PRRT_1")
         XCTAssertEqual(pr.reviewThreads.first?.comments.first?.body, "Can we handle slow_down here?")
+    }
+
+    func testFetchPullRequestPaginatesReviewThreadsAndThreadComments() async throws {
+        let initialPR = jsonData([
+            "data": [
+                "repository": [
+                    "pullRequest": [
+                        "id": "PR_1",
+                        "number": 7,
+                        "title": "Large PR",
+                        "body": "",
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "headRefName": "feat/big",
+                        "baseRefName": "main",
+                        "reviewRequests": ["nodes": []],
+                        "reviews": ["nodes": []],
+                        "reviewThreads": [
+                            "pageInfo": ["hasNextPage": true, "endCursor": "THREAD_CURSOR_1"],
+                            "nodes": [
+                                [
+                                    "id": "THREAD_1",
+                                    "isResolved": false,
+                                    "isOutdated": false,
+                                    "path": "A.swift",
+                                    "line": 10,
+                                    "comments": [
+                                        "pageInfo": ["hasNextPage": true, "endCursor": "COMMENT_CURSOR_1"],
+                                        "nodes": [
+                                            ["id": "C1", "body": "First comment"],
+                                        ],
+                                    ],
+                                ],
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+        ])
+
+        let nextThreadsPage = jsonData([
+            "data": [
+                "node": [
+                    "reviewThreads": [
+                        "pageInfo": ["hasNextPage": false, "endCursor": NSNull()],
+                        "nodes": [
+                            [
+                                "id": "THREAD_2",
+                                "isResolved": true,
+                                "isOutdated": false,
+                                "path": "B.swift",
+                                "line": 20,
+                                "comments": [
+                                    "pageInfo": ["hasNextPage": false, "endCursor": NSNull()],
+                                    "nodes": [
+                                        ["id": "C3", "body": "Second thread comment"],
+                                    ],
+                                ],
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+        ])
+
+        let nextCommentsPage = jsonData([
+            "data": [
+                "node": [
+                    "comments": [
+                        "pageInfo": ["hasNextPage": false, "endCursor": NSNull()],
+                        "nodes": [
+                            ["id": "C2", "body": "Second comment on thread 1"],
+                        ],
+                    ],
+                ],
+            ],
+        ])
+
+        let stub = SequentialFetchStub([
+            { _ in makeStubHTTPResponse(data: initialPR) },
+            { request in
+                let json = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
+                let variables = json?["variables"] as? [String: Any]
+                XCTAssertEqual(variables?["pullRequestId"] as? String, "PR_1")
+                XCTAssertEqual(variables?["cursor"] as? String, "THREAD_CURSOR_1")
+                return makeStubHTTPResponse(data: nextThreadsPage)
+            },
+            { request in
+                let json = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
+                let variables = json?["variables"] as? [String: Any]
+                XCTAssertEqual(variables?["threadId"] as? String, "THREAD_1")
+                XCTAssertEqual(variables?["cursor"] as? String, "COMMENT_CURSOR_1")
+                return makeStubHTTPResponse(data: nextCommentsPage)
+            },
+        ])
+
+        let client = GitHubAPIClient(
+            tokenProvider: { _ in "gho_test" },
+            fetch: { try await stub.fetch($0) }
+        )
+
+        let pr = try await client.fetchPullRequest(for: repo, number: 7)
+        XCTAssertEqual(pr.reviewThreads.map(\.id), ["THREAD_1", "THREAD_2"])
+        XCTAssertEqual(pr.reviewThreads[0].comments.map(\.id), ["C1", "C2"])
+        XCTAssertEqual(pr.reviewThreads[1].comments.map(\.id), ["C3"])
+        XCTAssertEqual(pr.unresolvedThreadCount, 1)
+    }
+
+    func testFetchReviewCandidatesFollowsLinkNextPagination() async throws {
+        let page1Data = jsonData([
+            ["login": "alice", "avatar_url": "https://avatars.githubusercontent.com/u/1?v=4"],
+            ["login": "bob"],
+        ])
+        let page2Data = jsonData([
+            ["login": "bob"],
+            ["login": "charlie"],
+        ])
+
+        let page2URL = "https://api.github.com/repos/goldspanlabs/GitCraft/collaborators?per_page=100&page=2"
+        let stub = SequentialFetchStub([
+            { request in
+                XCTAssertEqual(
+                    request.url?.absoluteString,
+                    "https://api.github.com/repos/goldspanlabs/GitCraft/collaborators?per_page=100"
+                )
+                return makeStubHTTPResponse(
+                    url: request.url!.absoluteString,
+                    headers: ["Link": "<\(page2URL)>; rel=\"next\", <https://api.github.com/repos/goldspanlabs/GitCraft/collaborators?per_page=100&page=2>; rel=\"last\""],
+                    data: page1Data
+                )
+            },
+            { request in
+                XCTAssertEqual(request.url?.absoluteString, page2URL)
+                return makeStubHTTPResponse(url: page2URL, data: page2Data)
+            },
+        ])
+
+        let client = GitHubAPIClient(
+            tokenProvider: { _ in "gho_test" },
+            fetch: { try await stub.fetch($0) }
+        )
+
+        let candidates = try await client.fetchReviewCandidates(for: repo)
+        XCTAssertEqual(candidates.map(\.login), ["alice", "bob", "charlie"])
     }
 
     func testReplyToReviewThreadSendsMutationAndDecodesComment() async throws {

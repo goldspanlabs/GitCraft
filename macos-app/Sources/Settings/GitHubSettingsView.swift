@@ -143,17 +143,24 @@ struct GitHubSettingsView: View {
     }
 
     private func signedInContent(_ account: GitHubAccount) -> some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(account.displayName)
-                    .font(.headline)
-                Text("@\(account.login) · \(account.host)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(account.displayName)
+                        .font(.headline)
+                    Text("@\(account.login) · \(account.host)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Sign Out", role: .destructive) {
+                    auth.signOut(host: account.host)
+                }
             }
-            Spacer()
-            Button("Sign Out", role: .destructive) {
-                auth.signOut(host: account.host)
+            if let error = auth.signOutError {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+                    .font(.caption)
             }
         }
     }

@@ -50,15 +50,23 @@ struct GitHubRepositoryID: Equatable, Hashable, Sendable {
         }
         guard !owner.isEmpty, !name.isEmpty else { return nil }
 
-        self.host = host
+        self.host = Self.normalizeHost(host)
         self.owner = owner
         self.name = name
     }
 
     init(host: String = "github.com", owner: String, name: String) {
-        self.host = host.lowercased()
+        self.host = Self.normalizeHost(host)
         self.owner = owner
         self.name = name
+    }
+
+    private static func normalizeHost(_ rawHost: String) -> String {
+        let lowered = rawHost.lowercased()
+        if lowered == "github.com" || lowered.hasSuffix(".github.com") {
+            return "github.com"
+        }
+        return lowered
     }
 
     /// Picks the best GitHub remote for a repository, preferring `origin`, then `upstream`,

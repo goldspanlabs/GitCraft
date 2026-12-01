@@ -22,12 +22,16 @@ final class GitHubAuthManager: ObservableObject {
     static let shared = GitHubAuthManager()
 
     @Published private(set) var state: State = .signedOut
+    @Published private(set) var signOutError: String?
 
     private let oauthClient: GitHubOAuthClient
     private let tokenStore: GitHubTokenStore
     private let defaults: UserDefaults
     private let resolvedClientID: String?
     private var signInTask: Task<Void, Never>?
+    /// Monotonic counter incremented on every auth lifecycle transition so stale async
+    /// restore/sign-in tasks cannot overwrite a newer attempt or clear a newer task handle.
+    private var sessionGeneration: UInt64 = 0
 
     init(
         clientID: String? = nil,
@@ -71,7 +75,9 @@ final class GitHubAuthManager: ObservableObject {
     /// If GitHub returns 401, clears the stale session; transient network errors preserve
     /// the cached account so offline launches stay signed in.
     func restoreSession(host: String = defaultHost) async {
+        let generation = advanceGeneration()
         guard let token = try? tokenStore.loadToken(for: host), !token.isEmpty else {
+            guard generation == sessionGeneration else { return }
             clearCachedAccount()
             if case .signedIn = state {
                 state = .signedOut
@@ -85,9 +91,11 @@ final class GitHubAuthManager: ObservableObject {
 
         do {
             let freshAccount = try await oauthClient.fetchAuthenticatedUser(token: token, host: host)
+            guard generation == sessionGeneration else { return }
             saveCachedAccount(freshAccount)
             state = .signedIn(freshAccount)
         } catch GitHubAuthError.invalidToken {
+            guard generation == sessionGeneration else { return }
             try? tokenStore.deleteToken(for: host)
             clearCachedAccount()
             state = .signedOut
@@ -98,7 +106,11 @@ final class GitHubAuthManager: ObservableObject {
 
     /// Starts the GitHub OAuth Device Flow (same org-compatible OAuth App flow as Tower/Fork).
     func startDeviceFlow(scopes: [String] = GitHubOAuthClient.defaultScopes) {
+        signOutError = nil
         signInTask?.cancel()
+        signInTask = nil
+        let generation = advanceGeneration()
+
         guard let clientID = resolvedClientID, !clientID.isEmpty else {
             state = .failed(GitHubAuthError.missingClientID.localizedDescription)
             return
@@ -106,12 +118,14 @@ final class GitHubAuthManager: ObservableObject {
 
         state = .requestingCode
         signInTask = Task { [weak self] in
-            await self?.runDeviceFlow(clientID: clientID, scopes: scopes)
+            await self?.runDeviceFlow(clientID: clientID, scopes: scopes, generation: generation)
         }
     }
 
     /// Cancels an in-progress Device Flow sign-in.
     func cancelSignIn() {
+        signOutError = nil
+        _ = advanceGeneration()
         signInTask?.cancel()
         signInTask = nil
         if !isSignedIn {
@@ -122,8 +136,10 @@ final class GitHubAuthManager: ObservableObject {
     /// Signs in using a Personal Access Token (Classic or Fine-Grained) as a fallback for
     /// local development or orgs with strict OAuth policies.
     func signInWithPersonalAccessToken(_ rawToken: String, host: String = defaultHost) async {
+        signOutError = nil
         signInTask?.cancel()
         signInTask = nil
+        let generation = advanceGeneration()
 
         let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty else {
@@ -134,36 +150,62 @@ final class GitHubAuthManager: ObservableObject {
         state = .verifyingToken
         do {
             let verifiedAccount = try await oauthClient.fetchAuthenticatedUser(token: token, host: host)
+            guard generation == sessionGeneration else { return }
             try tokenStore.saveToken(token, for: host)
             saveCachedAccount(verifiedAccount)
             state = .signedIn(verifiedAccount)
         } catch is CancellationError {
+            guard generation == sessionGeneration else { return }
             state = .signedOut
         } catch {
+            guard generation == sessionGeneration else { return }
             state = .failed(error.localizedDescription)
         }
     }
 
     /// Removes the stored token from Keychain and clears the signed-in account.
+    /// If Keychain deletion fails, surfaces the error and preserves the signed-in state
+    /// so the UI accurately reflects that the credential is still stored.
     func signOut(host: String = defaultHost) {
+        signOutError = nil
+        _ = advanceGeneration()
         signInTask?.cancel()
         signInTask = nil
-        try? tokenStore.deleteToken(for: host)
+
+        do {
+            try tokenStore.deleteToken(for: host)
+        } catch {
+            signOutError = error.localizedDescription
+            return
+        }
+
         clearCachedAccount()
         state = .signedOut
     }
 
     // MARK: - Private helpers
 
-    private func runDeviceFlow(clientID: String, scopes: [String]) async {
-        defer { signInTask = nil }
+    @discardableResult
+    private func advanceGeneration() -> UInt64 {
+        sessionGeneration &+= 1
+        return sessionGeneration
+    }
+
+    private func runDeviceFlow(clientID: String, scopes: [String], generation: UInt64) async {
+        defer {
+            if generation == sessionGeneration {
+                signInTask = nil
+            }
+        }
         do {
             let code = try await oauthClient.requestDeviceCode(clientID: clientID, scopes: scopes)
             try Task.checkCancellation()
+            guard generation == sessionGeneration else { return }
             state = .awaitingAuthorization(code)
 
             let token = try await oauthClient.pollForAccessToken(clientID: clientID, deviceCode: code)
             try Task.checkCancellation()
+            guard generation == sessionGeneration else { return }
             state = .verifyingToken
 
             let account = try await oauthClient.fetchAuthenticatedUser(
@@ -171,14 +213,17 @@ final class GitHubAuthManager: ObservableObject {
                 host: Self.defaultHost
             )
             try Task.checkCancellation()
+            guard generation == sessionGeneration else { return }
             try tokenStore.saveToken(token.accessToken, for: Self.defaultHost)
             saveCachedAccount(account)
             state = .signedIn(account)
         } catch is CancellationError {
+            guard generation == sessionGeneration else { return }
             if !isSignedIn {
                 state = .signedOut
             }
         } catch {
+            guard generation == sessionGeneration else { return }
             state = .failed(error.localizedDescription)
         }
     }

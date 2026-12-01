@@ -1,10 +1,18 @@
 import Foundation
+import Security
 import XCTest
 @testable import GitCraft
 
 private final class InMemoryGitHubTokenStore: GitHubTokenStore, @unchecked Sendable {
     private let lock = NSLock()
     private var tokens: [String: String] = [:]
+    private var deleteError: Error?
+
+    func setDeleteError(_ error: Error?) {
+        lock.lock()
+        deleteError = error
+        lock.unlock()
+    }
 
     func loadToken(for host: String) throws -> String? {
         lock.lock()
@@ -21,16 +29,19 @@ private final class InMemoryGitHubTokenStore: GitHubTokenStore, @unchecked Senda
     func deleteToken(for host: String) throws {
         lock.lock()
         defer { lock.unlock() }
+        if let deleteError {
+            throw deleteError
+        }
         tokens.removeValue(forKey: host.lowercased())
     }
 }
 
 private final class StubHTTPTransport: @unchecked Sendable {
     private let lock = NSLock()
-    private var handlers: [(URLRequest) throws -> (Data, HTTPURLResponse)]
+    private var handlers: [(URLRequest) async throws -> (Data, HTTPURLResponse)]
     private(set) var recordedRequests: [URLRequest] = []
 
-    init(_ handlers: [(URLRequest) throws -> (Data, HTTPURLResponse)]) {
+    init(_ handlers: [(URLRequest) async throws -> (Data, HTTPURLResponse)]) {
         self.handlers = handlers
     }
 
@@ -43,7 +54,7 @@ private final class StubHTTPTransport: @unchecked Sendable {
         }
         let handler = handlers.removeFirst()
         lock.unlock()
-        return try handler(request)
+        return try await handler(request)
     }
 
     static func jsonResponse(
@@ -69,6 +80,24 @@ private final class SleepRecorder: @unchecked Sendable {
     }
 }
 
+private actor AsyncGate {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var released = false
+
+    func wait() async {
+        if released { return }
+        await withCheckedContinuation { cont in
+            continuation = cont
+        }
+    }
+
+    func signal() {
+        released = true
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
 final class GitHubRepositoryIDTests: XCTestCase {
     func testParsesSSHAndHTTPSGitHubRemotes() {
         let urls = [
@@ -79,6 +108,8 @@ final class GitHubRepositoryIDTests: XCTestCase {
             "https://user:token@github.com/goldspanlabs/GitCraft.git",
             "ssh://git@github.com/goldspanlabs/GitCraft.git",
             "ssh://git@github.com:22/goldspanlabs/GitCraft.git",
+            "ssh://git@ssh.github.com:443/goldspanlabs/GitCraft.git",
+            "git@ssh.github.com:goldspanlabs/GitCraft.git",
         ]
         for url in urls {
             let parsed = GitHubRepositoryID(remoteURL: url)
@@ -261,7 +292,32 @@ final class GitHubAuthManagerTests: XCTestCase {
 
         manager.signOut()
         XCTAssertEqual(manager.state, .signedOut)
+        XCTAssertNil(manager.signOutError)
         XCTAssertNil(try store.loadToken(for: "github.com"))
+    }
+
+    func testSignOutSurfacesKeychainErrorAndPreservesSignedInState() async throws {
+        let store = InMemoryGitHubTokenStore()
+        let transport = StubHTTPTransport([
+            { _ in
+                StubHTTPTransport.jsonResponse(body: ["login": "octocat"])
+            },
+        ])
+        let client = GitHubOAuthClient(fetch: { try await transport.fetch($0) })
+        let manager = GitHubAuthManager(
+            clientID: "Iv1.testclient",
+            oauthClient: client,
+            tokenStore: store,
+            defaults: defaults
+        )
+
+        await manager.signInWithPersonalAccessToken("ghp_valid")
+        store.setDeleteError(GitHubKeychainError.unexpectedStatus(errSecAuthFailed))
+
+        manager.signOut()
+        XCTAssertEqual(manager.account?.login, "octocat")
+        XCTAssertNotNil(manager.signOutError)
+        XCTAssertEqual(try store.loadToken(for: "github.com"), "ghp_valid")
     }
 
     func testRestoreSessionClearsRevokedTokenOn401() async throws {
@@ -280,6 +336,41 @@ final class GitHubAuthManagerTests: XCTestCase {
         )
 
         await manager.restoreSession()
+        XCTAssertEqual(manager.state, .signedOut)
+        XCTAssertNil(try store.loadToken(for: "github.com"))
+    }
+
+    func testStaleRestoreSessionDoesNotOverwriteSignOut() async throws {
+        let store = InMemoryGitHubTokenStore()
+        try store.saveToken("gho_old", for: "github.com")
+
+        let startedGate = AsyncGate()
+        let releaseGate = AsyncGate()
+
+        let transport = StubHTTPTransport([
+            { _ in
+                await startedGate.signal()
+                await releaseGate.wait()
+                return StubHTTPTransport.jsonResponse(body: ["login": "olduser"])
+            },
+        ])
+        let client = GitHubOAuthClient(fetch: { try await transport.fetch($0) })
+        let manager = GitHubAuthManager(
+            clientID: "Iv1.testclient",
+            oauthClient: client,
+            tokenStore: store,
+            defaults: defaults
+        )
+
+        let restoreTask = Task { await manager.restoreSession() }
+        await startedGate.wait()
+
+        manager.signOut()
+        XCTAssertEqual(manager.state, .signedOut)
+
+        await releaseGate.signal()
+        await restoreTask.value
+
         XCTAssertEqual(manager.state, .signedOut)
         XCTAssertNil(try store.loadToken(for: "github.com"))
     }
