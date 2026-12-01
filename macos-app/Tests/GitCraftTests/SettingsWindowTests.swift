@@ -5,6 +5,10 @@ import XCTest
 /// How the Settings views behave in a window.
 @MainActor
 final class SettingsWindowTests: XCTestCase {
+    override func setUp() async throws {
+        await TestWindows.keepOutOfSight()
+    }
+
     private struct SheetHost: View {
         let model: AgentModel
         @State var isShown = true

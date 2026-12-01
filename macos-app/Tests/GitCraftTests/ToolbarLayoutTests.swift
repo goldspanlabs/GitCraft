@@ -3,6 +3,10 @@ import XCTest
 @testable import GitCraft
 
 final class ToolbarLayoutTests: XCTestCase {
+    override func setUp() async throws {
+        await TestWindows.keepOutOfSight()
+    }
+
     @MainActor
     func testActionButtonsStayCenteredInTheTopBar() throws {
         _ = NSApplication.shared
