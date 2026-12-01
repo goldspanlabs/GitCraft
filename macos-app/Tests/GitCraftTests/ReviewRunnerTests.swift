@@ -74,6 +74,38 @@ final class ReviewRunnerTests: XCTestCase {
         XCTAssertEqual(stand.worktrees(), [])
         XCTAssertTrue(try runs(review).allSatisfy { $0.state == .cancelled })
         XCTAssertNil(runner.active[key(review)])
+        XCTAssertEqual(runner.outcomes[key(review)], .cancelled)
+    }
+
+    func testCancelShowsAtOnceAndEndsAsCancelled() async throws {
+        let review = try stand.createReview(in: session)
+        start(review, try stand.agents())
+        try await stand.waitFor("the agent") { runner.active[key(review)]?.stage == .running }
+
+        runner.cancel(key(review))
+
+        XCTAssertEqual(runner.active[key(review)]?.stage, .cancelling)
+        // Updates arriving while the agent stops do not take that back.
+        while let active = runner.active[key(review)] {
+            XCTAssertEqual(active.stage, .cancelling)
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(runner.outcomes[key(review)], .cancelled)
+    }
+
+    func testCancelDoesNotWaitForTheAgentToBeChecked() async throws {
+        let review = try stand.createReview(in: session)
+        start(review, try stand.agents(checkSeconds: 8))
+        try await Task.sleep(nanoseconds: 500_000_000)
+        let pressed = Date()
+
+        runner.cancel(key(review))
+        await runner.wait(for: key(review))
+
+        XCTAssertLessThan(Date().timeIntervalSince(pressed), 2)
+        XCTAssertEqual(runner.outcomes[key(review)], .cancelled)
+        XCTAssertEqual(try runs(review), [])
+        XCTAssertFalse(stand.agentStarted)
     }
 
     func testCancelStopsTheAgentAndRecordsIt() async throws {
@@ -87,6 +119,7 @@ final class ReviewRunnerTests: XCTestCase {
         XCTAssertFalse(stand.agentIsRunning())
         XCTAssertEqual(try runs(review).map(\.state), [.cancelled])
         XCTAssertEqual(stand.worktrees(), [])
+        XCTAssertEqual(runner.outcomes[key(review)], .cancelled)
     }
 
     func testAFailingAgentSaysWhy() async throws {

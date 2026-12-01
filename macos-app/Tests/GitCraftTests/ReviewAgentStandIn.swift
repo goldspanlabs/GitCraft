@@ -29,7 +29,9 @@ struct ReviewAgentStandIn {
 
     /// An agent model whose Claude Code reads a file, waits to be let go, does `before`, and
     /// answers.
-    func agents(signedIn: Bool = true, before: String = "", answer: String = answer) throws -> AgentModel {
+    func agents(
+        signedIn: Bool = true, checkSeconds: Int = 0, before: String = "", answer: String = answer
+    ) throws -> AgentModel {
         let script = root.appendingPathComponent("claude-\(UUID().uuidString)")
         let answerFile = root.appendingPathComponent("answer-\(UUID().uuidString)")
         try answer.write(to: answerFile, atomically: true, encoding: .utf8)
@@ -38,7 +40,7 @@ struct ReviewAgentStandIn {
         case "$1" in
           --version) echo '9.9.9 (stand-in)' ;;
           app-server) exit 0 ;;
-          auth) echo '{"loggedIn": \(signedIn)}' ;;
+          auth) sleep \(checkSeconds); echo '{"loggedIn": \(signedIn)}' ;;
           *)
             echo $$ > '\(pidFile.path)'
             cat > /dev/null

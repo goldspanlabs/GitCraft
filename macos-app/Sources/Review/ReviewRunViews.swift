@@ -14,6 +14,7 @@ struct ReviewRunButton: View {
             if case .running = status {
                 // Stopping a run stays possible with AI features off.
                 Button(title, action: onCancel)
+                    .disabled(!status.canPress)
                     .accessibilityIdentifier("review-cancel")
             } else if aiEnabled {
                 Button(title, action: onStart)
@@ -49,6 +50,10 @@ struct ReviewRunBanner: View {
                         .foregroundStyle(.red)
                         .textSelection(.enabled)
                         .accessibilityIdentifier("review-problem")
+                case .cancelled:
+                    Label("Review cancelled.", systemImage: "xmark.circle")
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("review-cancelled")
                 case .neverRun, .reviewed:
                     EmptyView()
                 }
@@ -68,7 +73,7 @@ struct ReviewRunBanner: View {
 
     private var isShown: Bool {
         switch status {
-        case .running, .runningElsewhere, .problem: return true
+        case .running, .runningElsewhere, .problem, .cancelled: return true
         case .neverRun, .reviewed: return blocked != nil
         }
     }
@@ -83,6 +88,11 @@ struct ReviewRunBanner: View {
                     .foregroundStyle(.secondary)
             }
         }
+        // What the agent was doing no longer matters once it is being stopped.
+        if active.stage != .cancelling { activity(active) }
+    }
+
+    private func activity(_ active: ReviewRunner.Active) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             ForEach(Array(active.activity.suffix(Self.shownLines).enumerated()), id: \.offset) { line in
                 Text(line.element)
@@ -101,6 +111,7 @@ struct ReviewRunBanner: View {
         case .queued: return "Waiting for a free agent…"
         case .running: return "\(agent) is reviewing…"
         case .saving: return "Saving what it found…"
+        case .cancelling: return "Cancelling…"
         }
     }
 

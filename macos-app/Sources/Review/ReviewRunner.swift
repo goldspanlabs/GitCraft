@@ -27,6 +27,8 @@ final class ReviewRunner: ObservableObject {
 
     enum Stage: Equatable {
         case preparing, queued, running, saving
+        /// Cancel was pressed, and what is under way is being stopped.
+        case cancelling
     }
 
     struct Active: Equatable {
@@ -38,6 +40,8 @@ final class ReviewRunner: ObservableObject {
 
     enum Outcome: Equatable {
         case saved
+        /// Stopped because someone asked, which is not a failure.
+        case cancelled
         case failed(String)
         /// What the agent changed, which is why nothing it found was kept.
         case tampered([String])
@@ -90,14 +94,18 @@ final class ReviewRunner: ObservableObject {
         }
     }
 
+    /// Stops a run, and shows at once that it is stopping. Once the agent has answered and its
+    /// findings are being saved there is nothing left to stop.
     func cancel(_ key: Key) {
-        runs[key]?.task?.cancel()
+        guard let run = runs[key], active[key]?.stage != .saving else { return }
+        active[key]?.stage = .cancelling
+        run.task?.cancel()
     }
 
     /// Cancels the runs started by one window's tab.
     func cancelRuns(ownedBy owner: ObjectIdentifier) {
-        for run in runs.values where run.owner == owner {
-            run.task?.cancel()
+        for (key, run) in runs where run.owner == owner {
+            cancel(key)
         }
     }
 
@@ -126,6 +134,7 @@ final class ReviewRunner: ObservableObject {
 
     private func carry(_ key: Key, session: RepoSession, agents: AgentModel) async {
         defer {
+            if Task.isCancelled, outcomes[key] == nil { outcomes[key] = .cancelled }
             runs[key] = nil
             active[key] = nil
             ended.send(key)
@@ -136,7 +145,7 @@ final class ReviewRunner: ObservableObject {
                 try session.readReview(reviewId: reviewID).review.settings.agent
             }.value
             let adapter = Self.adapter(named: saved.adapter)
-            let probe = await agents.ensureProbe(for: adapter)
+            let probe = await Self.untilCancelled { await agents.ensureProbe(for: adapter) } ?? nil
             if Task.isCancelled { return }
             if let probe,
                let problem = ReviewStartModel.agentProblem(
@@ -172,7 +181,10 @@ final class ReviewRunner: ObservableObject {
             var seen: UInt64 = 0
             let snapshot = await agents.finish(agentRunID) { snapshot in
                 guard var now = active[key] else { return }
-                now.stage = snapshot.state == .queued ? .queued : .running
+                // Updates still arrive while a cancelled agent stops.
+                if now.stage != .cancelling {
+                    now.stage = snapshot.state == .queued ? .queued : .running
+                }
                 for event in agents.events(agentRunID, after: seen) {
                     seen = max(seen, event.seq)
                     if event.kind == .activity || event.kind == .warning {
@@ -186,14 +198,31 @@ final class ReviewRunner: ObservableObject {
             guard runs[key]?.preparedID != nil else { return }
             guard let snapshot else {
                 await discard(key, session: session)
-                outcomes[key] = .failed("The agent's run was lost.")
+                outcomes[key] = Task.isCancelled ? .cancelled : .failed("The agent's run was lost.")
                 return
             }
-            active[key]?.stage = .saving
+            if active[key]?.stage != .cancelling { active[key]?.stage = .saving }
             try await save(key, session: session, runID: prepared.runId, snapshot: snapshot)
         } catch {
-            outcomes[key] = .failed(error.displayMessage)
+            // An error met while stopping is part of stopping.
+            outcomes[key] = Task.isCancelled ? .cancelled : .failed(error.displayMessage)
         }
+    }
+
+    /// The result of `work`, or nil as soon as the current task is cancelled, for work that
+    /// cannot be stopped itself. It then finishes on its own.
+    private static func untilCancelled<T: Sendable>(
+        _ work: @escaping @MainActor () async -> T
+    ) async -> T? {
+        let (results, continuation) = AsyncStream<T>.makeStream()
+        Task { @MainActor in
+            continuation.yield(await work())
+            continuation.finish()
+        }
+        for await result in results {
+            return result
+        }
+        return nil
     }
 
     /// Saves what the run found. What the agent found cost something, so a save that fails is
@@ -249,7 +278,7 @@ final class ReviewRunner: ObservableObject {
         case .saved:
             return .saved
         case let .failed(run):
-            return .failed(run.error ?? (run.state == .cancelled ? "The run was cancelled." : "The run failed."))
+            return run.state == .cancelled ? .cancelled : .failed(run.error ?? "The run failed.")
         case let .tampered(_, failures):
             return .tampered(failures.map(\.detail))
         }

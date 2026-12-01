@@ -6,6 +6,8 @@ enum ReviewRunStatus: Equatable {
     case runningElsewhere
     /// Why the latest run, or the latest attempt to start one, came to nothing.
     case problem(String)
+    /// The latest run was cancelled. `reviewed` says whether an earlier one succeeded.
+    case cancelled(reviewed: Bool)
     case reviewed
 
     private static let tampered = "The agent changed files, so nothing it found was kept."
@@ -14,10 +16,13 @@ enum ReviewRunStatus: Equatable {
         runs: [ReviewRun], active: ReviewRunner.Active?, outcome: ReviewRunner.Outcome?
     ) -> ReviewRunStatus {
         if let active { return .running(active) }
+        let cancelled = ReviewRunStatus.cancelled(
+            reviewed: runs.contains { $0.kind == .review && $0.state == .succeeded })
         // A start that failed leaves no record, so what happened here comes first.
         switch outcome {
         case let .failed(why): return .problem(why)
         case let .tampered(failures): return .problem(([tampered] + failures).joined(separator: " "))
+        case .cancelled: return cancelled
         case .saved, nil: break
         }
         guard let latest = runs.last(where: { $0.kind == .review }) else { return .neverRun }
@@ -30,7 +35,7 @@ enum ReviewRunStatus: Equatable {
         case .failed:
             return .problem(latest.error ?? "The run failed.")
         case .cancelled:
-            return .problem("The run was cancelled.")
+            return cancelled
         case .timedOut:
             return .problem("The agent took too long and was stopped.")
         case .tampered:
@@ -42,10 +47,18 @@ enum ReviewRunStatus: Equatable {
     var button: String? {
         switch self {
         case .neverRun: return "Start Review"
-        case .running: return "Cancel"
+        case let .running(active): return active.stage == .cancelling ? "Cancelling…" : "Cancel"
         case .runningElsewhere: return nil
         case .problem: return "Try again"
         case .reviewed: return "Re-request review"
+        case let .cancelled(reviewed): return reviewed ? "Re-request review" : "Start Review"
         }
+    }
+
+    /// Whether the button does anything. Cancel does not once cancelling has begun, or once the
+    /// agent has answered and its findings are being saved.
+    var canPress: Bool {
+        guard case let .running(active) = self else { return true }
+        return active.stage != .cancelling && active.stage != .saving
     }
 }
