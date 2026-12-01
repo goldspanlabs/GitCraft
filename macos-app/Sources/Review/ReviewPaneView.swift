@@ -12,6 +12,11 @@ struct ReviewPaneView: View {
     /// The selected file's rows, made once for each change of file or diff.
     @State private var rows: [DiffRow] = []
     @State private var revision = UUID()
+    @State private var rowsPath: String?
+    /// The selected file's comments, and those whose file is not in the diff.
+    @State private var entries: [ReviewCardEntry] = []
+    @State private var outside: [ReviewCardModel] = []
+    @State private var cardState = ReviewCardState()
 
     init(tab: RepoTab, agents: AgentModel? = nil) {
         self.tab = tab
@@ -86,10 +91,8 @@ struct ReviewPaneView: View {
             // A collapsed pane is clipped, so the arrow keys go back to the commit list.
             if isCollapsed { releaseKeyboard() }
         }
-        .onChange(of: selectedFile, initial: true) {
-            rows = ReviewText.rows(selectedFile?.rows ?? [])
-            revision = UUID()
-        }
+        .onChange(of: view, initial: true) { readView() }
+        .onChange(of: reviews.selectedPath) { readView() }
         .confirmationDialog(
             ReviewText.deleteTitle(branch: reviews.pendingDelete?.branch ?? ""),
             isPresented: Binding(
@@ -202,35 +205,103 @@ struct ReviewPaneView: View {
         case let .unreadable(why):
             EmptyDiffView(message: why)
         case let .loaded(view):
-            HSplitView {
-                ReviewFileList(files: view.files, selection: $reviews.selectedPath)
-                    .focusable()
-                    .focused($fileListFocused)
-                    .focusEffectDisabled()
-                    .arrowKeySelection { moveSelection(by: $0, in: view.files) }
-                    .frame(minWidth: 220, idealWidth: 280, maxWidth: 420)
-                    .accessibilityElement(children: .contain)
-                    .accessibilityIdentifier("review-files")
-
-                DiffPaneContainer(
-                    filePath: reviews.selectedPath,
-                    badgeText: String(view.headOid.prefix(7)),
-                    badgeColor: .blue,
-                    diffRows: rows,
-                    diffRevision: revision,
-                    emptyMessage: ReviewText.emptyDiff(selectedFile)
-                )
+            VStack(spacing: 0) {
+                ReviewSummaryList(summaries: ReviewResults.summaries(view.detail))
+                files(view)
             }
         }
     }
 
-    private func moveSelection(by delta: Int, in files: [ReviewViewFile]) {
-        guard let current = files.firstIndex(where: { $0.path == reviews.selectedPath }) else {
-            reviews.selectedPath = files.first?.path
+    private func files(_ view: ReviewView) -> some View {
+        HSplitView {
+            ReviewFileList(
+                files: view.files, outsideCount: outside.count, selection: $reviews.selectedPath)
+                .focusable()
+                .focused($fileListFocused)
+                .focusEffectDisabled()
+                .arrowKeySelection { moveSelection(by: $0, in: view.files) }
+                .frame(minWidth: 220, idealWidth: 280, maxWidth: 420)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("review-files")
+
+            diff(view)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    @ViewBuilder private func diff(_ view: ReviewView) -> some View {
+        if reviews.selectedPath == ReviewResults.outsidePath {
+            cardList(outside, message: "Comments on files that are not in this diff.")
+        } else if rows.isEmpty, !entries.isEmpty {
+            // A file whose changes are not shown still shows what was said about it.
+            cardList(entries.map(\.card), message: ReviewText.emptyDiff(selectedFile))
+        } else {
+            DiffPaneContainer(
+                filePath: reviews.selectedPath,
+                badgeText: String(view.headOid.prefix(7)),
+                badgeColor: .blue,
+                diffRows: rows,
+                diffRevision: revision,
+                emptyMessage: ReviewText.emptyDiff(selectedFile),
+                cards: cardState.diffCards(entries),
+                cardView: { id in
+                    guard let card = entries.first(where: { $0.card.id == id })?.card else {
+                        return AnyView(EmptyView())
+                    }
+                    return AnyView(commentCard(card))
+                }
+            )
+        }
+    }
+
+    private func cardList(_ cards: [ReviewCardModel], message: String) -> some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                Text(message)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(12)
+                ForEach(cards) { commentCard($0) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+    }
+
+    private func commentCard(_ card: ReviewCardModel) -> ReviewCommentCard {
+        ReviewCommentCard(card: card, isOpen: cardState.isOpen(card)) { cardState.toggle(card) }
+    }
+
+    /// Takes the selected file's rows and comments from the view. The rows are replaced only
+    /// when they differ, so that reading the review again leaves the diff where it is.
+    private func readView() {
+        let next = ReviewText.rows(selectedFile?.rows ?? [])
+        if next != rows || rowsPath != reviews.selectedPath {
+            rows = next
+            rowsPath = reviews.selectedPath
+            revision = UUID()
+        }
+        guard let view else {
+            entries = []
+            outside = []
             return
         }
-        let next = min(max(current + delta, 0), files.count - 1)
-        if next != current { reviews.selectedPath = files[next].path }
+        entries = reviews.selectedPath.map { path in
+            ReviewResults.cards(in: view, path: path).map {
+                ReviewCardEntry(afterRow: $0.afterRow, card: $0.card)
+            }
+        } ?? []
+        outside = ReviewResults.outsideDiff(view)
+    }
+
+    private func moveSelection(by delta: Int, in files: [ReviewViewFile]) {
+        let paths = files.map(\.path) + (outside.isEmpty ? [] : [ReviewResults.outsidePath])
+        guard let current = paths.firstIndex(where: { $0 == reviews.selectedPath }) else {
+            reviews.selectedPath = paths.first
+            return
+        }
+        let next = min(max(current + delta, 0), paths.count - 1)
+        if next != current { reviews.selectedPath = paths[next] }
     }
 
     private func updateKeyboardFocus() {

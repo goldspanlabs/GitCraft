@@ -1,0 +1,132 @@
+import AppKit
+import SwiftUI
+import XCTest
+@testable import GitCraft
+
+@MainActor
+final class DiffCardRowTests: XCTestCase {
+    private var window: NSWindow?
+
+    override func tearDown() async throws {
+        window?.close()
+        window = nil
+    }
+
+    private func line(_ index: Int, long: Bool = false) -> DiffRow {
+        DiffRow(
+            kind: "context", text: "line \(index) " + String(repeating: "x", count: long ? 300 : 0),
+            oldLine: UInt32(index), newLine: UInt32(index), spans: [])
+    }
+
+    private func rows(_ count: Int) -> [DiffRow] {
+        (0..<count).map { line($0, long: $0 == 0) }
+    }
+
+    private func diff(_ rows: [DiffRow], _ cards: [DiffCard], height: CGFloat = 40) -> DiffTableView {
+        DiffTableView(
+            rows: rows, revision: Self.revision, cards: cards,
+            cardView: { id in AnyView(Text(id).frame(height: height)) })
+    }
+
+    private static let revision = UUID()
+
+    private func show(_ view: DiffTableView) -> (NSHostingView<DiffTableView>, NSScrollView, NSTableView) {
+        let host = NSHostingView(rootView: view)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 500, height: 200), styleMask: [.titled, .resizable],
+            backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        self.window = window
+        settle(host)
+        let scroll = find(NSScrollView.self, in: host)!
+        return (host, scroll, scroll.documentView as! NSTableView)
+    }
+
+    private func settle(_ view: NSView) {
+        for _ in 0..<5 {
+            view.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+    }
+
+    private func find<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
+        if let found = view as? T { return found }
+        return view.subviews.lazy.compactMap { self.find(type, in: $0) }.first
+    }
+
+    func testCardsComeAfterTheirRowsAndTheTopOnesFirst() {
+        let items = DiffTableView.items(rows: 3, cards: [
+            DiffCard(id: "top", afterRow: -1, revision: 0), DiffCard(id: "a", afterRow: 1, revision: 0),
+            DiffCard(id: "b", afterRow: 1, revision: 0), DiffCard(id: "end", afterRow: 2, revision: 0),
+        ])
+
+        XCTAssertEqual(items, [
+            .card("top"), .line(0), .line(1), .card("a"), .card("b"), .line(2), .card("end"),
+        ])
+    }
+
+    func testACardPastTheLastRowIsStillShown() {
+        let items = DiffTableView.items(rows: 1, cards: [DiffCard(id: "far", afterRow: 9, revision: 0)])
+
+        XCTAssertEqual(items, [.line(0), .card("far")])
+    }
+
+    func testADiffWithoutCardsIsOnlyItsLines() {
+        let (_, _, table) = show(DiffTableView(rows: rows(5)))
+
+        XCTAssertEqual(table.numberOfRows, 5)
+        XCTAssertEqual((0..<5).map { table.rect(ofRow: $0).height }, Array(repeating: 20, count: 5))
+    }
+
+    func testACardTakesTheHeightOfItsViewAndFollowsItsRevision() {
+        let lines = rows(3)
+        let (host, _, table) = show(diff(lines, [DiffCard(id: "c", afterRow: 0, revision: 1)]))
+        XCTAssertEqual(table.numberOfRows, 4)
+        XCTAssertEqual(table.rect(ofRow: 1).height, 40, accuracy: 1)
+        XCTAssertEqual(table.rect(ofRow: 2).height, 20)
+
+        host.rootView = diff(lines, [DiffCard(id: "c", afterRow: 0, revision: 2)], height: 90)
+        settle(host)
+
+        XCTAssertEqual(table.rect(ofRow: 1).height, 90, accuracy: 1)
+    }
+
+    func testACardStaysInViewWhileTheCodeScrollsSideways() throws {
+        let (host, scroll, table) = show(diff(rows(3), [DiffCard(id: "c", afterRow: 0, revision: 1)]))
+        let card = try XCTUnwrap(table.view(atColumn: 0, row: 1, makeIfNecessary: true) as? DiffCardCellView)
+        let visible = scroll.contentView.bounds.width
+        XCTAssertEqual(card.content.frame.width, visible, accuracy: 1)
+
+        scroll.contentView.scroll(to: NSPoint(x: 300, y: 0))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        settle(host)
+
+        let frame = card.content.convert(card.content.bounds, to: scroll.contentView)
+        XCTAssertEqual(frame.minX, scroll.contentView.bounds.minX, accuracy: 1)
+
+        window?.setContentSize(NSSize(width: 350, height: 200))
+        settle(host)
+        XCTAssertEqual(card.content.frame.width, scroll.contentView.bounds.width, accuracy: 1)
+    }
+
+    func testOpeningACardOrAddingOneKeepsTheScrollPosition() {
+        let lines = rows(60)
+        let first = DiffCard(id: "a", afterRow: 2, revision: 1)
+        let (host, scroll, table) = show(diff(lines, [first]))
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 400))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        settle(host)
+        let before = scroll.contentView.bounds.origin.y
+        XCTAssertGreaterThan(before, 0)
+
+        host.rootView = diff(lines, [DiffCard(id: "a", afterRow: 2, revision: 2)], height: 41)
+        settle(host)
+        XCTAssertEqual(scroll.contentView.bounds.origin.y, before, accuracy: 2)
+
+        host.rootView = diff(lines, [first, DiffCard(id: "b", afterRow: 50, revision: 1)])
+        settle(host)
+        XCTAssertEqual(table.numberOfRows, 62)
+        XCTAssertEqual(scroll.contentView.bounds.origin.y, before, accuracy: 2)
+    }
+}

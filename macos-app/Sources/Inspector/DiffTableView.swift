@@ -4,9 +4,34 @@ import SwiftUI
 struct DiffTableView: NSViewRepresentable {
     let rows: [DiffRow]
     var revision: UUID? = nil
+    /// Cards between the lines. Diffs without comments have none.
+    var cards: [DiffCard] = []
+    var cardView: ((String) -> AnyView)? = nil
+
+    /// What one row of the table holds.
+    enum Item: Equatable {
+        case line(Int)
+        case card(String)
+    }
+
+    /// The table's rows: the diff's lines, each followed by its cards. Cards for the top come
+    /// first, and one past the end comes last rather than being lost.
+    static func items(rows: Int, cards: [DiffCard]) -> [Item] {
+        let byRow = Dictionary(grouping: cards) { min(max($0.afterRow, -1), rows - 1) }
+        var items = (byRow[-1] ?? []).map { Item.card($0.id) }
+        items.reserveCapacity(rows + cards.count)
+        for row in 0..<rows {
+            items.append(.line(row))
+            items += (byRow[row] ?? []).map { Item.card($0.id) }
+        }
+        return items
+    }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(rows: rows, revision: revision)
+        let coordinator = Coordinator(rows: rows, revision: revision)
+        coordinator.cardView = cardView
+        coordinator.setCards(cards)
+        return coordinator
     }
 
     func makeNSView(context: Context) -> NSScrollView {
@@ -58,14 +83,20 @@ struct DiffTableView: NSViewRepresentable {
             changed = context.coordinator.rows != rows
         }
 
+        let coordinator = context.coordinator
+        coordinator.cardView = cardView
         if changed {
-            context.coordinator.lastRevision = revision
-            context.coordinator.rows = rows
+            coordinator.lastRevision = revision
+            coordinator.rows = rows
+            coordinator.setCards(cards)
         }
-        context.coordinator.updateColumnWidth(scrollView: scrollView, table: table)
+        coordinator.updateColumnWidth(scrollView: scrollView, table: table)
 
-        guard changed else { return }
-        table.reloadData()
+        if changed {
+            table.reloadData()
+        } else if coordinator.cards != cards {
+            coordinator.updateCards(cards, scrollView: scrollView, table: table)
+        }
     }
 
     final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
@@ -80,6 +111,49 @@ struct DiffTableView: NSViewRepresentable {
         private var gutterOffset: CGFloat = 0
         private var visibleWidth: CGFloat = 0
         private static let cellIdentifier = NSUserInterfaceItemIdentifier("DiffRowCell")
+
+        private(set) var cards: [DiffCard] = []
+        var cardView: ((String) -> AnyView)?
+        /// Empty without cards, when each table row is the diff row of the same number.
+        private var items: [DiffTableView.Item] = []
+        private var heights: [String: (revision: Int, width: CGFloat, height: CGFloat)] = [:]
+
+        private var cardWidth: CGFloat { visibleWidth > 0 ? visibleWidth : 400 }
+
+        private func item(_ row: Int) -> DiffTableView.Item {
+            items.isEmpty ? .line(row) : items[row]
+        }
+
+        func setCards(_ cards: [DiffCard]) {
+            self.cards = cards
+            items = cards.isEmpty ? [] : DiffTableView.items(rows: rows.count, cards: cards)
+        }
+
+        /// Redraws what changed among the cards, leaving the diff where it is scrolled.
+        func updateCards(_ next: [DiffCard], scrollView: NSScrollView, table: NSTableView) {
+            let before = Dictionary(cards.map { ($0.id, $0.revision) }, uniquingKeysWith: { first, _ in first })
+            let samePlaces = cards.map(\.id) == next.map(\.id) && cards.map(\.afterRow) == next.map(\.afterRow)
+            setCards(next)
+            guard samePlaces else {
+                let origin = scrollView.contentView.bounds.origin
+                table.reloadData()
+                table.layoutSubtreeIfNeeded()
+                scrollView.contentView.scroll(to: origin)
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+                return
+            }
+            let changed = Set(next.filter { before[$0.id] != $0.revision }.map(\.id))
+            let rowsToDraw = cardRows(in: changed)
+            table.noteHeightOfRows(withIndexesChanged: rowsToDraw)
+            table.reloadData(forRowIndexes: rowsToDraw, columnIndexes: IndexSet(integer: 0))
+        }
+
+        private func cardRows(in ids: Set<String>? = nil) -> IndexSet {
+            IndexSet(items.indices.filter { index in
+                guard case let .card(id) = items[index] else { return false }
+                return ids?.contains(id) ?? true
+            })
+        }
 
         init(rows: [DiffRow], revision: UUID? = nil) {
             self.lastRevision = revision
@@ -114,7 +188,9 @@ struct DiffTableView: NSViewRepresentable {
                 guard abs(x - self.gutterOffset) > 0.01 else { return }
                 self.gutterOffset = x
                 table.enumerateAvailableRowViews { rowView, _ in
-                    (rowView.view(atColumn: 0) as? DiffRowCellView)?.gutterOffset = x
+                    let view = rowView.view(atColumn: 0)
+                    (view as? DiffRowCellView)?.gutterOffset = x
+                    (view as? DiffCardCellView)?.offset = x
                 }
             }
         }
@@ -140,34 +216,68 @@ struct DiffTableView: NSViewRepresentable {
             guard abs(visibleWidth - self.visibleWidth) > 0.5 else { return }
             self.visibleWidth = visibleWidth
             table.enumerateAvailableRowViews { rowView, _ in
-                (rowView.view(atColumn: 0) as? DiffRowCellView)?.visibleWidth = visibleWidth
+                let view = rowView.view(atColumn: 0)
+                (view as? DiffRowCellView)?.visibleWidth = visibleWidth
+                (view as? DiffCardCellView)?.cardWidth = visibleWidth
             }
+            // Cards wrap to the width, so their heights change with it.
+            if !cards.isEmpty { table.noteHeightOfRows(withIndexesChanged: cardRows()) }
         }
 
         func numberOfRows(in _: NSTableView) -> Int {
-            rows.count
+            items.isEmpty ? rows.count : items.count
+        }
+
+        private func isHeader(_ row: Int) -> Bool {
+            guard case let .line(index) = item(row) else { return false }
+            return rows[index].kind == "header"
         }
 
         func tableView(_: NSTableView, heightOfRow row: Int) -> CGFloat {
-            rows[row].kind == "header" ? DiffRowCellView.fileHeaderHeight : DiffRowCellView.lineHeight
+            switch item(row) {
+            case let .line(index):
+                return rows[index].kind == "header" ? DiffRowCellView.fileHeaderHeight : DiffRowCellView.lineHeight
+            case let .card(id):
+                return height(of: id)
+            }
+        }
+
+        private func height(of id: String) -> CGFloat {
+            let revision = cards.first { $0.id == id }?.revision ?? 0
+            let width = cardWidth
+            if let known = heights[id], known.revision == revision, abs(known.width - width) < 0.5 {
+                return known.height
+            }
+            guard let view = cardView?(id) else { return DiffRowCellView.lineHeight }
+            let height = MainActor.assumeIsolated { max(1, DiffCardCellView.height(of: view, width: width)) }
+            heights[id] = (revision, width, height)
+            return height
         }
 
         func tableView(_: NSTableView, isGroupRow row: Int) -> Bool {
-            rows[row].kind == "header"
+            isHeader(row)
         }
 
         func tableView(_: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-            rows[row].kind == "header" ? DiffFileHeaderRowView() : nil
+            isHeader(row) ? DiffFileHeaderRowView() : nil
         }
 
         func tableView(_ tableView: NSTableView, viewFor _: NSTableColumn?, row: Int) -> NSView? {
-            let cell = (tableView.makeView(withIdentifier: Self.cellIdentifier, owner: self) as? DiffRowCellView)
-                ?? DiffRowCellView(identifier: Self.cellIdentifier)
-            cell.configure(row: rows[row])
-            cell.gutterOffset = gutterOffset
-            cell.visibleWidth = visibleWidth
-            cell.endsFile = row + 1 < rows.count && rows[row + 1].kind == "header"
-            return cell
+            switch item(row) {
+            case let .card(id):
+                guard let view = cardView?(id) else { return nil }
+                return MainActor.assumeIsolated {
+                    DiffCardCellView(view: view, width: cardWidth, offset: gutterOffset)
+                }
+            case let .line(index):
+                let cell = (tableView.makeView(withIdentifier: Self.cellIdentifier, owner: self) as? DiffRowCellView)
+                    ?? DiffRowCellView(identifier: Self.cellIdentifier)
+                cell.configure(row: rows[index])
+                cell.gutterOffset = gutterOffset
+                cell.visibleWidth = visibleWidth
+                cell.endsFile = row + 1 < numberOfRows(in: tableView) && isHeader(row + 1)
+                return cell
+            }
         }
     }
 }

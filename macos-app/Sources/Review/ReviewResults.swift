@@ -1,5 +1,5 @@
 /// A comment as its card shows it.
-struct ReviewCardModel: Equatable, Identifiable {
+struct ReviewCardModel: Hashable, Identifiable {
     let id: String
     /// "line 42", "lines 4–9", or "whole file", with the path for one outside the diff.
     let place: String

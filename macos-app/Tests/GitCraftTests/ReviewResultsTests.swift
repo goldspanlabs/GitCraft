@@ -194,3 +194,40 @@ final class ReviewResultsTests: XCTestCase {
         XCTAssertEqual(summary.counts, "No findings. The reviewer found nothing to raise.")
     }
 }
+
+final class ReviewCardStateTests: XCTestCase {
+    private func card(_ id: String, severity: ReviewSeverity = .high, title: String = "t") -> ReviewCardModel {
+        ReviewCardModel(
+            id: id, place: "line 1", severity: severity, title: title, body: "b", suggestion: nil,
+            isNew: false, resolvedBy: nil, resolvedReason: nil, note: nil)
+    }
+
+    func testACardStartsAsItsKindSaysAndStaysAsThePersonLeftIt() {
+        var state = ReviewCardState()
+        XCTAssertTrue(state.isOpen(card("high")))
+        XCTAssertFalse(state.isOpen(card("low", severity: .low)))
+
+        state.toggle(card("high"))
+        state.toggle(card("low", severity: .low))
+
+        XCTAssertFalse(state.isOpen(card("high", title: "read again")))
+        XCTAssertTrue(state.isOpen(card("low", severity: .low)))
+    }
+
+    /// The table redraws a card, and nothing else, when its revision changes.
+    func testARevisionChangesOnlyWithWhatTheCardShows() {
+        var state = ReviewCardState()
+        let entries = [ReviewCardEntry(afterRow: 2, card: card("a"))]
+        let first = state.diffCards(entries)
+
+        XCTAssertEqual(state.diffCards(entries), first)
+        XCTAssertEqual(first.map(\.afterRow), [2])
+
+        state.toggle(card("a"))
+        XCTAssertNotEqual(state.diffCards(entries)[0].revision, first[0].revision)
+
+        state.toggle(card("a"))
+        let renamed = [ReviewCardEntry(afterRow: 2, card: card("a", title: "other"))]
+        XCTAssertNotEqual(state.diffCards(renamed)[0].revision, first[0].revision)
+    }
+}
