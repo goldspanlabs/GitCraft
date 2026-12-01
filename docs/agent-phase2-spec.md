@@ -579,13 +579,24 @@ Decided 2026-11-30 from a clickable mockup. The principle: **follow GitHub's pul
 - Per file: *Viewed*, keyed by path and a hash of that file's diff.
 - `ReviewSummary`: counts of open and resolved comments. The store needs a search over comment and conversation text.
 
+### The start sheet
+
+Decided 2026-11-30. This replaces section 12 *The start sheet*.
+
+- Two controls: **Base** and **Effort** (Efficiency, Balance, or Intelligence, as in Settings). Effort picks the model, the agent's effort, and the depth (Quick, Standard, or Thorough). It starts at the last effort used for a review.
+- No agent, profile, model, depth, focus, or Context control, no "What will be sent", and no line about the separate copy of the code. Reviews are created with empty Context and every focus toggle off.
+- Settings ▸ Agents has one default agent for commit messages and another for reviews. Both start as Claude Code, and neither changes with what is installed.
+- Lines appear only for something to act on: why the review cannot be created, a large diff (a very large one asks first), and an existing active review of the branch. The agent must be *Ready* or *Using key or endpoint*.
+- The notice about what the agent can read is shown before the first review.
+- Holding Option to skip the sheet moves to P7.
+
 ### Milestone changes
 
 | Milestone | Change |
 |---|---|
 | Before P4 | Extend the model, store, prompt, result schema, parser, and exports built in P1 and P2. Re-check the schema against both agents |
 | P4 | The interface also covers re-reviews, decisions, *Viewed*, counts, and search |
-| P5 | The start sheet shows base, agent, depth, and Context. Model, effort, and focus move under *Options* |
+| P5 | The start sheet shows base and effort only (see *The start sheet* above). Option-click moves to P7 |
 | P8 | The diff table gains rows of varying height for cards. Start with a spike: measuring card height, resizing, horizontal scrolling, and the other callers of the table |
 | P9 | Conversation is per comment only. Re-request review and the review summaries are added |
 
@@ -639,7 +650,7 @@ Small pull requests, each leaving the project building and the tests passing. Ea
 | P2 | Context and focus | `context.rs`, `focus.rs`, `prompt.rs`, `parse.rs`, `markdown.rs`, `anchor.rs`, `rows.rs` (the diff-row-with-path function, kept in `review/` and not in `diff.rs`), and a small refactor of `commit_message.rs` so the same code reads staged changes and a `merge_base..head` range. **Done** (see "Built in P2" below). | Rust tests for each (78 new). fmt, clippy. |
 | P3 | Worktree and run plumbing | `worktree_run.rs`, `RunRequest.work_dir`, the runner change, the task kinds, `tasks/review.rs`, adapter review commands and `supports`. Uses the P0 results. **Done** (see "Built in P3" below). | Rust tests incl. the tamper cases and end-to-end runs with a stand-in agent. |
 | P4 | UDL and bindings | The interface in section 11, as changed by section 12a. `make bindings`. **Done** (see "Built in P4a" and "Built in P4b" below). | `cargo build`, Rust tests, bindings generated. `make test-swift` on a Mac. |
-| P5 | Entry points and sheet | `ReviewStartSheet`, `plan_review` and preview, graph, sidebar, and menu entries, ⇧⌘R, preferences, privacy notice. Creates a review and writes the snapshot, no run yet. | Swift unit tests, manual check on a Mac. |
+| P5 | Entry points and sheet | `ReviewStartSheet`, `plan_review`, graph, sidebar, and menu entries, ⇧⌘R, preferences, privacy notice. Creates a review and writes the snapshot, no run yet. **Done** (see "Built in P5" below). | Swift unit tests, manual check on a Mac. |
 | P6 | Review tab shell | `CommitPaneTab.review`, the tab, switcher, the reviews list, header, empty and error states, close and show, per-repository flag, maximize behaviour (D13). | Swift tests and UI tests. |
 | P7 | Run lifecycle | `RepoTab+Review`, start and poll, activity display, cancel, failed and tampered banners, the post-run call, leftover worktree prompt. | Manual run with a real agent, UI tests with the stand-in. |
 | P8 | Diff and triage | Marker gutter in `DiffTableView`, file list, comment list and cards, accept, dismiss, edit, add, J and K, undo, a regression test for the other diff callers. | Swift tests, UI tests, manual check. |
@@ -825,6 +836,18 @@ Every review call is now declared in `gitcraft_core.udl`, under the names used t
 - A lock probed for a run's owner is released at once, which fixes an intermittent wrong answer left by P4a.
 
 **Left for the screens.** Reading a view reads the whole saved diff and highlights every file. If that is slow on a large review, P6 or P8 should load rows by file.
+
+### Built in P5, and where it differs from the plan
+
+A review can be created from the graph menu, the sidebar's branch menus, and **Repository ▸ Review Branch…** (⇧⌘R). It saves the review and its diff. No agent runs, and nothing in the app shows the saved review until P6.
+
+- The sheet is as section 12a describes it. **Create Review** becomes **Start Review** when P7 runs it.
+- The menu command reviews the selected commit's branch if it has exactly one, else the checked-out branch. The app has no selected branch.
+- With AI features off, the context menus have no Review entry and the menu bar item is disabled.
+- The base last used is remembered for each branch, per repository (its main checkout's folder).
+- An existing review of the branch is noted, with no button to open it until P6.
+- A sign-in state that cannot be told blocks creating a review, unlike commit message generation.
+- The preview call and the Context, focus, and profile fields stay in the core, unused by the app.
 
 ## 15a. Spike results
 
