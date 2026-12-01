@@ -89,7 +89,11 @@ fn pending_runs() -> MutexGuard<'static, PendingRuns> {
 
 /// A running run's record, before the store gives it an id. `commits` are the head, base, and
 /// merge base.
-fn new_run(kind: ReviewRunKind, commits: (&str, &str, &str), owner: String) -> ReviewRun {
+pub(super) fn new_run(
+    kind: ReviewRunKind,
+    commits: (&str, &str, &str),
+    owner: String,
+) -> ReviewRun {
     ReviewRun {
         id: String::new(),
         review_id: String::new(),

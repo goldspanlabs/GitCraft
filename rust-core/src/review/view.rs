@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use super::{
     anchor::place_comments,
+    context::{ReviewPlan, ReviewSizeLevel},
     focus::{focus_map, FocusInput},
     latest_review,
     lifecycle::context_request,
@@ -13,7 +14,7 @@ use super::{
     viewed::file_diff_hash,
     ReviewComment, ReviewCommentStatus, ReviewDetail, ReviewDiffRow,
 };
-use crate::{commit_message::split_sections, GitCraftError, RepoSession};
+use crate::{commit_message::split_sections, git_cli, GitCraftError, RepoSession};
 
 /// Where the branch is now, against the commit that is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +65,20 @@ pub struct ReviewView {
     pub files: Vec<ReviewViewFile>,
     pub comments: Vec<ReviewPlacedComment>,
     pub branch: ReviewBranchState,
+}
+
+/// What the branch has done since it was last reviewed.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ReviewChanges {
+    /// No files when there are no new commits, or they change nothing.
+    Changed {
+        from_oid: String,
+        to_oid: String,
+        files: Vec<ReviewViewFile>,
+    },
+    Unavailable {
+        reason: String,
+    },
 }
 
 /// The files of a saved diff, in reading order, with nothing marked or counted.
@@ -214,6 +229,61 @@ impl RepoSession {
             files,
             comments,
             branch,
+        })
+    }
+
+    /// The diff from the commit last reviewed to the branch as it is now, with the same files
+    /// left out as in a review's diff.
+    pub fn review_changes_since_last(
+        &self,
+        review_id: &str,
+    ) -> Result<ReviewChanges, GitCraftError> {
+        let detail = self.open_review(review_id)?;
+        let unavailable = |reason: &str| {
+            Ok(ReviewChanges::Unavailable {
+                reason: reason.to_owned(),
+            })
+        };
+        let Some(reviewed) = latest_review(&detail.runs) else {
+            return unavailable("There is no finished review yet.");
+        };
+        let from_oid = reviewed.head_oid.clone();
+        let Ok(to_oid) = self.resolve_choice(&context_request(&detail)?.branch) else {
+            return unavailable("The branch no longer exists.");
+        };
+        let present = git_cli::run_status(
+            &self.path,
+            &["cat-file", "-e", &format!("{from_oid}^{{commit}}")],
+        )?;
+        if !present.status.success() {
+            return unavailable("The last reviewed commit is no longer in the repository.");
+        }
+        let ancestor = git_cli::run_status(
+            &self.path,
+            &["merge-base", "--is-ancestor", &from_oid, &to_oid],
+        )?;
+        match ancestor.status.code() {
+            Some(0) => {}
+            Some(1) => return unavailable("The branch was rewritten since the last review."),
+            _ => return Err(GitCraftError::message(ancestor.stderr.trim().to_owned())),
+        }
+        // The same reading of a diff as a review's own, from the old head to the new one.
+        let snapshot = self.review_snapshot(&ReviewPlan {
+            head_oid: to_oid.clone(),
+            base_oid: from_oid.clone(),
+            merge_base_oid: from_oid.clone(),
+            commit_count: 0,
+            files_changed: 0,
+            additions: 0,
+            deletions: 0,
+            patch_bytes: 0,
+            size_level: ReviewSizeLevel::Normal,
+            problem: None,
+        })?;
+        Ok(ReviewChanges::Changed {
+            files: files_of(&snapshot.header, &snapshot.patch)?,
+            from_oid,
+            to_oid,
         })
     }
 }

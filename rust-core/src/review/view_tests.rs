@@ -3,7 +3,13 @@ use std::fs;
 use super::*;
 use crate::{
     agents::RunState,
-    review::{test_support::*, Review, ReviewComment, ReviewCommentOrigin, ReviewViewedFile},
+    review::{
+        lifecycle::new_run,
+        parse::{parse_review_result, ReviewedFiles},
+        test_support::*,
+        Review, ReviewComment, ReviewCommentOrigin, ReviewRunKind, ReviewRunOutcome,
+        ReviewViewedFile,
+    },
 };
 use std::path::Path;
 
@@ -169,4 +175,101 @@ fn a_comment_with_no_place_is_outdated_and_one_off_the_diff_is_not() {
     assert!(of(&old.id).outdated && of(&old.id).row_index.is_none());
     assert!(!of(&off.id).outdated && of(&off.id).row_index.is_none());
     assert_eq!(of(&off.id).line_start, 40);
+}
+
+// ----- changes since the last review -----
+
+fn unavailable(session: &RepoSession, review: &Review) -> String {
+    match session.review_changes_since_last(&review.id).unwrap() {
+        ReviewChanges::Unavailable { reason } => reason,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn changed(session: &RepoSession, review: &Review) -> (String, String, Vec<ReviewViewFile>) {
+    match session.review_changes_since_last(&review.id).unwrap() {
+        ReviewChanges::Changed {
+            from_oid,
+            to_oid,
+            files,
+        } => (from_oid, to_oid, files),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn changes_since_the_last_review_show_only_the_new_commits() {
+    let (repo, session, review) = reviewed_with_comment("b.txt", 1);
+    assert!(
+        changed(&session, &review).2.is_empty(),
+        "no new commits yet"
+    );
+    commit_on_topic(repo.path(), "c.txt", "charlie\n");
+    let (from, to, files) = changed(&session, &review);
+    assert_eq!(from, review.head_oid);
+    assert_eq!(to, git(repo.path(), &["rev-parse", "topic"]));
+    let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["c.txt"]);
+    assert!(files[0].rows.iter().any(|r| r.text == "+charlie"));
+    assert_eq!((files[0].viewed, files[0].total_comments), (false, 0));
+}
+
+#[test]
+fn each_reason_changes_cannot_be_shown() {
+    let (_repo, session, review) = reviewed_fixture();
+    assert_eq!(
+        unavailable(&session, &review),
+        "There is no finished review yet."
+    );
+
+    let (repo, session, review) = reviewed_with_comment("b.txt", 1);
+    git(repo.path(), &["switch", "-q", "topic"]);
+    git(repo.path(), &["commit", "-q", "--amend", "-m", "rewritten"]);
+    git(repo.path(), &["switch", "-q", "main"]);
+    assert_eq!(
+        unavailable(&session, &review),
+        "The branch was rewritten since the last review."
+    );
+    git(repo.path(), &["branch", "-qD", "topic"]);
+    assert_eq!(
+        unavailable(&session, &review),
+        "The branch no longer exists."
+    );
+
+    // A reviewed commit that is not in the repository.
+    let (_repo, session, review) = reviewed_fixture();
+    let store = session.review_store();
+    let mut run = store
+        .record_run(
+            &review.id,
+            new_run(
+                ReviewRunKind::Review,
+                (&"1".repeat(40), &review.base_oid, &review.merge_base_oid),
+                "e".repeat(32),
+            ),
+        )
+        .unwrap();
+    run.state = ReviewRunOutcome::Succeeded;
+    store
+        .apply_review_result(
+            &review.id,
+            run,
+            parse_review_result("{}", &ReviewedFiles::default(), false, &[]),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        unavailable(&session, &review),
+        "The last reviewed commit is no longer in the repository."
+    );
+}
+
+#[test]
+fn a_secret_added_since_is_not_shown() {
+    let (repo, session, review) = reviewed_with_comment("b.txt", 1);
+    commit_on_topic(repo.path(), "id_rsa", "PRIVATE-MATERIAL\n");
+    let (_, _, files) = changed(&session, &review);
+    let key = files.iter().find(|f| f.path == "id_rsa").unwrap();
+    assert!(!key.stored && key.rows.is_empty());
+    assert!(!format!("{files:?}").contains("PRIVATE-MATERIAL"));
 }
