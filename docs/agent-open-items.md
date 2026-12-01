@@ -145,6 +145,5 @@ Accepted so far. Listed so they are not rediscovered as bugs.
 |---|---|
 | P8 | Stacked files, *Viewed*, and the J, K, and R keys. Resolve and unresolve are built. |
 | Later | *Open at location* (needs an open-in-editor setting first), retention (needs archiving back), keeping the worktree while a conversation is open. |
-| P10 | README note, `AGENTS.md` note on review state and worktrees, spec status. |
 | Later | A person's own comments, in the Changes tab. |
 | Release | Merge `feature/agent-review` into `main`. |

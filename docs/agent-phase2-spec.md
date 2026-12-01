@@ -1,6 +1,6 @@
 # Phase 2 implementation spec: single-branch AI review
 
-Status: in progress. P0 (the spike, section 15a) to P4 are done. Nothing in the app calls the review code yet.
+Status: built. P0 (the spike, section 15a) to P10 are done, as the *Built in* sections record. Not yet done: a hand check in the running app, the macOS 15, UI, and Linux runs in CI, and the items in [`agent-open-items.md`](agent-open-items.md).
 
 **Revised 2026-11-30:** section 12a moves the review UI to a GitHub-style flow and adds re-reviews. Where it differs from any other section, section 12a wins.
 
@@ -1040,19 +1040,22 @@ One run each, so these are a first measure, not an average. The findings were no
 
 ## 16. Acceptance criteria for phase 2
 
-- From the graph, the sidebar, and ⇧⌘R, choosing Review opens the sheet. Cancel creates no review and no files.
-- The base is chosen in the start sheet from local branches, remote-tracking branches, and tags. After Start Review neither the branch nor the base can be changed in the app or through the store. Reviewing the same branch against another base is a new review.
-- With a ready agent, Start Review creates a review, opens the Review tab maximized, shows live activity, and ends with comments anchored to lines of the diff. Running it never changes the working files, the checked-out branch, the index, or any ref (checked by tests and by `git status` and the ref list before and after).
-- A run that changes anything in its worktree or the repository is marked `tampered`, stores none of its comments, and tells the user.
-- Cancelling or timing out, closing the tab, or quitting the app leaves no agent process and no review worktree (leftovers after a crash are offered for removal at the next start).
-- Accept, dismiss with a reason, edit, and add-your-own work from the keyboard and the mouse. A dismissed comment's reason reaches the next turn's prompt.
-- A message sent during a run is delivered after it. A follow-up can answer, and can propose a change to a comment that the user accepts or rejects. No chat message changes a comment by itself, and no proposal changes a human comment.
-- Copy as Markdown and Copy as prompt produce the accepted comments with correct `path:line`, and the output survives backticks in the comment text.
-- A review can be closed, the tab hidden, the app restarted, and the review reopened with its comments, conversation, and diff. After the branch is deleted and its commits are unreachable, the review still opens from its snapshot.
-- A diff containing instructions to the agent does not change the agent's tools, the stored run, or the prompt's structure, and secret-looking files are excluded and listed.
-- No credential is written under `.git/gitcraft/` (a test scans the files after a run that used a secret profile).
-- With AI features off, no review entry or tab is shown, and existing reviews are readable.
-- `cargo fmt --check`, `cargo clippy -D warnings`, and `cargo test` pass. The Swift and UI tests pass on macOS, or the pull request says they were not run.
+Written for the GitHub-style flow of section 12a, which replaced the earlier triage criteria. *How checked* says what has been done; "hand" means the running app, which is still to do.
+
+| Criterion | How checked |
+|---|---|
+| From the graph, the sidebar, and the Repository menu, choosing Review opens the start sheet. Cancel creates no review and no files. | Swift tests; hand not done |
+| The base is chosen in the sheet from local branches, remote-tracking branches, and tags. After Start Review neither branch nor base can be changed. Another base is a new review. | Swift and Rust tests |
+| With a ready agent, Start Review creates a review, shows live activity, and ends with comments under lines of the diff. A run never changes the working files, the checked-out branch, the index, or any ref. | Rust and Swift tests with stand-in agents; one real run each of Claude Code and Codex (phase 2 spike and P7) |
+| A run that changes anything in its worktree or the repository is marked tampered, stores none of its comments, and says so. | Rust and Swift tests |
+| Cancelling, a time-out, or quitting leaves no agent process and no review worktree (leftovers after a crash are offered for removal). | Swift tests with stand-ins; quit and reopen by hand not done |
+| Resolve and unresolve, replying (answered by the reviewer, queued while it is busy), accepting or rejecting its proposals, Finish review, Copy as Prompt and Copy as Markdown, standing instructions, and changes since the last review work, with text that survives backticks and headings. | Swift and Rust tests; hand not done |
+| No proposal changes a comment the person wrote, and no reply changes a comment by itself. | Rust and Swift tests |
+| A review survives closing the tab and restarting the app, and opens from its snapshot after the branch is deleted. It is shared by the repository's linked worktrees. | Rust and Swift tests |
+| A diff, reply, instruction, or guidance file that contains instructions to the agent does not change the agent's tools, the stored run, or the prompt's structure. Secret-looking files are excluded and listed. | Rust tests |
+| No credential is written under `.git/gitcraft/`. | Rust test |
+| With AI features off, no review entry is offered, and existing reviews stay readable and can be resolved, finished, and copied. | Swift tests |
+| `cargo fmt --check`, `cargo clippy -D warnings`, and `cargo test` pass. The Swift and UI tests pass on macOS. | Passed locally; CI on the pull request into `main` |
 
 ## 17. Open items specific to phase 2
 
