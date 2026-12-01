@@ -60,6 +60,55 @@ final class AgentSettingsTests: XCTestCase {
         XCTAssertFalse(settings.privacyNoticeAcknowledged)
     }
 
+    func testReviewSettingsDefaultToClaudeAndAreSeparateFromCommitMessages() {
+        var settings = AgentSettings()
+        XCTAssertEqual(settings.reviewAgent, .claudeCode)
+        XCTAssertFalse(settings.reviewPrivacyNoticeAcknowledged)
+
+        settings.commitMessageAdapter = AgentSettings.codexKey
+        XCTAssertEqual(settings.reviewAgent, .claudeCode)
+
+        settings.commitMessageAdapter = AgentSettings.claudeKey
+        settings.reviewAdapter = AgentSettings.codexKey
+        XCTAssertEqual(settings.reviewAgent, .codex)
+        XCTAssertEqual(settings.commitMessageAdapter, AgentSettings.claudeKey)
+    }
+
+    func testReviewEffortFollowsTheAgentUntilOneIsSaved() {
+        var settings = AgentSettings()
+        settings.setChoice(AgentChoice(tier: "intelligence"), for: .claudeCode)
+        XCTAssertEqual(settings.reviewEffort, .intelligence)
+
+        settings.reviewEffort = .efficiency
+
+        XCTAssertEqual(settings.reviewEffort, .efficiency)
+        XCTAssertEqual(settings.choice(for: .claudeCode).modelTier, .intelligence)
+    }
+
+    func testAnOlderSettingsFileLoadsWithReviewDefaults() throws {
+        let data = Data(#"{"version": 1, "enabled": true, "commitMessageAdapter": "codex"}"#.utf8)
+
+        let settings = try JSONDecoder().decode(AgentSettings.self, from: data)
+
+        XCTAssertTrue(settings.enabled)
+        XCTAssertEqual(settings.reviewAgent, .claudeCode)
+        XCTAssertNil(settings.reviewTier)
+        XCTAssertFalse(settings.reviewPrivacyNoticeAcknowledged)
+    }
+
+    func testReviewSettingsSurviveSaving() throws {
+        let url = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        var settings = AgentSettings()
+        settings.reviewAdapter = AgentSettings.codexKey
+        settings.reviewEffort = .intelligence
+        settings.reviewPrivacyNoticeAcknowledged = true
+
+        try AgentSettingsStore(url: url).save(settings)
+
+        XCTAssertEqual(AgentSettingsStore(url: url).load(), settings)
+    }
+
     @MainActor
     func testEnvironmentReadsSecretsFromTheStoreAndKeepsThemApart() throws {
         let url = temporaryURL()

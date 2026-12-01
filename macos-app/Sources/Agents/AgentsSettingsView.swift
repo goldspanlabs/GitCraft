@@ -34,6 +34,7 @@ struct AgentsSettingsView: View {
 
             if model.settings.enabled {
                 commitMessageSection
+                reviewSection
 
                 ForEach(adapters, id: \.self) { adapter in
                     AgentRow(
@@ -115,6 +116,25 @@ struct AgentsSettingsView: View {
         } header: {
             Text("Commit messages")
         }
+    }
+
+    private var reviewSection: some View {
+        Section {
+            Picker("Agent", selection: reviewAdapterBinding) {
+                ForEach(adapters, id: \.self) { adapter in
+                    Text(agentDisplayName(adapter: adapter)).tag(AgentSettings.key(for: adapter))
+                }
+            }
+            .accessibilityIdentifier("review-agent")
+        } header: {
+            Text("Reviews")
+        }
+    }
+
+    private var reviewAdapterBinding: Binding<String> {
+        Binding(
+            get: { model.settings.reviewAdapter },
+            set: { value in model.update { $0.reviewAdapter = value } })
     }
 
     private var commitMessageAgentName: String {
