@@ -107,6 +107,8 @@ struct FileTreeFileLabel<Leading: View>: View {
     let name: String
     let depth: Int
     let isSelected: Bool
+    /// What follows the name at the row's end, such as a file's counts.
+    var trailing: AnyView? = nil
     /// A control ahead of the badge, such as a staging checkbox.
     @ViewBuilder var leading: () -> Leading
 
@@ -121,6 +123,7 @@ struct FileTreeFileLabel<Leading: View>: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
             Spacer()
+            trailing
         }
         .fileTreeRowPadding(depth: depth)
         .background(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)

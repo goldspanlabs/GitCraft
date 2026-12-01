@@ -200,6 +200,26 @@ final class ReviewTabModelTests: XCTestCase {
         XCTAssertNotNil(model.failure)
     }
 
+    func testAHiddenFileIsNotLeftSelected() async throws {
+        try git(["switch", "topic"], in: repo)
+        try "z\n".write(to: repo.appendingPathComponent("z.txt"), atomically: true, encoding: .utf8)
+        try git(["add", "z.txt"], in: repo)
+        try git(["commit", "-m", "z"], in: repo)
+        try git(["switch", "main"], in: repo)
+        let review = try create(topic)
+        let model = tabModel()
+        model.isSelected = true
+        await model.reload()
+        XCTAssertEqual(model.selectedPath, "b.txt")
+
+        _ = try session.addReviewComment(
+            reviewId: review.id,
+            comment: NewReviewComment(path: "z.txt", lineStart: 1, lineEnd: 1, body: "Look"))
+        await model.reload(force: true)
+
+        XCTAssertEqual(model.selectedPath, "z.txt")
+    }
+
     func testNoReviewsMeansNoTab() async {
         let model = tabModel()
         model.isSelected = true

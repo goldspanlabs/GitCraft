@@ -17,6 +17,8 @@ struct ReviewPaneView: View {
     @State private var entries: [ReviewCardEntry] = []
     @State private var outside: [ReviewCardModel] = []
     @State private var cardState = ReviewCardState()
+    /// Folders start open.
+    @State private var collapsedFolderPaths: Set<String> = []
 
     init(tab: RepoTab, agents: AgentModel? = nil) {
         self.tab = tab
@@ -94,6 +96,7 @@ struct ReviewPaneView: View {
         }
         .onChange(of: view, initial: true) { readView() }
         .onChange(of: reviews.selectedPath) { readView() }
+        .onChange(of: reviews.shownID) { collapsedFolderPaths = [] }
         .confirmationDialog(
             ReviewText.deleteTitle(branch: reviews.pendingDelete?.branch ?? ""),
             isPresented: Binding(
@@ -246,13 +249,15 @@ struct ReviewPaneView: View {
     }
 
     private func files(_ view: ReviewView) -> some View {
-        HSplitView {
+        let listed = ReviewFileTree.shown(view.files, hasOutside: !outside.isEmpty)
+        return HSplitView {
             ReviewFileList(
-                files: view.files, outsideCount: outside.count, selection: $reviews.selectedPath)
+                files: listed, outsideCount: outside.count, selection: $reviews.selectedPath,
+                collapsedFolderPaths: $collapsedFolderPaths)
                 .focusable()
                 .focused($fileListFocused)
                 .focusEffectDisabled()
-                .arrowKeySelection { moveSelection(by: $0, in: view.files) }
+                .arrowKeySelection { moveSelection(by: $0, in: listed) }
                 .frame(minWidth: 220, idealWidth: 280, maxWidth: 420)
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("review-files")
@@ -328,13 +333,12 @@ struct ReviewPaneView: View {
     }
 
     private func moveSelection(by delta: Int, in files: [ReviewViewFile]) {
-        let paths = files.map(\.path) + (outside.isEmpty ? [] : [ReviewResults.outsidePath])
-        guard let current = paths.firstIndex(where: { $0 == reviews.selectedPath }) else {
-            reviews.selectedPath = paths.first
-            return
+        if let next = ReviewFileTree.path(
+            movingBy: delta, from: reviews.selectedPath, in: files, hasOutside: !outside.isEmpty,
+            collapsed: collapsedFolderPaths)
+        {
+            reviews.selectedPath = next
         }
-        let next = min(max(current + delta, 0), paths.count - 1)
-        if next != current { reviews.selectedPath = paths[next] }
     }
 
     private func updateKeyboardFocus() {

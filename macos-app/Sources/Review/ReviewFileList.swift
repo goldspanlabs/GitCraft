@@ -1,17 +1,25 @@
 import SwiftUI
 
-/// The files of a review's diff, in the order they are best read.
+/// The files of a review's diff, in the same tree as elsewhere in the bottom pane.
 struct ReviewFileList: View {
     let files: [ReviewViewFile]
     /// Comments whose file is not in the diff, listed under an entry of their own.
     var outsideCount = 0
     @Binding var selection: String?
+    @Binding var collapsedFolderPaths: Set<String>
 
     var body: some View {
-        ScrollViewReader { proxy in
+        let byPath = Dictionary(files.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+        return ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(spacing: 1) {
-                    ForEach(files, id: \.path) { row($0).id($0.path) }
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    FileTreeRows(
+                        changes: ReviewFileTree.changes(files),
+                        collapsedFolderPaths: $collapsedFolderPaths,
+                        folderControl: { _ in EmptyView() }
+                    ) { change, name, depth in
+                        fileRow(change, name: name, depth: depth, file: byPath[change.path])
+                    }
                     if outsideCount > 0 { outsideRow.id(ReviewResults.outsidePath) }
                 }
                 .padding(.vertical, 4)
@@ -22,29 +30,34 @@ struct ReviewFileList: View {
         }
     }
 
-    private func row(_ file: ReviewViewFile) -> some View {
+    private func fileRow(_ change: FileChange, name: String, depth: Int, file: ReviewViewFile?) -> some View {
         Button {
-            selection = file.path
+            selection = change.path
         } label: {
-            HStack(spacing: 8) {
-                MiddleTruncatedText(file.path)
-                    .font(.system(size: 12))
-                Spacer(minLength: 4)
-                if file.openComments > 0 {
-                    commentCount(Int(file.openComments))
-                }
-                Text("+\(file.additions)")
-                    .foregroundStyle(.green)
-                Text("−\(file.deletions)")
-                    .foregroundStyle(.red)
+            FileTreeFileLabel(
+                change: change, name: name, depth: depth, isSelected: selection == change.path,
+                trailing: file.map { AnyView(counts($0)) }
+            ) {
+                EmptyView()
             }
-            .font(.caption.monospacedDigit())
-            .modifier(ListRow(isSelected: selection == file.path))
         }
         .buttonStyle(.plain)
-        .padding(.horizontal, 4)
-        .help(file.path)
-        .accessibilityIdentifier("review-file:\(file.path)")
+        .help(change.path)
+        .accessibilityIdentifier("review-file:\(change.path)")
+    }
+
+    private func counts(_ file: ReviewViewFile) -> some View {
+        HStack(spacing: 8) {
+            if file.openComments > 0 {
+                commentCount(Int(file.openComments))
+            }
+            Text("+\(file.additions)")
+                .foregroundStyle(.green)
+            Text("−\(file.deletions)")
+                .foregroundStyle(.red)
+        }
+        .font(.caption.monospacedDigit())
+        .fixedSize()
     }
 
     private var outsideRow: some View {
@@ -57,11 +70,16 @@ struct ReviewFileList: View {
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 4)
                 commentCount(outsideCount)
+                    .font(.caption.monospacedDigit())
             }
-            .modifier(ListRow(isSelected: selection == ReviewResults.outsidePath))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(selection == ReviewResults.outsidePath ? Color.accentColor.opacity(0.18) : Color.clear)
+            .cornerRadius(4)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .padding(.horizontal, 4)
+        .padding(.horizontal, 10)
         .help("Comments on files that are not in this diff")
         .accessibilityIdentifier("review-file-outside")
     }
@@ -70,20 +88,5 @@ struct ReviewFileList: View {
         Label("\(count)", systemImage: "bubble.left")
             .foregroundStyle(.secondary)
             .accessibilityLabel("\(count) comment\(count == 1 ? "" : "s")")
-    }
-}
-
-/// A row of the file list, with the highlight of the chosen one.
-private struct ListRow: ViewModifier {
-    let isSelected: Bool
-
-    func body(content: Content) -> some View {
-        content
-            .padding(.horizontal, 6)
-            .padding(.vertical, 4)
-            .background(
-                RoundedRectangle(cornerRadius: 5)
-                    .fill(isSelected ? Color.accentColor.opacity(0.18) : Color.clear))
-            .contentShape(Rectangle())
     }
 }
