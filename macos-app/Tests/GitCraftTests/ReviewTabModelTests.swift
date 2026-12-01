@@ -168,6 +168,23 @@ final class ReviewTabModelTests: XCTestCase {
         XCTAssertNil(model.failure)
     }
 
+    func testTheQuestionToDeleteKeepsNamingTheReviewItWasAskedAbout() async throws {
+        let first = try create(topic)
+        let second = try create(other)
+        let model = tabModel()
+        await model.reload()
+
+        model.askToDelete()
+        XCTAssertEqual(model.pendingDelete?.id, second.id)
+        // Deleted elsewhere while the question is open, so another review now shows.
+        try session.deleteReview(reviewId: second.id)
+        await model.reload()
+
+        XCTAssertEqual(model.shownID, first.id)
+        XCTAssertEqual(model.pendingDelete?.id, second.id)
+        XCTAssertEqual(model.pendingDelete?.branch, "other")
+    }
+
     func testADeleteThatFailsSaysWhy() async throws {
         try create(topic)
         let model = tabModel()

@@ -26,6 +26,12 @@ extension RepoTab {
         await reviewTab.show(id)
     }
 
+    /// Whether the bottom pane can be collapsed or maximized: where it has a tab bar to restore
+    /// it from, which is a selected commit's, or any view once there is a review.
+    var canResizeBottomPanel: Bool {
+        selectedCommit != nil || hasReviews
+    }
+
     /// The sidebar's entry for `branch`. Nil with AI features off.
     func reviewMenuItem(_ branch: BranchInfo, agents: AgentModel? = nil) -> MenuEntry? {
         ReviewTargets.menuEntry(

@@ -6,7 +6,6 @@ struct ReviewPaneView: View {
     @AppStorage(BottomPanelDefaults.maximizedKey) private var isMaximized = false
     @AppStorage(BottomPanelDefaults.collapsedKey) private var isCollapsed = false
     @FocusState private var fileListFocused: Bool
-    @State private var isConfirmingDelete = false
     /// The selected file's rows, made once for each change of file or diff.
     @State private var rows: [DiffRow] = []
     @State private var revision = UUID()
@@ -49,11 +48,14 @@ struct ReviewPaneView: View {
             revision = UUID()
         }
         .confirmationDialog(
-            ReviewText.deleteTitle(branch: reviews.shown?.branch ?? ""),
-            isPresented: $isConfirmingDelete, presenting: reviews.shownID
-        ) { id in
+            ReviewText.deleteTitle(branch: reviews.pendingDelete?.branch ?? ""),
+            isPresented: Binding(
+                get: { reviews.pendingDelete != nil },
+                set: { if !$0 { reviews.cancelDelete() } }),
+            presenting: reviews.pendingDelete
+        ) { asked in
             Button("Delete Review", role: .destructive) {
-                Task { await reviews.delete(id) }
+                Task { await reviews.delete(asked.id) }
             }
             Button("Cancel", role: .cancel) {}
         } message: { _ in
@@ -88,7 +90,7 @@ struct ReviewPaneView: View {
             }
             Spacer()
             Menu {
-                Button("Delete Review…", role: .destructive) { isConfirmingDelete = true }
+                Button("Delete Review…", role: .destructive) { reviews.askToDelete() }
             } label: {
                 Image(systemName: "ellipsis.circle")
             }

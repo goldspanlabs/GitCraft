@@ -52,6 +52,17 @@ final class BottomPaneTests: XCTestCase {
         XCTAssertEqual(BottomPaneTab.tabs(singleCommit: false, hasReviews: true), [.changes, .review])
     }
 
+    func testTheViewMenuCanResizeAnyPaneThatHasATabBar() async throws {
+        tab.selectCommitFromTable(nil)
+        XCTAssertTrue(tab.canResizeBottomPanel, "Working Changes, with a review")
+
+        await tab.reviewTab.delete(try XCTUnwrap(tab.reviewTab.shownID))
+
+        XCTAssertFalse(tab.canResizeBottomPanel, "Working Changes, with none")
+        tab.selectCommitFromTable(tab.commits[0])
+        XCTAssertTrue(tab.canResizeBottomPanel, "a commit")
+    }
+
     func testChoosingInTheGraphLeavesTheReviewPane() async throws {
         let rows = tab.commits
         tab.reviewTab.isSelected = true

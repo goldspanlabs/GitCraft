@@ -24,6 +24,8 @@ final class ReviewTabModel: ObservableObject {
     @Published private(set) var content = Content.none
     /// Why the last delete was refused.
     @Published private(set) var failure: String?
+    /// The review the delete question is about. It stays that one whatever shows meanwhile.
+    @Published private(set) var pendingDelete: ReviewSummary?
     @Published var selectedPath: String?
     /// Whether the bottom pane shows the review. Diffs are only read while it does.
     @Published var isSelected = false
@@ -148,6 +150,14 @@ final class ReviewTabModel: ObservableObject {
         return listed.first {
             $0.problem == nil && $0.branch == branch.name && $0.branchKind == kind
         }?.id
+    }
+
+    func askToDelete() {
+        pendingDelete = shown
+    }
+
+    func cancelDelete() {
+        pendingDelete = nil
     }
 
     func delete(_ id: String) async {
