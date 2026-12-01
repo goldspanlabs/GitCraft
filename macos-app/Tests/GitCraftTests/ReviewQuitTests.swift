@@ -196,4 +196,37 @@ final class ReviewQuitTests: XCTestCase {
         XCTAssertEqual(try replyRuns(key), 2)
         XCTAssertEqual(terminated, 0)
     }
+
+    private func quit(_ answer: ReviewQuit.Answer, windows: Bool) -> ReviewQuit {
+        ReviewQuit(
+            runner: runner,
+            hasWindows: { windows },
+            ask: { _ in answer },
+            isSystemShuttingDown: { false },
+            hide: { [unowned self] in hidden += 1 },
+            terminate: { [unowned self] in terminated += 1 })
+    }
+
+    /// The last window can be closed while a review runs. Coming back to the hidden app then
+    /// has no window to show, so one must be opened.
+    func testHidingWithNoWindowIsRememberedUntilThePersonReturns() async throws {
+        _ = try await queuedBehindARun()
+        let quit = quit(.finishInBackground, windows: false)
+        XCTAssertFalse(quit.hidWithoutWindows)
+
+        XCTAssertEqual(quit.reply(), .terminateCancel)
+        XCTAssertTrue(quit.hidWithoutWindows)
+
+        XCTAssertTrue(quit.personReturned())
+        XCTAssertFalse(quit.hidWithoutWindows)
+    }
+
+    func testHidingWithAWindowLeavesItToBeRestored() async throws {
+        _ = try await queuedBehindARun()
+        let quit = quit(.finishInBackground, windows: true)
+
+        XCTAssertEqual(quit.reply(), .terminateCancel)
+
+        XCTAssertFalse(quit.hidWithoutWindows)
+    }
 }

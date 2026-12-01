@@ -49,8 +49,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        let hidWithoutWindows = reviewQuit.hidWithoutWindows
         let wasHidden = reviewQuit.personReturned()
-        if !flag, !wasHidden { WorkspaceState.shared.openWelcome() }
+        // A hidden app brings its windows back, unless it had none when it hid.
+        if !flag, !wasHidden || hidWithoutWindows { WorkspaceState.shared.openWelcome() }
         return true
     }
 

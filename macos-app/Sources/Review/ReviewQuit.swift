@@ -12,6 +12,8 @@ final class ReviewQuit {
     private let runner: ReviewRunner
     /// How many reviews are under way.
     private let reviews: () -> Int
+    /// Whether a window is showing, asked before the app hides itself.
+    private let hasWindows: () -> Bool
     private let ask: (_ reviews: Int) -> Answer
     private let isSystemShuttingDown: () -> Bool
     private let hide: () -> Void
@@ -19,13 +21,21 @@ final class ReviewQuit {
     /// Set while the app only waits for its reviews to end before it quits.
     private var waiting: AnyCancellable?
 
+    /// The app hid itself with no window to come back to, so the person returning needs one.
+    private(set) var hidWithoutWindows = false
+
     init(
-        runner: ReviewRunner, reviews: (() -> Int)? = nil, ask: @escaping (Int) -> Answer,
+        runner: ReviewRunner, reviews: (() -> Int)? = nil,
+        hasWindows: @escaping () -> Bool = {
+            NSApplication.shared.windows.contains { $0.isVisible && $0.canBecomeMain }
+        },
+        ask: @escaping (Int) -> Answer,
         isSystemShuttingDown: @escaping () -> Bool, hide: @escaping () -> Void,
         terminate: @escaping () -> Void
     ) {
         self.runner = runner
         self.reviews = reviews ?? { runner.runCount }
+        self.hasWindows = hasWindows
         self.ask = ask
         self.isSystemShuttingDown = isSystemShuttingDown
         self.hide = hide
@@ -48,6 +58,7 @@ final class ReviewQuit {
             guard reviews() > 0 else { return .terminateNow }
             // What waits for a run would start new ones in a hidden app.
             runner.stopQueueing()
+            hidWithoutWindows = !hasWindows()
             waiting = runner.ended
                 // In a later step, once the run that ended is fully cleared away.
                 .receive(on: DispatchQueue.main)
@@ -64,6 +75,7 @@ final class ReviewQuit {
         defer {
             if waiting != nil { runner.resumeQueueing() }
             waiting = nil
+            hidWithoutWindows = false
         }
         return waiting != nil
     }

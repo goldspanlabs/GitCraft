@@ -74,7 +74,8 @@ struct ReviewInstructionsSheet: View {
     private func add() {
         let text = draft
         Task {
-            if await onAdd(text) { draft = "" }
+            // What was typed meanwhile is the next instruction, and stays.
+            if await onAdd(text), draft == text { draft = "" }
         }
     }
 }

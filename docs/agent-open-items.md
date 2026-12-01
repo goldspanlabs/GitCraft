@@ -65,7 +65,6 @@ Everything the agent pull requests and specs left open, kept in one place so it 
 | U38 | The pane's Finish sheet flag and the model's `isFinishing` share a name; the decision picker has no spoken label; a long summary shows cut to three lines on the decision line. | P9c | no |
 | U39 | Only the first 8 KiB of instructions are sent, oldest first, and one over that drops the rest; the sheet lists them all as in force and does not say so. | P9d | no |
 | U40 | A failure to save an instruction is lost if the sheet closes meanwhile (another review shows). | P9d | no |
-| U41 | What is typed while an instruction is being added is erased when that add succeeds. | P9d | no |
 | U42 | The changes since the last review show no comments. A comment on a line changed since could be shown on it. | P9e | no |
 | U43 | The header now holds up to six buttons (see U33). | P9e | no |
 | U44 | Header counts and status chip still describe the whole review while the changes are shown. | P9e | no |
