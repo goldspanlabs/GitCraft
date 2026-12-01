@@ -18,6 +18,8 @@ struct SettingsView: View {
                 .tabItem { Label("General", systemImage: "gearshape") }
             GitSettingsView()
                 .tabItem { Label("Git", systemImage: "arrow.triangle.branch") }
+            GitHubSettingsView()
+                .tabItem { Label("GitHub", systemImage: "person.crop.circle") }
         }
         .preferredColorScheme((AppearancePreference(rawValue: appearanceRaw) ?? .system).colorScheme)
     }
