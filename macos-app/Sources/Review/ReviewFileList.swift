@@ -5,6 +5,8 @@ struct ReviewFileList: View {
     let files: [ReviewViewFile]
     /// Comments whose file is not in the diff, listed under an entry of their own.
     var outsideCount = 0
+    /// How many of those are unresolved.
+    var outsideOpen = 0
     @Binding var selection: String?
     @Binding var collapsedFolderPaths: Set<String>
     /// A file was clicked, even if it was the chosen one already.
@@ -72,8 +74,10 @@ struct ReviewFileList: View {
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 4)
-                commentCount(outsideCount)
-                    .font(.caption.monospacedDigit())
+                if outsideOpen > 0 {
+                    commentCount(outsideOpen)
+                        .font(.caption.monospacedDigit())
+                }
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4)

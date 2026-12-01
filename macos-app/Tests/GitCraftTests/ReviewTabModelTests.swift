@@ -435,4 +435,215 @@ final class ReviewTabModelTests: XCTestCase {
         await model.reload(force: true)
         XCTAssertEqual(model.selectedPath, "b.txt")
     }
+
+    // MARK: - resolving
+
+    /// A selected tab showing a review of `topic` with one open comment on `b.txt`.
+    private func commented() async throws -> (ReviewTabModel, Review, ReviewComment) {
+        let review = try create(topic)
+        let comment = try session.addReviewComment(
+            reviewId: review.id,
+            comment: NewReviewComment(path: "b.txt", lineStart: 1, lineEnd: 1, body: "Check this"))
+        let model = tabModel()
+        model.isSelected = true
+        await model.reload()
+        return (model, review, comment)
+    }
+
+    private func shownComment(_ model: ReviewTabModel) -> ReviewComment? {
+        guard case let .loaded(view) = model.content else { return nil }
+        return view.detail.comments.first
+    }
+
+    /// Runs `body` while nothing can be written into the review's folder.
+    private func whileUnwritable(_ review: Review, _ body: () async throws -> Void) async throws {
+        let folder = URL(fileURLWithPath: session.commonDir())
+            .appendingPathComponent("gitcraft/reviews/\(review.id)", isDirectory: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+        }
+        try await body()
+    }
+
+    func testResolvingSavesAndShowsAtOnce() async throws {
+        let (model, _, comment) = try await commented()
+
+        let resolved = await model.setStatus(.resolved, of: comment.id)
+
+        XCTAssertTrue(resolved)
+        XCTAssertEqual(shownComment(model)?.status, .resolved)
+        XCTAssertEqual(shownComment(model)?.resolvedBy, .user)
+        guard case let .loaded(view) = model.content else { return XCTFail("not loaded") }
+        let file = view.files.first { $0.path == "b.txt" }
+        XCTAssertEqual(file?.openComments, 0)
+        XCTAssertEqual(file?.totalComments, 1)
+        XCTAssertEqual(model.changing, [])
+
+        let reopened = await model.setStatus(.open, of: comment.id)
+
+        XCTAssertTrue(reopened)
+        XCTAssertEqual(shownComment(model)?.status, .open)
+        guard case let .loaded(again) = model.content else { return XCTFail("not loaded") }
+        XCTAssertEqual(again.files.first { $0.path == "b.txt" }?.openComments, 1)
+    }
+
+    func testAChangeThatCannotBeSavedSaysWhy() async throws {
+        let (model, review, comment) = try await commented()
+
+        try await whileUnwritable(review) {
+            let saved = await model.setStatus(.resolved, of: comment.id)
+
+            XCTAssertFalse(saved)
+            XCTAssertNotNil(model.failure)
+            XCTAssertEqual(shownComment(model)?.status, .open)
+            XCTAssertEqual(model.changing, [])
+        }
+    }
+
+    func testASecondPressWhileSavingDoesNothing() async throws {
+        let (model, _, comment) = try await commented()
+
+        async let first = model.setStatus(.resolved, of: comment.id)
+        async let second = model.setStatus(.resolved, of: comment.id)
+        let results = await [first, second]
+
+        XCTAssertEqual(results.filter { $0 }.count, 1)
+        XCTAssertNil(model.failure)
+        XCTAssertEqual(shownComment(model)?.status, .resolved)
+    }
+
+    func testAFailureDoesNotShowOnAnotherReview() async throws {
+        try create(other)
+        let (model, review, comment) = try await commented()
+        let another = try XCTUnwrap(model.summaries.first { $0.id != review.id })
+        await model.show(review.id)
+
+        try await whileUnwritable(review) {
+            let saving = Task { await model.setStatus(.resolved, of: comment.id) }
+            // Let it start, so that the other review is chosen while it saves.
+            while model.changing.isEmpty { await Task.yield() }
+            await model.show(another.id)
+            let saved = await saving.value
+
+            XCTAssertFalse(saved)
+            XCTAssertNil(model.failure)
+        }
+    }
+
+    // MARK: - copying
+
+    private final class Copied {
+        var texts: [String] = []
+    }
+
+    private func copying(_ copied: Copied, for duration: Duration = .seconds(60)) async throws
+        -> (ReviewTabModel, Review, ReviewComment)
+    {
+        let review = try create(topic)
+        let comment = try session.addReviewComment(
+            reviewId: review.id,
+            comment: NewReviewComment(path: "b.txt", lineStart: 1, lineEnd: 1, body: "Still open"))
+        let model = ReviewTabModel(
+            session: session, defaults: defaults, copy: { copied.texts.append($0) }, copiedFor: duration)
+        await model.reload()
+        return (model, review, comment)
+    }
+
+    func testCopyingGivesTheOpenCommentsOnly() async throws {
+        let copied = Copied()
+        let (model, review, _) = try await copying(copied)
+        let done = try session.addReviewComment(
+            reviewId: review.id,
+            comment: NewReviewComment(path: "b.txt", lineStart: 1, lineEnd: 1, body: "Dealt with"))
+        await model.setStatus(.resolved, of: done.id)
+
+        await model.copyPrompt()
+
+        XCTAssertEqual(copied.texts.count, 1)
+        XCTAssertTrue(copied.texts[0].contains("Still open"))
+        XCTAssertFalse(copied.texts[0].contains("Dealt with"))
+        XCTAssertEqual(model.copiedID, review.id)
+    }
+
+    func testCopiedIsSaidForAWhile() async throws {
+        let (model, _, _) = try await copying(Copied(), for: .milliseconds(20))
+
+        await model.copyPrompt()
+        try await Task.sleep(for: .milliseconds(300))
+
+        XCTAssertNil(model.copiedID)
+    }
+
+    func testACopyThatFailsCopiesNothingAndSaysWhy() async throws {
+        let copied = Copied()
+        let (model, review, _) = try await copying(copied)
+        let comments = URL(fileURLWithPath: session.commonDir())
+            .appendingPathComponent("gitcraft/reviews/\(review.id)/comments.json")
+        await model.copyPrompt()
+        try "not json".write(to: comments, atomically: true, encoding: .utf8)
+
+        await model.copyPrompt()
+
+        XCTAssertEqual(copied.texts.count, 1, "only the copy that worked")
+        XCTAssertNotNil(model.failure)
+        XCTAssertNil(model.copiedID)
+    }
+
+    func testACopyWaitsForAChangeBeingSaved() async throws {
+        let copied = Copied()
+        let (_, _, comment) = try await copying(copied)
+        let gate = LoadGate()
+        let model = ReviewTabModel(
+            session: session, defaults: defaults,
+            saver: { session, review, comment, status in
+                gate.started.signal()
+                gate.release.wait()
+                _ = try session.setReviewCommentStatus(reviewId: review, commentId: comment, status: status)
+            },
+            copy: { copied.texts.append($0) })
+        await model.reload()
+
+        let saving = Task { await model.setStatus(.resolved, of: comment.id) }
+        await Task.detached { gate.started.wait() }.value
+        let copyingNow = Task { await model.copyPrompt() }
+        // Long enough for a copy that does not wait to be done.
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(copied.texts, [])
+        gate.release.signal()
+        _ = await saving.value
+        await copyingNow.value
+
+        XCTAssertEqual(copied.texts.count, 1)
+        XCTAssertFalse(copied.texts.first?.contains("Still open") ?? true)
+    }
+
+    func testAnEarlierCopyDoesNotOverwriteALaterOne() async throws {
+        let first = try create(other)
+        let second = try create(topic)
+        let gate = LoadGate()
+        let copied = Copied()
+        let model = ReviewTabModel(
+            session: session, defaults: defaults,
+            exporter: { _, review in
+                if review == first.id {
+                    gate.started.signal()
+                    gate.release.wait()
+                }
+                return review
+            },
+            copy: { copied.texts.append($0) })
+        await model.reload()
+        await model.show(first.id)
+
+        let earlier = Task { await model.copyPrompt() }
+        await Task.detached { gate.started.wait() }.value
+        await model.show(second.id)
+        await model.copyPrompt()
+        gate.release.signal()
+        await earlier.value
+
+        XCTAssertEqual(copied.texts, [second.id])
+        XCTAssertEqual(model.copiedID, second.id)
+    }
 }

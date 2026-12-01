@@ -614,8 +614,8 @@ Decided 2026-12-01. **Comments come only from the review agent.** The Review tab
 | P5 | The start sheet shows base and effort only (see *The start sheet* above). Option-click moves to P7 |
 | P6 | No reviews list or closing the tab (see *The Review tab* above). The saved files and diff show read-only, and delete moves here from P9 |
 | P7 | Running a review, with its summary, read-only inline cards, and *Re-request review* (see *Who comments* above) |
-| P8 | Resolve and unresolve. Cards are in the diff table since P7. Stacked files, *Viewed*, and keys come later |
-| P9 | Conversation is per comment only. Archive, reopen, and the reviews list are dropped. Copy as prompt includes comment threads (see *Finishing a review*) |
+| P8 | Resolve and unresolve, and *Copy as prompt*. Cards are in the diff table since P7. Stacked files, *Viewed*, and keys come later |
+| P9 | Conversation is per comment only. Archive, reopen, and the reviews list are dropped. Copy as prompt gains comment threads (see *Finishing a review*) |
 
 ### Settled defaults
 
@@ -897,6 +897,17 @@ A review can be started, watched, cancelled, and requested again from the Review
 - Writes under `.git/gitcraft/` no longer refresh the repository. A refresh reads a review again only when it or its branch changed, so a run by another running GitCraft shows when the tab is next selected.
 
 **Real agents.** On macOS, at the Efficiency effort on a small branch: Claude Code 2.1.330 reviewed and re-reviewed (the second counted 1 new and 2 still open), and Codex 0.171.0 reviewed. Nothing was dropped and no worktree was left. Cancel, a failure, a tampered run, and a comment reported fixed were tried only with stand-in agents.
+
+### Built in P8, and where it differs from the plan
+
+A review's comments can be resolved, reopened, and handed to a coding agent.
+
+- An open comment's card has **Resolve conversation**, which saves and collapses it. A resolved one, whoever resolved it, has **Unresolve conversation** once opened. A change that cannot be saved leaves the card as it was, and the tab says why.
+- Both work during a run and with AI features off. The core keeps that run from resolving a reopened comment again, and tells the next one.
+- Resolving does not change the review's status, which follows its runs and, from P9, the finishing decision.
+- The file list counts open comments. A file stays listed after its comments are resolved, and so does *Outside the diff*, without a count.
+- **Copy as Prompt**, brought forward from P9, is in the tab's header once the review has a comment, and is off when none is unresolved. It copies every unresolved comment. Threads are not in it yet, since nothing in the app adds replies.
+- Stacked files, *Viewed*, and keys are still not built.
 
 ## 15a. Spike results
 

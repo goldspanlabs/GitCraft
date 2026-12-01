@@ -17,6 +17,12 @@ struct ReviewCardModel: Hashable, Identifiable {
 
     /// As on GitHub: only a resolved comment is put away.
     var startsCollapsed: Bool { resolvedBy != nil }
+
+    /// What the card's button does to the comment, and what it says.
+    var statusChange: ReviewCommentStatus { resolvedBy == nil ? .resolved : .open }
+    var statusTitle: String {
+        resolvedBy == nil ? "Resolve conversation" : "Unresolve conversation"
+    }
 }
 
 /// What one review of the branch said.
@@ -90,6 +96,11 @@ enum ReviewResults {
                     }
                 return (entry.0, card(entry.1, note: entry.2, in: view, withPath: false), firstRow)
             }
+    }
+
+    /// How many of these comments are still unresolved.
+    static func openCount(_ cards: [ReviewCardModel]) -> Int {
+        cards.filter { $0.resolvedBy == nil }.count
     }
 
     /// The comments whose file is not in the diff.

@@ -15,6 +15,12 @@ final class ReviewTabModel: ObservableObject {
 
     typealias Loader = @Sendable (_ session: RepoSession, _ reviewID: String) throws -> ReviewView
 
+    typealias Saver = @Sendable (
+        _ session: RepoSession, _ reviewID: String, _ commentID: String, _ status: ReviewCommentStatus
+    ) throws -> Void
+
+    typealias Exporter = @Sendable (_ session: RepoSession, _ reviewID: String) throws -> String
+
     /// The review shown last, for each repository.
     static let shownKey = "shownReviews"
 
@@ -22,7 +28,7 @@ final class ReviewTabModel: ObservableObject {
     @Published private(set) var summaries: [ReviewSummary] = []
     @Published private(set) var shownID: String?
     @Published private(set) var content = Content.none
-    /// Why the last delete was refused.
+    /// Why the last change was refused.
     @Published private(set) var failure: String?
     /// The review the delete question is about. It stays that one whatever shows meanwhile.
     @Published private(set) var pendingDelete: ReviewSummary?
@@ -30,6 +36,10 @@ final class ReviewTabModel: ObservableObject {
     @Published private(set) var leftovers: [ReviewLeftoverWorktree] = []
     /// The copies the removal question lists, and the only ones it removes.
     @Published private(set) var leftoversAsked: [ReviewLeftoverWorktree]?
+    /// The comments whose resolution is being saved.
+    @Published private(set) var changing: Set<String> = []
+    /// The review whose prompt was just copied.
+    @Published private(set) var copiedID: String?
     @Published var selectedPath: String?
     /// Whether the bottom pane shows the review. Diffs are only read while it does.
     @Published var isSelected = false
@@ -40,6 +50,15 @@ final class ReviewTabModel: ObservableObject {
     private var session: RepoSession
     private let defaults: UserDefaults
     private let loader: Loader
+    private let saver: Saver
+    private let exporter: Exporter
+    /// The writes under way, by comment, which a copy waits for.
+    private var saves: [String: Task<Void, Error>] = [:]
+    private let copy: @MainActor (String) -> Void
+    private let copiedFor: Duration
+    /// Counts copies, so that an earlier one neither overwrites a later one nor cuts its
+    /// notice short.
+    private var copies = 0
     /// Bumped by every change to what shows, so that a late read of a diff changes nothing.
     private var generation = 0
     /// The reload under way. Requests made meanwhile are answered by one more pass of it.
@@ -57,10 +76,21 @@ final class ReviewTabModel: ObservableObject {
         let branchTip: String?
     }
 
-    init(session: RepoSession, defaults: UserDefaults = .standard, loader: Loader? = nil) {
+    init(
+        session: RepoSession, defaults: UserDefaults = .standard, loader: Loader? = nil,
+        saver: Saver? = nil, exporter: Exporter? = nil,
+        copy: @escaping @MainActor (String) -> Void = { Clipboard.copy($0) },
+        copiedFor: Duration = .seconds(2)
+    ) {
         self.session = session
         self.defaults = defaults
         self.loader = loader ?? { try $0.reviewView(reviewId: $1) }
+        self.saver = saver ?? {
+            _ = try $0.setReviewCommentStatus(reviewId: $1, commentId: $2, status: $3)
+        }
+        self.exporter = exporter ?? { try $0.exportReviewPrompt(reviewId: $1, commentIds: nil) }
+        self.copy = copy
+        self.copiedFor = copiedFor
     }
 
     /// Notes a new request for something to show, and returns its number.
@@ -226,6 +256,58 @@ final class ReviewTabModel: ObservableObject {
         return listed.first {
             $0.problem == nil && $0.branch == branch.name && $0.branchKind == kind
         }?.id
+    }
+
+    /// Resolves or reopens a comment of the shown review. True once that is saved.
+    @discardableResult
+    func setStatus(_ status: ReviewCommentStatus, of commentID: String) async -> Bool {
+        guard let reviewID = shownID, !changing.contains(commentID) else { return false }
+        changing.insert(commentID)
+        defer { changing.remove(commentID) }
+        failure = nil
+        let session = self.session
+        let saver = self.saver
+        var saved = true
+        let save = Task.detached { try saver(session, reviewID, commentID, status) }
+        saves[commentID] = save
+        defer { saves[commentID] = nil }
+        do {
+            try await save.value
+        } catch {
+            saved = false
+            if shownID == reviewID { failure = error.displayMessage }
+        }
+        await reload(force: true)
+        return saved
+    }
+
+    /// Puts the shown review's unresolved comments on the clipboard, as a prompt for a coding
+    /// agent.
+    func copyPrompt() async {
+        guard let reviewID = shownID else { return }
+        failure = nil
+        copiedID = nil
+        // Numbered before anything is awaited: the latest press wins.
+        copies += 1
+        let this = copies
+        // A comment just resolved must not go out as unresolved.
+        for save in Array(saves.values) { _ = await save.result }
+        let session = self.session
+        let exporter = self.exporter
+        do {
+            let prompt = try await Task.detached { try exporter(session, reviewID) }.value
+            guard copies == this else { return }
+            copy(prompt)
+        } catch {
+            if copies == this, shownID == reviewID { failure = error.displayMessage }
+            return
+        }
+        copiedID = reviewID
+        let wait = copiedFor
+        Task {
+            try? await Task.sleep(for: wait)
+            if copies == this { copiedID = nil }
+        }
     }
 
     func askToDelete() {

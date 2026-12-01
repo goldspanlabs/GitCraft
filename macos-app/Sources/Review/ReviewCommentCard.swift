@@ -50,12 +50,18 @@ struct ReviewCardState: Equatable {
         chosen[card.id] = !isOpen(card)
     }
 
+    /// Forgets what was chosen for a card, so that it shows as its status says.
+    mutating func reset(_ id: String) {
+        chosen[id] = nil
+    }
+
     /// The diff table's cards. A card's revision changes with anything that it shows.
-    func diffCards(_ entries: [ReviewCardEntry]) -> [DiffCard] {
+    func diffCards(_ entries: [ReviewCardEntry], saving: Set<String> = []) -> [DiffCard] {
         entries.map { entry in
             var hasher = Hasher()
             hasher.combine(entry.card)
             hasher.combine(isOpen(entry.card))
+            hasher.combine(saving.contains(entry.card.id))
             return DiffCard(id: entry.card.id, afterRow: entry.afterRow, revision: hasher.finalize())
         }
     }
@@ -65,12 +71,18 @@ struct ReviewCardState: Equatable {
 struct ReviewCommentCard: View {
     let card: ReviewCardModel
     let isOpen: Bool
+    /// A change to its resolution is being saved.
+    let isSaving: Bool
     let onToggle: () -> Void
+    let onSetStatus: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             heading
-            if isOpen { details }
+            if isOpen {
+                details
+                statusButton
+            }
         }
         .padding(10)
         .frame(maxWidth: 820, alignment: .leading)
@@ -135,6 +147,16 @@ struct ReviewCommentCard: View {
         .textSelection(.enabled)
         .fixedSize(horizontal: false, vertical: true)
         .padding(.leading, 16)
+    }
+
+    private var statusButton: some View {
+        HStack {
+            Spacer(minLength: 0)
+            Button(card.statusTitle, action: onSetStatus)
+                .controlSize(.small)
+                .disabled(isSaving)
+                .accessibilityIdentifier("review-resolve:\(card.id)")
+        }
     }
 
     private func pill(_ text: String, colour: Color) -> some View {
