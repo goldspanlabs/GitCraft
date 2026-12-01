@@ -177,6 +177,11 @@ fn first_chars(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
+/// The start of an answer that could not be read, made safe to keep and show.
+pub(super) fn raw_excerpt(text: &str) -> String {
+    first_chars(&clean(text), MAX_RAW_CHARS)
+}
+
 /// The JSON object in an agent's answer. Agents that cannot be held to a schema may wrap it in a
 /// code fence or add a sentence around it, so the outermost braces are tried as a second
 /// attempt.
@@ -469,7 +474,7 @@ pub fn parse_review_result(
             findings: Vec::new(),
             dropped_items: 0,
             dropped_for_cap: 0,
-            unparsed_text: Some(first_chars(&clean(text), MAX_RAW_CHARS)),
+            unparsed_text: Some(raw_excerpt(text)),
         };
     };
     let mut dropped_items = 0u32;

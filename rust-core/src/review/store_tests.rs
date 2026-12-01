@@ -2152,3 +2152,28 @@ fn a_saved_result_is_recovered_not_failed() {
         RunOutcome::Succeeded
     );
 }
+
+#[test]
+fn an_abandoned_follow_up_is_not_failed_while_its_thread_cannot_be_read() {
+    let (dir, store) = store();
+    let review = make(&store);
+    store
+        .record_run(
+            &review.id,
+            run(RunKind::FollowUp, RunOutcome::Running, HEAD),
+        )
+        .unwrap();
+    // A folder where the file should be: reading it fails, though nothing is damaged.
+    let path = review_dir(&dir, &review.id).join("conversation.jsonl");
+    fs::create_dir(&path).unwrap();
+    assert!(store.fail_abandoned_runs(&review.id, &|_| false).is_err());
+    fs::remove_dir(&path).unwrap();
+    assert_eq!(
+        store.read_review(&review.id).unwrap().runs[0].state,
+        RunOutcome::Running
+    );
+    assert_eq!(
+        store.fail_abandoned_runs(&review.id, &|_| false).unwrap(),
+        1
+    );
+}

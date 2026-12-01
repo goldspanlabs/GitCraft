@@ -10,7 +10,7 @@ use std::{
 use super::{
     context::{ContextRequest, PlanProblem, RefChoice, RefKind, ReviewPlan},
     latest_review, owner,
-    parse::{parse_follow_up_result, parse_review_result, ReviewedFiles},
+    parse::{parse_follow_up_result, parse_review_result, raw_excerpt, ReviewedFiles},
     prompt::{build_follow_up_prompt, build_review_prompt},
     store::now_ms,
     worktree_run::{ReviewWorktree, TamperFailure},
@@ -385,9 +385,7 @@ impl RepoSession {
         let detail = match store.read_review(review_id) {
             Ok(detail) => detail,
             Err(err) => {
-                let deleted = store
-                    .list_reviews()
-                    .is_ok_and(|all| all.iter().all(|r| r.id != review_id));
+                let deleted = was_deleted(&store, review_id);
                 if let Some(pending) = pending {
                     if deleted {
                         let _ = self.remove_review_worktree(pending.tree);
@@ -481,8 +479,9 @@ impl RepoSession {
         }
         let unreadable = |text: Option<String>| {
             let error = "The agent's answer could not be read.".to_owned();
+            let raw = text.as_deref().map(raw_excerpt);
             Ok(ReviewRunResult::Failed {
-                run: end(RunOutcome::Failed, Some(error), text)?,
+                run: end(RunOutcome::Failed, Some(error), raw)?,
             })
         };
         let Some(text) = snapshot.result_text else {
@@ -538,10 +537,17 @@ impl RepoSession {
             }
         };
         let result = self.cancel_run(review_id, run_id, pending.is_some());
-        if let (Err(_), Some(pending)) = (&result, pending) {
-            pending_runs().insert(key, pending);
+        match (result, pending) {
+            // Nothing is left to record, and giving the run up is all that was asked.
+            (Err(_), Some(pending)) if was_deleted(&self.review_store(), review_id) => {
+                self.remove_review_worktree(pending.tree)
+            }
+            (Err(err), Some(pending)) => {
+                pending_runs().insert(key, pending);
+                Err(err)
+            }
+            (result, _) => result,
         }
-        result
     }
 
     /// `held` says this process had the run prepared, and now has it to itself.
@@ -611,6 +617,13 @@ impl RepoSession {
         }
         self.leftover_review_worktrees(&live)
     }
+}
+
+/// Whether the review is gone, as opposed to unreadable.
+fn was_deleted(store: &ReviewStore, review_id: &str) -> bool {
+    store
+        .list_reviews()
+        .is_ok_and(|all| all.iter().all(|r| r.id != review_id))
 }
 
 fn work_dir_text(tree: &ReviewWorktree) -> Result<String, GitCraftError> {

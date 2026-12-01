@@ -829,3 +829,30 @@ fn a_finding_on_a_saved_file_left_out_of_the_prompt_is_kept() {
     assert_eq!(comments.len(), 1);
     assert_eq!(comments[0].path, "f6.txt");
 }
+
+#[test]
+fn an_unreadable_reply_is_kept_cleaned_and_cut() {
+    let (_repo, session, review, _comment, message) = with_question();
+    let run = session
+        .prepare_follow_up_run(&review.id, &message, options())
+        .unwrap();
+    // Valid JSON with no answer in it, a control character JSON allows, and far too long.
+    let text = format!("{{\"other\":\"\u{9b}31m{}\"}}", "x".repeat(50_000));
+    let result = finish(&session, &review, &run, done(RunState::Succeeded, &text));
+    let ReviewRunResult::Failed { run: failed } = result else {
+        panic!("{result:?}")
+    };
+    let raw = failed.raw_output.unwrap();
+    assert_eq!(raw.chars().count(), 20_000);
+    assert!(!raw.contains('\u{9b}'));
+    assert!(raw.starts_with("{\"other\""));
+}
+
+#[test]
+fn discarding_a_run_of_a_deleted_review_removes_its_worktree() {
+    let (_repo, session, review, run) = prepared();
+    session.review_store().delete_review(&review.id).unwrap();
+    session.discard_review_run(&review.id, &run.run_id).unwrap();
+    assert!(!work_dir(&run).exists());
+    assert!(!pending_runs().contains_key(&(session.common_dir(), run.run_id.clone())));
+}

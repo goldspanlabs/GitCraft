@@ -970,7 +970,16 @@ impl ReviewStore {
         }
         self.mutate(id, |store, dir, _| {
             let mut runs: Vec<ReviewRun> = store.read_list(dir, "runs.json")?;
-            let conversation = store.read_conversation(dir).unwrap_or_default();
+            // Read only if it decides something. A thread that cannot be read must not be
+            // taken for one with no reply, or a saved reply's run would be failed for good.
+            let follow_up = runs
+                .iter()
+                .any(|r| r.state.is_active() && r.kind == RunKind::FollowUp);
+            let conversation = if follow_up {
+                store.read_conversation(dir)?
+            } else {
+                Conversation::default()
+            };
             let mut failed = 0;
             let mut changed = false;
             for run in runs.iter_mut().filter(|r| r.state.is_active()) {

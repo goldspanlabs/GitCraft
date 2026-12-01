@@ -2,6 +2,8 @@
 //! `docs/agent-phase2-spec.md`, "Snapshots"). It leaves out the same files the agent is not
 //! sent, so a secret is never written under `.git/gitcraft/`.
 
+use std::collections::HashMap;
+
 use super::{
     context::ReviewPlan,
     rows::path_from_diff_line,
@@ -57,26 +59,25 @@ impl RepoSession {
             &mut Vec::new(),
         )?;
 
+        // Indexed by path once, since a diff can have many thousands of files.
         let sections = split_sections(&patch);
-        let kept = |path: &str| {
-            sections.iter().find(|section| {
-                section
-                    .lines()
-                    .next()
-                    .and_then(path_from_diff_line)
-                    .is_some_and(|found| found == path)
+        let kept: HashMap<String, usize> = sections
+            .iter()
+            .filter_map(|section| {
+                let path = section.lines().next().and_then(path_from_diff_line)?;
+                Some((path, section.len()))
             })
-        };
+            .collect();
         let mut files: Vec<SnapshotFile> = changed
             .iter()
             .map(|file| {
-                let section = kept(&file.path);
+                let section = kept.get(&file.path);
                 SnapshotFile {
                     path: file.path.clone(),
                     additions: file.added,
                     deletions: file.deleted,
                     stored: section.is_some(),
-                    patch_bytes: section.map_or(0, |s| s.len() as u64),
+                    patch_bytes: section.map_or(0, |&bytes| bytes as u64),
                 }
             })
             .collect();
