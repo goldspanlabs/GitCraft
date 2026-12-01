@@ -274,6 +274,8 @@ private struct RepoSheets: ViewModifier {
                     RemotesSheet(tab: tab, editing: nil)
                 case let .editRemote(remote):
                     RemotesSheet(tab: tab, editing: remote)
+                case let .startReview(branch):
+                    ReviewStartSheet(tab: tab, branch: branch)
                 }
             }
             .confirmationDialog(
