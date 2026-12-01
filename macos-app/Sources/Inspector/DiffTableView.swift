@@ -7,6 +7,7 @@ struct DiffTableView: NSViewRepresentable {
     /// Cards between the lines. Diffs without comments have none.
     var cards: [DiffCard] = []
     var cardView: ((String) -> AnyView)? = nil
+    var jump: DiffJump? = nil
 
     /// What one row of the table holds.
     enum Item: Equatable {
@@ -78,6 +79,7 @@ struct DiffTableView: NSViewRepresentable {
         context.coordinator.cardView = cardView
         context.coordinator.show(
             rows: rows, revision: revision, cards: cards, scrollView: scrollView, table: table)
+        context.coordinator.go(to: jump, scrollView: scrollView, table: table)
     }
 
     final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
@@ -98,6 +100,39 @@ struct DiffTableView: NSViewRepresentable {
         /// Empty without cards, when each table row is the diff row of the same number.
         private var items: [DiffTableView.Item] = []
         private var heights: [String: (revision: Int, width: CGFloat, height: CGFloat)] = [:]
+
+        /// The token of the last jump taken up, and one still waiting for the table to have a
+        /// size.
+        private var jumped: UUID?
+        private var pendingJump: DiffJump?
+        /// How much of the diff stays in view above a card jumped to.
+        private static let linesAboveJump: CGFloat = 5
+
+        func go(to jump: DiffJump?, scrollView: NSScrollView, table: NSTableView) {
+            guard let jump, jump.token != jumped else { return }
+            jumped = jump.token
+            pendingJump = jump
+            takePendingJump(scrollView: scrollView, table: table)
+        }
+
+        private func takePendingJump(scrollView: NSScrollView, table: NSTableView) {
+            guard pendingJump != nil, scrollView.contentView.bounds.height > 0 else { return }
+            // In a later step, once the table has laid out what it was just given.
+            DispatchQueue.main.async { [weak self, weak scrollView, weak table] in
+                guard let self, let scrollView, let table, let jump = self.pendingJump else { return }
+                self.pendingJump = nil
+                guard let row = self.items.firstIndex(of: .card(jump.cardID)) else { return }
+                // Twice: rows measured on the way there can move the one being sought.
+                for _ in 0..<2 {
+                    table.layoutSubtreeIfNeeded()
+                    let clip = scrollView.contentView
+                    let wanted = table.rect(ofRow: row).minY - Self.linesAboveJump * DiffRowCellView.lineHeight
+                    let lowest = max(0, table.frame.height - clip.bounds.height)
+                    clip.scroll(to: NSPoint(x: clip.bounds.origin.x, y: min(max(0, wanted), lowest)))
+                    scrollView.reflectScrolledClipView(clip)
+                }
+            }
+        }
 
         private var cardWidth: CGFloat { visibleWidth > 0 ? visibleWidth : 400 }
 
@@ -206,6 +241,7 @@ struct DiffTableView: NSViewRepresentable {
             ) { [weak self, weak scrollView, weak table] _ in
                 guard let self, let scrollView, let table else { return }
                 self.updateColumnWidth(scrollView: scrollView, table: table)
+                self.takePendingJump(scrollView: scrollView, table: table)
             }
         }
 

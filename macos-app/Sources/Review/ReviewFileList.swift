@@ -7,6 +7,8 @@ struct ReviewFileList: View {
     var outsideCount = 0
     @Binding var selection: String?
     @Binding var collapsedFolderPaths: Set<String>
+    /// A file was clicked, even if it was the chosen one already.
+    var onClick: (String) -> Void = { _ in }
 
     var body: some View {
         let byPath = Dictionary(files.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
@@ -33,6 +35,7 @@ struct ReviewFileList: View {
     private func fileRow(_ change: FileChange, name: String, depth: Int, file: ReviewViewFile?) -> some View {
         Button {
             selection = change.path
+            onClick(change.path)
         } label: {
             FileTreeFileLabel(
                 change: change, name: name, depth: depth, isSelected: selection == change.path,

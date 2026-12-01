@@ -17,6 +17,8 @@ struct ReviewPaneView: View {
     @State private var entries: [ReviewCardEntry] = []
     @State private var outside: [ReviewCardModel] = []
     @State private var cardState = ReviewCardState()
+    /// Where the diff was last asked to scroll.
+    @State private var jump: DiffJump?
     /// Folders start open.
     @State private var collapsedFolderPaths: Set<String> = []
 
@@ -253,7 +255,12 @@ struct ReviewPaneView: View {
         return HSplitView {
             ReviewFileList(
                 files: listed, outsideCount: outside.count, selection: $reviews.selectedPath,
-                collapsedFolderPaths: $collapsedFolderPaths)
+                collapsedFolderPaths: $collapsedFolderPaths,
+                // A file clicked again goes back to its comment. Another file does so once
+                // its rows are read.
+                onClick: { path in
+                    if path == rowsPath { jumpToComment() }
+                })
                 .focusable()
                 .focused($fileListFocused)
                 .focusEffectDisabled()
@@ -287,7 +294,8 @@ struct ReviewPaneView: View {
                         return AnyView(EmptyView())
                     }
                     return AnyView(commentCard(card))
-                }
+                },
+                jump: jump
             )
         }
     }
@@ -314,7 +322,8 @@ struct ReviewPaneView: View {
     /// when they differ, so that reading the review again leaves the diff where it is.
     private func readView() {
         let next = ReviewText.rows(selectedFile?.rows ?? [])
-        if next != rows || rowsPath != reviews.selectedPath {
+        let isAnotherFile = rowsPath != reviews.selectedPath
+        if next != rows || isAnotherFile {
             rows = next
             rowsPath = reviews.selectedPath
             revision = UUID()
@@ -330,6 +339,12 @@ struct ReviewPaneView: View {
             }
         } ?? []
         outside = ReviewResults.outsideDiff(view)
+        // A diff read again stays where it is scrolled.
+        if isAnotherFile { jumpToComment() }
+    }
+
+    private func jumpToComment() {
+        jump = ReviewCardEntry.jumpTarget(entries).map { DiffJump(cardID: $0, token: UUID()) }
     }
 
     private func moveSelection(by delta: Int, in files: [ReviewViewFile]) {

@@ -10,6 +10,12 @@ struct DiffCard: Equatable {
     let revision: Int
 }
 
+/// A request to scroll the diff to a card. A new token asks again.
+struct DiffJump: Equatable {
+    let cardID: String
+    let token: UUID
+}
+
 /// The table row holding a card. The card is as wide as what is visible and stays there while
 /// the code scrolls sideways.
 final class DiffCardCellView: NSView {

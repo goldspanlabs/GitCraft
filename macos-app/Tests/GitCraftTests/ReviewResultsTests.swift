@@ -214,6 +214,22 @@ final class ReviewCardStateTests: XCTestCase {
         XCTAssertTrue(state.isOpen(card("low", severity: .low)))
     }
 
+    func testChoosingAFileGoesToItsFirstUnresolvedComment() {
+        func entry(_ id: String, resolved: Bool = false) -> ReviewCardEntry {
+            ReviewCardEntry(
+                afterRow: 0,
+                card: ReviewCardModel(
+                    id: id, place: "line 1", severity: .high, title: "t", body: "b", suggestion: nil,
+                    isNew: false, resolvedBy: resolved ? .agent : nil, resolvedReason: nil, note: nil))
+        }
+
+        XCTAssertEqual(
+            ReviewCardEntry.jumpTarget([entry("done", resolved: true), entry("open"), entry("later")]),
+            "open")
+        XCTAssertEqual(ReviewCardEntry.jumpTarget([entry("done", resolved: true)]), "done")
+        XCTAssertNil(ReviewCardEntry.jumpTarget([]))
+    }
+
     /// The table redraws a card, and nothing else, when its revision changes.
     func testARevisionChangesOnlyWithWhatTheCardShows() {
         var state = ReviewCardState()

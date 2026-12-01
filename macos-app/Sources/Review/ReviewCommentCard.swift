@@ -4,6 +4,11 @@ import SwiftUI
 struct ReviewCardEntry: Equatable {
     let afterRow: Int
     let card: ReviewCardModel
+
+    /// The comment a file opens at: the first still unresolved, else the first.
+    static func jumpTarget(_ entries: [ReviewCardEntry]) -> String? {
+        (entries.first { $0.card.resolvedBy == nil } ?? entries.first)?.card.id
+    }
 }
 
 /// Which cards are open: as each starts, until the person says otherwise.

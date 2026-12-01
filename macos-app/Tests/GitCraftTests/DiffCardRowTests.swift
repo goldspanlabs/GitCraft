@@ -131,6 +131,61 @@ final class DiffCardRowTests: XCTestCase {
         XCTAssertEqual(card.content.frame.width, scroll.contentView.bounds.width, accuracy: 1)
     }
 
+    private func jumping(_ rows: [DiffRow], _ cards: [DiffCard], to jump: DiffJump?) -> DiffTableView {
+        var view = diff(rows, cards)
+        view.jump = jump
+        return view
+    }
+
+    /// Whether the card's row is on screen, with some of the lines it is about above it.
+    private func assertShows(
+        row: Int, of table: NSTableView, in scroll: NSScrollView,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        let visible = scroll.contentView.bounds
+        let card = table.rect(ofRow: row)
+        XCTAssertGreaterThanOrEqual(card.minY, visible.minY + 40, file: file, line: line)
+        XCTAssertLessThanOrEqual(card.maxY, visible.maxY, file: file, line: line)
+    }
+
+    func testAJumpBringsItsCardIntoViewOncePerRequest() {
+        let lines = rows(300)
+        let cards = [DiffCard(id: "far", afterRow: 200, revision: 1)]
+        let jump = DiffJump(cardID: "far", token: UUID())
+        let (host, scroll, table) = show(jumping(lines, cards, to: jump))
+        assertShows(row: 201, of: table, in: scroll)
+
+        scroll.contentView.scroll(to: .zero)
+        scroll.reflectScrolledClipView(scroll.contentView)
+        host.rootView = jumping(lines, cards, to: jump)
+        settle(host)
+        XCTAssertEqual(scroll.contentView.bounds.origin.y, 0, accuracy: 1, "left where it was scrolled")
+
+        host.rootView = jumping(lines, cards, to: DiffJump(cardID: "far", token: UUID()))
+        settle(host)
+        assertShows(row: 201, of: table, in: scroll)
+    }
+
+    func testAJumpThatArrivesWithANewDiffGoesToItsCard() {
+        let (host, scroll, table) = show(jumping(rows(3), [], to: nil))
+        var next = jumping(
+            rows(120), [DiffCard(id: "c", afterRow: 90, revision: 1)],
+            to: DiffJump(cardID: "c", token: UUID()))
+        next.revision = UUID()
+
+        host.rootView = next
+        settle(host)
+
+        assertShows(row: 91, of: table, in: scroll)
+    }
+
+    func testACardAtTheTopLeavesTheDiffAtTheTop() {
+        let cards = [DiffCard(id: "top", afterRow: -1, revision: 1)]
+        let (_, scroll, _) = show(jumping(rows(100), cards, to: DiffJump(cardID: "top", token: UUID())))
+
+        XCTAssertEqual(scroll.contentView.bounds.origin.y, 0, accuracy: 1)
+    }
+
     func testOpeningACardOrAddingOneKeepsTheScrollPosition() {
         let lines = rows(60)
         let first = DiffCard(id: "a", afterRow: 2, revision: 1)
