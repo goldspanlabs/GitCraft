@@ -186,6 +186,21 @@ final class DiffCardRowTests: XCTestCase {
         XCTAssertEqual(scroll.contentView.bounds.origin.y, 0, accuracy: 1)
     }
 
+    /// Opening hidden lines replaces the diff's rows. The reader stays where they were.
+    func testADiffWithMoreRowsKeepsTheScrollPosition() {
+        let (host, scroll, _) = show(diff(rows(60), [DiffCard(id: "a", afterRow: 2, revision: 1)]))
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 300))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        settle(host)
+
+        var longer = diff(rows(90), [DiffCard(id: "a", afterRow: 2, revision: 1)])
+        longer.revision = UUID()
+        host.rootView = longer
+        settle(host)
+
+        XCTAssertEqual(scroll.contentView.bounds.origin.y, 300, accuracy: 2)
+    }
+
     func testOpeningACardOrAddingOneKeepsTheScrollPosition() {
         let lines = rows(60)
         let first = DiffCard(id: "a", afterRow: 2, revision: 1)

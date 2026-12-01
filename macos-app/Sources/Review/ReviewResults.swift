@@ -52,7 +52,9 @@ enum ReviewResults {
 
     /// The cards of one file, each with the row of `ReviewText.rows` it goes under, or -1 for
     /// the top of the file. In the order they show.
-    static func cards(in view: ReviewView, path: String) -> [(afterRow: Int, card: ReviewCardModel)] {
+    static func cards(
+        in view: ReviewView, path: String
+    ) -> [(afterRow: Int, card: ReviewCardModel, firstRow: Int?)] {
         guard let file = view.files.first(where: { $0.path == path }) else { return [] }
         // Where each of the file's rows ends up once header lines are left out.
         var shown: [Int: Int] = [:]
@@ -78,7 +80,16 @@ enum ReviewResults {
                 if first.0 != second.0 { return first.0 < second.0 }
                 return ordered(first.1.comment, second.1.comment)
             }
-            .map { ($0.0, card($0.1, note: $0.2, in: view, withPath: false)) }
+            .map { entry in
+                let place = entry.1.place
+                // The first drawn row of the lines the card sits under.
+                let firstRow = entry.0 < 0 ? nil : ReviewText.shownRows(file.rows)
+                    .firstIndex { index in
+                        file.rows[index].newLine.map { (place.lineStart...max(place.lineStart, place.lineEnd)).contains($0) }
+                            ?? false
+                    }
+                return (entry.0, card(entry.1, note: entry.2, in: view, withPath: false), firstRow)
+            }
     }
 
     /// The comments whose file is not in the diff.

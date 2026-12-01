@@ -137,6 +137,14 @@ final class ReviewResultsTests: XCTestCase {
         XCTAssertFalse(card.startsCollapsed)
     }
 
+    func testACardKnowsTheFirstShownRowOfItsLines() {
+        let view = view([comment("c")], [placed("c", row: 4, start: 1, end: 2)])
+        let top = self.view([comment("c")], [placed("c", row: nil, start: 40, end: 40)])
+
+        XCTAssertEqual(ReviewResults.cards(in: view, path: "a.txt").map(\.firstRow), [1])
+        XCTAssertEqual(ReviewResults.cards(in: top, path: "a.txt").map(\.firstRow), [nil])
+    }
+
     func testAWholeFileCommentSaysSo() {
         let view = view([comment("c")], [placed("c", row: 0, start: 0, end: 0)])
 

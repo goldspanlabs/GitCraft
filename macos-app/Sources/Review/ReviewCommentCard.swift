@@ -4,10 +4,37 @@ import SwiftUI
 struct ReviewCardEntry: Equatable {
     let afterRow: Int
     let card: ReviewCardModel
+    /// The first shown row of the lines it is about, when it is under one of them.
+    var firstRow: Int? = nil
 
     /// The comment a file opens at: the first still unresolved, else the first.
     static func jumpTarget(_ entries: [ReviewCardEntry]) -> String? {
         (entries.first { $0.card.resolvedBy == nil } ?? entries.first)?.card.id
+    }
+}
+
+/// Stands for hidden lines of a diff, and opens them.
+struct ReviewGapRow: View {
+    let title: String
+    let onOpen: () -> Void
+    let onShowAll: () -> Void
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Button(action: onOpen) {
+                Label(title, systemImage: "ellipsis")
+            }
+            .accessibilityIdentifier("review-gap")
+            Button("Show full diff", action: onShowAll)
+                .accessibilityIdentifier("review-full-diff")
+            Spacer(minLength: 0)
+        }
+        .buttonStyle(.link)
+        .font(.system(size: 11))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.accentColor.opacity(0.07))
     }
 }
 

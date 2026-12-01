@@ -19,6 +19,10 @@ struct ReviewPaneView: View {
     @State private var cardState = ReviewCardState()
     /// Where the diff was last asked to scroll.
     @State private var jump: DiffJump?
+    /// The part of the file that shows, and what has been opened of the rest.
+    @State private var focus = ReviewDiffFocus(rows: [], entries: [], gaps: [])
+    @State private var revealed = IndexSet()
+    @State private var showsFullDiff = false
     /// Folders start open.
     @State private var collapsedFolderPaths: Set<String> = []
 
@@ -286,11 +290,24 @@ struct ReviewPaneView: View {
                 filePath: reviews.selectedPath,
                 badgeText: String(view.headOid.prefix(7)),
                 badgeColor: .blue,
-                diffRows: rows,
+                diffRows: focus.rows,
                 diffRevision: revision,
                 emptyMessage: ReviewText.emptyDiff(selectedFile),
-                cards: cardState.diffCards(entries),
+                cards: cardState.diffCards(focus.entries)
+                    + focus.gaps.map { DiffCard(id: $0.id, afterRow: $0.afterRow, revision: $0.hidden.count) },
                 cardView: { id in
+                    if let gap = focus.gaps.first(where: { $0.id == id }) {
+                        return AnyView(ReviewGapRow(
+                            title: gap.title,
+                            onOpen: {
+                                revealed.formUnion(gap.opened)
+                                layOut()
+                            },
+                            onShowAll: {
+                                showsFullDiff = true
+                                layOut()
+                            }))
+                    }
                     guard let card = entries.first(where: { $0.card.id == id })?.card else {
                         return AnyView(EmptyView())
                     }
@@ -327,21 +344,33 @@ struct ReviewPaneView: View {
         if next != rows || isAnotherFile {
             rows = next
             rowsPath = reviews.selectedPath
-            revision = UUID()
+            // What was opened belongs to the rows it was opened in.
+            revealed = []
+            showsFullDiff = false
+            focus = ReviewDiffFocus(rows: [], entries: [], gaps: [])
         }
-        guard let view else {
+        if let view {
+            entries = reviews.selectedPath.map { path in
+                ReviewResults.cards(in: view, path: path).map {
+                    ReviewCardEntry(afterRow: $0.afterRow, card: $0.card, firstRow: $0.firstRow)
+                }
+            } ?? []
+            outside = ReviewResults.outsideDiff(view)
+        } else {
             entries = []
             outside = []
-            return
         }
-        entries = reviews.selectedPath.map { path in
-            ReviewResults.cards(in: view, path: path).map {
-                ReviewCardEntry(afterRow: $0.afterRow, card: $0.card)
-            }
-        } ?? []
-        outside = ReviewResults.outsideDiff(view)
+        layOut()
         // A diff read again stays where it is scrolled.
         if isAnotherFile { jumpToComment() }
+    }
+
+    /// Works out what of the file shows. The diff is replaced only when its lines differ.
+    private func layOut() {
+        let next = ReviewDiffFocus.of(
+            rows: rows, entries: entries, revealed: revealed, full: showsFullDiff)
+        if next.rows != focus.rows { revision = UUID() }
+        focus = next
     }
 
     private func jumpToComment() {
