@@ -544,6 +544,7 @@ Decided 2026-11-30 from a clickable mockup. The principle: **follow GitHub's pul
 
 - Every unresolved comment, the agent's or the user's, is **pending** and goes into the copy. Resolved comments are left out.
 - **Finish review** takes an optional summary and one decision: *Comment*, *Approve*, or *Request changes*. It offers Copy as Markdown and Copy as prompt. Nothing is posted anywhere.
+- **Copy as prompt carries each comment's thread** (decided 2026-12-01). Under every unresolved comment come its replies, the user's and the reviewer's, in order and marked with who wrote each, so the agent that addresses it sees what was clarified or changed since the comment was made. Replies are quoted, like the explanation, and where one differs from the comment the later one stands. Resolved comments and their threads are still left out, as is pasted ticket text. This replaces "the conversation is not included" in section 12 *Endings*. The core's export does not do this yet; it is P9.
 - The decision is saved with the review. It replaces the user-set `ready` phase: *Approve* gives `ready`, *Request changes* gives `changes_requested`.
 - **Viewed** collapses a file and counts toward a progress bar. It clears when that file's diff changes.
 - The agent's suggested verdict is stored but not shown, and never sets the decision.
@@ -609,7 +610,7 @@ Decided 2026-12-01. A review works like a pull request. This replaces section 12
 | P5 | The start sheet shows base and effort only (see *The start sheet* above). Option-click moves to P7 |
 | P6 | No reviews list or closing the tab (see *The Review tab* above). The saved files and diff show read-only, and delete moves here from P9 |
 | P8 | The diff table gains rows of varying height for cards. Start with a spike: measuring card height, resizing, horizontal scrolling, and the other callers of the table |
-| P9 | Conversation is per comment only. Re-request review and the review summaries are added. Archive, reopen, and the reviews list are dropped |
+| P9 | Conversation is per comment only. Re-request review and the review summaries are added. Archive, reopen, and the reviews list are dropped. Copy as prompt includes comment threads (see *Finishing a review*) |
 
 ### Settled defaults
 
