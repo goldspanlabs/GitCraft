@@ -1,6 +1,6 @@
 # Phase 2 implementation spec: single-branch AI review
 
-Status: in progress. P0 (the spike, section 15a), P1, P2, and P3 are done. Nothing in the app calls the review code yet.
+Status: in progress. P0 (the spike, section 15a) to P4 are done. Nothing in the app calls the review code yet.
 
 **Revised 2026-11-30:** section 12a moves the review UI to a GitHub-style flow and adds re-reviews. Where it differs from any other section, section 12a wins.
 
@@ -638,7 +638,7 @@ Small pull requests, each leaving the project building and the tests passing. Ea
 | P1 | Model and store | `review/model.rs`, `store.rs`, `snapshot.rs`, the `flate2` and `serde` (derive) dependencies, the store API, tests. No UDL yet. **Done** (see "Built in P1" below). | Rust tests for storage, snapshots, corruption, locking (39 tests). fmt, clippy. |
 | P2 | Context and focus | `context.rs`, `focus.rs`, `prompt.rs`, `parse.rs`, `markdown.rs`, `anchor.rs`, `rows.rs` (the diff-row-with-path function, kept in `review/` and not in `diff.rs`), and a small refactor of `commit_message.rs` so the same code reads staged changes and a `merge_base..head` range. **Done** (see "Built in P2" below). | Rust tests for each (78 new). fmt, clippy. |
 | P3 | Worktree and run plumbing | `worktree_run.rs`, `RunRequest.work_dir`, the runner change, the task kinds, `tasks/review.rs`, adapter review commands and `supports`. Uses the P0 results. **Done** (see "Built in P3" below). | Rust tests incl. the tamper cases and end-to-end runs with a stand-in agent. |
-| P4 | UDL and bindings | The interface in section 11. `make bindings`. | `cargo build`, Rust tests, bindings generated. `make test-swift` on a Mac. |
+| P4 | UDL and bindings | The interface in section 11, as changed by section 12a. `make bindings`. **Done** (see "Built in P4a" and "Built in P4b" below). | `cargo build`, Rust tests, bindings generated. `make test-swift` on a Mac. |
 | P5 | Entry points and sheet | `ReviewStartSheet`, `plan_review` and preview, graph, sidebar, and menu entries, ⇧⌘R, preferences, privacy notice. Creates a review and writes the snapshot, no run yet. | Swift unit tests, manual check on a Mac. |
 | P6 | Review tab shell | `CommitPaneTab.review`, the tab, switcher, the reviews list, header, empty and error states, close and show, per-repository flag, maximize behaviour (D13). | Swift tests and UI tests. |
 | P7 | Run lifecycle | `RepoTab+Review`, start and poll, activity display, cancel, failed and tampered banners, the post-run call, leftover worktree prompt. | Manual run with a real agent, UI tests with the stand-in. |
@@ -806,6 +806,20 @@ The core now carries a run from start to finish. Nothing is in the UDL yet (P4b)
 - A run recorded as tampered lists the failed checks only in the result of the call that finished it. The record's error holds their descriptions.
 
 **Real agents.** On macOS, one Quick follow-up each through Claude Code and Codex followed the follow-up schema, answered in the thread, and left the worktree clean (`real_claude_answers_a_follow_up`, `real_codex_answers_a_follow_up`).
+
+### Built in P4b, and where it differs from the plan
+
+Every review call is now declared in `gitcraft_core.udl`, under the names used there, which replace the draft in section 11. All of them can block, so Swift calls them off the main thread. Nothing in the app uses them yet.
+
+- Exported review types carry a `Review` prefix, so they do not collide with SwiftUI or the core's other types. What is saved is unchanged.
+- `review_view` shows the diff of the latest successful review, by file in focus order, each file parsed by itself so the diff view's row limit applies per file. A comment is under a row, off the diff, or outdated.
+- A file listed without its changes can be marked viewed, and the mark lasts until another commit is shown.
+- `review_changes_since_last` gives the diff from the last reviewed commit to the branch, or one of four reasons it cannot.
+- A new comment's title is the first line of its text, cut to 120 characters.
+- A follow-up is refused for a message already delivered.
+- A lock probed for a run's owner is released at once, which fixes an intermittent wrong answer left by P4a.
+
+**Left for the screens.** Reading a view reads the whole saved diff and highlights every file. If that is slow on a large review, P6 or P8 should load rows by file.
 
 ## 15a. Spike results
 
