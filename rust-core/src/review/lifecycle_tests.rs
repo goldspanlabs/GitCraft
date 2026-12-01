@@ -738,3 +738,94 @@ fn a_follow_up_needs_a_finished_review() {
         .is_err());
     assert!(read(&session, &review).runs.is_empty());
 }
+
+// ----- cancelling only what is ours to cancel -----
+
+#[test]
+fn another_gitcrafts_run_cannot_be_discarded_while_it_runs() {
+    let (repo, session, review) = reviewed_fixture();
+    let other = "c".repeat(32);
+    let owners = repo.path().join(".git/gitcraft/owners");
+    fs::create_dir_all(&owners).unwrap();
+    let held = fs::File::create(owners.join(&other)).unwrap();
+    // SAFETY: the descriptor is open for as long as `held` is.
+    assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let run = session
+        .review_store()
+        .record_run(
+            &review.id,
+            new_run(
+                RunKind::Review,
+                (&review.head_oid, &review.base_oid, &review.merge_base_oid),
+                other.clone(),
+            ),
+        )
+        .unwrap();
+    let tree = session
+        .create_review_worktree(&run.id, &review.head_oid)
+        .unwrap();
+    assert!(session.discard_review_run(&review.id, &run.id).is_err());
+    assert!(tree.path().exists());
+    assert_eq!(read(&session, &review).runs[0].state, RunOutcome::Running);
+    // Once that GitCraft is gone, the run can be cleared away.
+    drop(held);
+    session.discard_review_run(&review.id, &run.id).unwrap();
+    assert!(!tree.path().exists());
+    assert_eq!(read(&session, &review).runs[0].state, RunOutcome::Cancelled);
+}
+
+#[test]
+fn a_run_being_finished_cannot_be_discarded() {
+    let (_repo, session, review, run) = prepared();
+    // What `finish_review_run` does while it works.
+    let taken = pending_runs()
+        .remove(&(session.common_dir(), run.run_id.clone()))
+        .unwrap();
+    assert!(session.discard_review_run(&review.id, &run.run_id).is_err());
+    assert!(work_dir(&run).exists());
+    assert_eq!(read(&session, &review).runs[0].state, RunOutcome::Running);
+    pending_runs().insert((session.common_dir(), run.run_id.clone()), taken);
+    session.discard_review_run(&review.id, &run.run_id).unwrap();
+}
+
+#[test]
+fn a_run_is_cancelled_even_if_its_worktree_cannot_be_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    let (repo, session, review, run) = prepared();
+    let worktrees = repo.path().join(".git/gitcraft/worktrees");
+    let mode = |bits| fs::set_permissions(&worktrees, fs::Permissions::from_mode(bits)).unwrap();
+    mode(0o500);
+    let result = session.discard_review_run(&review.id, &run.run_id);
+    mode(0o700);
+    result.unwrap();
+    assert_eq!(read(&session, &review).runs[0].state, RunOutcome::Cancelled);
+    session.prepare_review_run(&review.id, options()).unwrap();
+}
+
+// ----- findings on files the prompt had no room for -----
+
+#[test]
+fn a_finding_on_a_saved_file_left_out_of_the_prompt_is_kept() {
+    let (repo, session) = fixture();
+    git(repo.path(), &["switch", "-q", "topic"]);
+    for n in 1..=6 {
+        let text = format!("file {n} has a line of text\n").repeat(3_300);
+        fs::write(repo.path().join(format!("f{n}.txt")), text).unwrap();
+    }
+    git(repo.path(), &["add", "-A"]);
+    git(repo.path(), &["commit", "-qm", "large"]);
+    git(repo.path(), &["switch", "-q", "main"]);
+    let review = session
+        .create_review(topic(), main_ref(), settings())
+        .unwrap();
+    let run = session.prepare_review_run(&review.id, options()).unwrap();
+    assert!(
+        !run.request.stdin_text.contains("+file 6 has"),
+        "the prompt had room for it, so this test proves nothing"
+    );
+    let answer = ANSWER.replace("b.txt", "f6.txt");
+    finish(&session, &review, &run, done(RunState::Succeeded, &answer));
+    let comments = read(&session, &review).comments;
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0].path, "f6.txt");
+}

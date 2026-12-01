@@ -221,7 +221,17 @@ impl RepoSession {
             ),
         )?;
         self.finish_preparing(review_id, run, |run| {
-            store.add_snapshot(review_id, self.review_snapshot(&plan)?)?;
+            let snapshot = self.review_snapshot(&plan)?;
+            // Findings may name any file whose diff was saved. The prompt has less room
+            // than the snapshot, and the agent can read the others in its worktree.
+            let paths: Vec<String> = snapshot
+                .header
+                .files
+                .iter()
+                .filter(|f| f.stored)
+                .map(|f| f.path.clone())
+                .collect();
+            store.add_snapshot(review_id, snapshot)?;
             let tree = self.create_review_worktree(&run.id, &plan.head_oid)?;
             let bundle = self.build_review_context_for(&context, &plan)?;
             let prompt = build_review_prompt(
@@ -231,12 +241,6 @@ impl RepoSession {
                 &detail.conversation.messages,
             );
             let sent = prompt.sent_comment_ids.clone();
-            let paths: Vec<String> = bundle
-                .files
-                .iter()
-                .filter(|f| f.included)
-                .map(|f| f.path.clone())
-                .collect();
             let lengths = self.line_counts_at(&plan.head_oid, &paths);
             let request = build_review_request(options, prompt, work_dir_text(&tree)?)
                 .map_err(GitCraftError::message)?;
@@ -521,8 +525,27 @@ impl RepoSession {
     }
 
     /// Gives up on a run that will not be finished: its worktree is removed and it is
-    /// recorded as cancelled. A run that has already ended is left as it is.
+    /// recorded as cancelled. A run that has already ended is left as it is. A run another
+    /// running GitCraft owns, or one being finished, is refused.
     pub fn discard_review_run(&self, review_id: &str, run_id: &str) -> Result<(), GitCraftError> {
+        let key = (self.common_dir(), run_id.to_owned());
+        // Taken out first, so that it cannot be finished while it is being removed.
+        let pending = {
+            let mut table = pending_runs();
+            match table.get(&key) {
+                Some(p) if p.review_id == review_id => table.remove(&key),
+                _ => None,
+            }
+        };
+        let result = self.cancel_run(review_id, run_id, pending.is_some());
+        if let (Err(_), Some(pending)) = (&result, pending) {
+            pending_runs().insert(key, pending);
+        }
+        result
+    }
+
+    /// `held` says this process had the run prepared, and now has it to itself.
+    fn cancel_run(&self, review_id: &str, run_id: &str, held: bool) -> Result<(), GitCraftError> {
         let store = self.review_store();
         let run = store
             .read_review(review_id)?
@@ -531,10 +554,24 @@ impl RepoSession {
             .find(|r| r.id == run_id)
             .ok_or_else(|| GitCraftError::message("That run is not part of this review."))?;
         if !run.state.is_active() {
+            if held {
+                let _ = self.remove_leftover_review_worktree(run_id);
+            }
             return Ok(());
         }
-        pending_runs().remove(&(self.common_dir(), run_id.to_owned()));
-        self.remove_leftover_review_worktree(run_id)?;
+        let root = self.review_root();
+        let in_use = run
+            .owner
+            .as_deref()
+            .is_some_and(|id| owner::is_alive(&root, id));
+        if !held && in_use {
+            return Err(GitCraftError::message(
+                "This run is being finished, or belongs to another GitCraft.",
+            ));
+        }
+        // A worktree that cannot be removed is listed as left over. The run is cancelled
+        // either way, so that another can start.
+        let _ = self.remove_leftover_review_worktree(run_id);
         store.update_run(
             review_id,
             ReviewRun {

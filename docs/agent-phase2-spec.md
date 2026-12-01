@@ -797,6 +797,8 @@ The core now carries a run from start to finish. Nothing is in the UDL yet (P4b)
 - A follow-up replies and may propose. It never changes a comment, and it runs at the commit of the latest successful review.
 - Each running GitCraft holds a locked file under `gitcraft/owners/`. An active run whose owner is gone is recorded as failed when its review is opened, unless its result or reply was already saved. Files left by ended processes are not removed.
 - The worktree is removed after every run. Keeping it for follow-ups is P9.
+- `discard_review_run` refuses a run another running GitCraft owns, or one being finished. It records the run as cancelled even if the worktree cannot be removed.
+- Findings are checked against the files saved in the snapshot, which can be more than the prompt had room for.
 - A run recorded as tampered lists the failed checks only in the result of the call that finished it. The record's error holds their descriptions.
 
 **Not checked.** The follow-up schema has not been run against the real Claude Code or Codex.
