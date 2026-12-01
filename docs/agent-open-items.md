@@ -44,6 +44,9 @@ Everything the agent pull requests and specs left open, kept in one place so it 
 | U17 | Delete Review has no accessibility identifier of its own. | #100 | no |
 | U18 | The Test agent result stays on screen after the path or profile changes. | Phase 1 | no |
 | U19 | A generated commit message clears the description's undo history, unlike the phase 1 spec. | #88 | no |
+| U20 | A resolved or reopened comment's card and counts change only once the whole review is read again, which is slow on a large one (see F1). | P8 | no |
+| U21 | A card opened by hand may show for one frame as resolved and still open before it collapses. | P8 | no |
+| U22 | The header shifts while *Copy as Prompt* reads *Copied*. | P8 | no |
 
 ## 3. Performance and cleanup
 

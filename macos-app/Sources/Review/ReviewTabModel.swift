@@ -15,6 +15,10 @@ final class ReviewTabModel: ObservableObject {
 
     typealias Loader = @Sendable (_ session: RepoSession, _ reviewID: String) throws -> ReviewView
 
+    typealias Saver = @Sendable (
+        _ session: RepoSession, _ reviewID: String, _ commentID: String, _ status: ReviewCommentStatus
+    ) throws -> Void
+
     /// The review shown last, for each repository.
     static let shownKey = "shownReviews"
 
@@ -44,6 +48,9 @@ final class ReviewTabModel: ObservableObject {
     private var session: RepoSession
     private let defaults: UserDefaults
     private let loader: Loader
+    private let saver: Saver
+    /// The writes under way, by comment, which a copy waits for.
+    private var saves: [String: Task<Void, Error>] = [:]
     private let copy: @MainActor (String) -> Void
     private let copiedFor: Duration
     /// Counts copies, so that an earlier one does not cut a later one's notice short.
@@ -67,12 +74,16 @@ final class ReviewTabModel: ObservableObject {
 
     init(
         session: RepoSession, defaults: UserDefaults = .standard, loader: Loader? = nil,
+        saver: Saver? = nil,
         copy: @escaping @MainActor (String) -> Void = { Clipboard.copy($0) },
         copiedFor: Duration = .seconds(2)
     ) {
         self.session = session
         self.defaults = defaults
         self.loader = loader ?? { try $0.reviewView(reviewId: $1) }
+        self.saver = saver ?? {
+            _ = try $0.setReviewCommentStatus(reviewId: $1, commentId: $2, status: $3)
+        }
         self.copy = copy
         self.copiedFor = copiedFor
     }
@@ -250,11 +261,13 @@ final class ReviewTabModel: ObservableObject {
         defer { changing.remove(commentID) }
         failure = nil
         let session = self.session
+        let saver = self.saver
         var saved = true
+        let save = Task.detached { try saver(session, reviewID, commentID, status) }
+        saves[commentID] = save
+        defer { saves[commentID] = nil }
         do {
-            _ = try await Task.detached {
-                try session.setReviewCommentStatus(reviewId: reviewID, commentId: commentID, status: status)
-            }.value
+            try await save.value
         } catch {
             saved = false
             if shownID == reviewID { failure = error.displayMessage }
@@ -268,6 +281,8 @@ final class ReviewTabModel: ObservableObject {
     func copyPrompt() async {
         guard let reviewID = shownID else { return }
         failure = nil
+        // A comment just resolved must not go out as unresolved.
+        for save in Array(saves.values) { _ = await save.result }
         let session = self.session
         do {
             let prompt = try await Task.detached {

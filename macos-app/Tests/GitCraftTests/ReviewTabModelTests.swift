@@ -588,4 +588,32 @@ final class ReviewTabModelTests: XCTestCase {
         XCTAssertNotNil(model.failure)
         XCTAssertNil(model.copiedID)
     }
+
+    func testACopyWaitsForAChangeBeingSaved() async throws {
+        let copied = Copied()
+        let (_, _, comment) = try await copying(copied)
+        let gate = LoadGate()
+        let model = ReviewTabModel(
+            session: session, defaults: defaults,
+            saver: { session, review, comment, status in
+                gate.started.signal()
+                gate.release.wait()
+                _ = try session.setReviewCommentStatus(reviewId: review, commentId: comment, status: status)
+            },
+            copy: { copied.texts.append($0) })
+        await model.reload()
+
+        let saving = Task { await model.setStatus(.resolved, of: comment.id) }
+        await Task.detached { gate.started.wait() }.value
+        let copyingNow = Task { await model.copyPrompt() }
+        // Long enough for a copy that does not wait to be done.
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(copied.texts, [])
+        gate.release.signal()
+        _ = await saving.value
+        await copyingNow.value
+
+        XCTAssertEqual(copied.texts.count, 1)
+        XCTAssertFalse(copied.texts.first?.contains("Still open") ?? true)
+    }
 }
