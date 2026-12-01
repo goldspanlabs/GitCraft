@@ -51,6 +51,10 @@ fn classify_inside_git_dir(inside: &str, is_active_worktree: bool) -> Change {
     if inside.starts_with("objects/") || inside.starts_with("logs/") {
         return Change::Irrelevant;
     }
+    // GitCraft's own records, such as saved reviews. The app reloads what it writes there.
+    if inside == "gitcraft" || inside.starts_with("gitcraft/") {
+        return Change::Irrelevant;
+    }
     // Bookkeeping files that git rewrites next to a change that is already seen through its
     // own file (a ref, HEAD or the index), or that the app refreshes after itself (fetch).
     if matches!(inside, "FETCH_HEAD" | "ORIG_HEAD" | "COMMIT_EDITMSG") {
@@ -426,6 +430,32 @@ mod tests {
         );
         assert_eq!(classify("/r/.git/worktrees/feature/HEAD"), Change::Graph);
         assert_eq!(classify("/r/.git/worktrees/feature/locked"), Change::Graph);
+    }
+
+    /// Review runs write there often, and nothing the repository shows comes from it.
+    #[test]
+    fn gitcraft_state_does_not_refresh_the_repository() {
+        for inside in [
+            "gitcraft",
+            "gitcraft/reviews/x/review.json",
+            "gitcraft/owners/1",
+        ] {
+            for active in [true, false] {
+                assert_eq!(
+                    classify_inside_git_dir(inside, active),
+                    Change::Irrelevant,
+                    "{inside}"
+                );
+            }
+        }
+        assert_eq!(
+            classify_inside_git_dir("refs/heads/gitcraft", true),
+            Change::Graph
+        );
+        assert_eq!(
+            classify_inside_git_dir("gitcraft-notes", true),
+            Change::Graph
+        );
     }
 
     #[test]
