@@ -13,6 +13,7 @@
     <key>NSHighResolutionCapable</key><true/>
     <key>NSHumanReadableCopyright</key><string>© 2026 Goldspan Labs Inc.
 Open source under the MIT License</string>
+    <key>GitHubOAuthClientID</key><string>Ov23lipKnnPaaq74z33k</string>
     <key>UTExportedTypeDeclarations</key>
     <array><dict>
         <key>UTTypeIdentifier</key><string>dev.gitcraft.git-object.v1</string>

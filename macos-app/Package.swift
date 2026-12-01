@@ -11,6 +11,7 @@ let package = Package(
             path: "Sources",
             linkerSettings: [
                 .linkedFramework("AppKit"),
+                .linkedFramework("Security"),
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("WebKit"),
                 .linkedLibrary("gitcraft_core", .when(platforms: [.macOS])),
