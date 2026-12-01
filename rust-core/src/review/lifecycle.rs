@@ -64,8 +64,8 @@ fn result_of(run: ReviewRun) -> ReviewRunResult {
 struct Pending {
     review_id: String,
     tree: ReviewWorktree,
-    /// The comments the agent was asked about.
-    sent: Vec<String>,
+    /// The comments the agent was asked about, as they were sent to it.
+    sent: Vec<Comment>,
     /// The files its findings may name.
     files: ReviewedFiles,
     context_given: bool,
@@ -240,7 +240,7 @@ impl RepoSession {
                 &detail.comments,
                 &detail.conversation.messages,
             );
-            let sent = prompt.sent_comment_ids.clone();
+            let sent = sent_comments(&detail.comments, &prompt.sent_comment_ids);
             let lengths = self.line_counts_at(&plan.head_oid, &paths);
             let request = build_review_request(options, prompt, work_dir_text(&tree)?)
                 .map_err(GitCraftError::message)?;
@@ -310,7 +310,7 @@ impl RepoSession {
             let bundle = self.build_review_context_for(&context, &plan)?;
             let prompt =
                 build_follow_up_prompt(&bundle, options.depth, &comment, &thread, &message);
-            let sent = prompt.sent_comment_ids.clone();
+            let sent = sent_comments(std::slice::from_ref(&comment), &prompt.sent_comment_ids);
             let request = build_follow_up_request(options, prompt, work_dir_text(&tree)?)
                 .map_err(GitCraftError::message)?;
             Ok((
@@ -487,14 +487,9 @@ impl RepoSession {
         let Some(text) = snapshot.result_text else {
             return unreadable(None);
         };
-        // The comments as they were asked about, whatever has happened to them since.
-        let asked: Vec<Comment> = pending
-            .sent
-            .iter()
-            .filter_map(|id| detail.comments.iter().find(|c| &c.id == id).cloned())
-            .collect();
         if let Some(message_id) = &pending.message_id {
-            let Some(comment) = asked.first() else {
+            let still_there = |c: &&Comment| detail.comments.iter().any(|now| now.id == c.id);
+            let Some(comment) = pending.sent.first().filter(still_there) else {
                 return failed(
                     RunOutcome::Failed,
                     Some("The comment this reply was about no longer exists.".into()),
@@ -511,7 +506,10 @@ impl RepoSession {
             let saved = store.apply_follow_up(review_id, succeeded, parsed, message_id)?;
             return Ok(ReviewRunResult::Saved { run: saved });
         }
-        let parsed = parse_review_result(&text, &pending.files, pending.context_given, &asked);
+        // Read against the comments as the agent saw them. Applying the result then keeps
+        // whatever the user has done to them since.
+        let parsed =
+            parse_review_result(&text, &pending.files, pending.context_given, &pending.sent);
         if parsed.unparsed_text.is_some() {
             return unreadable(parsed.unparsed_text);
         }
@@ -519,7 +517,8 @@ impl RepoSession {
             state: RunOutcome::Succeeded,
             ..run.clone()
         };
-        let saved = store.apply_review_result(review_id, succeeded, parsed, &pending.sent)?;
+        let sent: Vec<String> = pending.sent.iter().map(|c| c.id.clone()).collect();
+        let saved = store.apply_review_result(review_id, succeeded, parsed, &sent)?;
         Ok(ReviewRunResult::Saved { run: saved })
     }
 
@@ -575,17 +574,12 @@ impl RepoSession {
                 "This run is being finished, or belongs to another GitCraft.",
             ));
         }
-        // A worktree that cannot be removed is listed as left over. The run is cancelled
-        // either way, so that another can start.
+        // Recorded first: if that fails, the run keeps its worktree and can still be finished.
+        store.cancel_run(review_id, run_id)?;
+        // A worktree that cannot be removed is listed as left over. The run has ended either
+        // way, so that another can start.
         let _ = self.remove_leftover_review_worktree(run_id);
-        store.update_run(
-            review_id,
-            ReviewRun {
-                state: RunOutcome::Cancelled,
-                finished_at_ms: Some(now_ms()),
-                ..run
-            },
-        )
+        Ok(())
     }
 
     /// The review worktrees no running GitCraft is using, such as ones a crash left behind.
@@ -617,6 +611,13 @@ impl RepoSession {
         }
         self.leftover_review_worktrees(&live)
     }
+}
+
+/// The comments of `ids`, in that order.
+fn sent_comments(comments: &[Comment], ids: &[String]) -> Vec<Comment> {
+    ids.iter()
+        .filter_map(|id| comments.iter().find(|c| &c.id == id).cloned())
+        .collect()
 }
 
 /// Whether the review is gone, as opposed to unreadable.

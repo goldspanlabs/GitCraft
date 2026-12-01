@@ -955,8 +955,8 @@ impl ReviewStore {
         Ok(done)
     }
 
-    /// Fails the active runs whose owner is not alive. A run whose result was saved is not
-    /// one of them: it is completed from what was saved. Returns how many were failed.
+    /// Fails the active runs whose owner is not alive. A run whose result or reply was saved
+    /// is not one of them: it is completed from what was saved. Returns how many were failed.
     pub fn fail_abandoned_runs(
         &self,
         id: &str,
@@ -970,16 +970,6 @@ impl ReviewStore {
         }
         self.mutate(id, |store, dir, _| {
             let mut runs: Vec<ReviewRun> = store.read_list(dir, "runs.json")?;
-            // Read only if it decides something. A thread that cannot be read must not be
-            // taken for one with no reply, or a saved reply's run would be failed for good.
-            let follow_up = runs
-                .iter()
-                .any(|r| r.state.is_active() && r.kind == RunKind::FollowUp);
-            let conversation = if follow_up {
-                store.read_conversation(dir)?
-            } else {
-                Conversation::default()
-            };
             let mut failed = 0;
             let mut changed = false;
             for run in runs.iter_mut().filter(|r| r.state.is_active()) {
@@ -987,10 +977,8 @@ impl ReviewStore {
                     continue;
                 }
                 changed = true;
-                // A reply that was saved is not lost because the run's record was not.
-                if run.kind == RunKind::FollowUp && has_answer(&conversation, &run.id) {
-                    run.state = RunOutcome::Succeeded;
-                    run.finished_at_ms = Some(now_ms());
+                if let Some(saved) = store.saved_outcome(dir, run)? {
+                    *run = saved;
                     continue;
                 }
                 run.state = RunOutcome::Failed;
@@ -1003,6 +991,63 @@ impl ReviewStore {
             }
             Ok(failed)
         })
+    }
+
+    /// Records an active run as cancelled, unless its result or reply was already saved, which
+    /// then stands. Returns the record as it ended up.
+    pub fn cancel_run(&self, id: &str, run_id: &str) -> Result<ReviewRun, GitCraftError> {
+        self.mutate(id, |store, dir, _| {
+            let mut runs: Vec<ReviewRun> = store.read_list(dir, "runs.json")?;
+            let run = runs
+                .iter_mut()
+                .find(|r| r.id == run_id)
+                .ok_or_else(|| GitCraftError::message("That run is not part of this review."))?;
+            if !run.state.is_active() {
+                return Ok(run.clone());
+            }
+            *run = match store.saved_outcome(dir, run)? {
+                Some(saved) => saved,
+                None => ReviewRun {
+                    state: RunOutcome::Cancelled,
+                    finished_at_ms: Some(now_ms()),
+                    ..run.clone()
+                },
+            };
+            let ended = run.clone();
+            store.write_list(dir, "runs.json", runs)?;
+            Ok(ended)
+        })
+    }
+
+    /// What an active run came to, if that was saved before its record could be. A file that
+    /// cannot be read is an error: it must not be taken to hold nothing, or a run that
+    /// succeeded would be ended for good as one that did not. For callers inside `mutate`.
+    fn saved_outcome(
+        &self,
+        dir: &Path,
+        run: &ReviewRun,
+    ) -> Result<Option<ReviewRun>, GitCraftError> {
+        match run.kind {
+            // Not through `read_list`, which would move a file it cannot read out of the way.
+            RunKind::Review => {
+                match read_json::<ListFile<serde_json::Value>>(&dir.join("comments.json")) {
+                    Ok(list) => Ok(list
+                        .results
+                        .into_iter()
+                        .map(|result| result.run)
+                        .find(|saved| saved.id == run.id)),
+                    Err(FileProblem::Missing) => Ok(None),
+                    Err(problem) => Err(problem.into_error("comments.json")),
+                }
+            }
+            RunKind::FollowUp => Ok(has_answer(&self.read_conversation(dir)?, &run.id).then(
+                || ReviewRun {
+                    state: RunOutcome::Succeeded,
+                    finished_at_ms: Some(now_ms()),
+                    ..run.clone()
+                },
+            )),
+        }
     }
 
     /// Stores a follow-up that succeeded: its proposals, that the message it answers was

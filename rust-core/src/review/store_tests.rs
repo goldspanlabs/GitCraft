@@ -2177,3 +2177,27 @@ fn an_abandoned_follow_up_is_not_failed_while_its_thread_cannot_be_read() {
         1
     );
 }
+
+#[test]
+fn a_saved_result_that_cannot_be_read_does_not_fail_its_run() {
+    let (dir, store) = store();
+    let review = make(&store);
+    let run = started(&store, &review);
+    apply_and_stop(&store, &review, &run, &parsed(vec![], 1), &[]);
+    let path = review_dir(&dir, &review.id).join("comments.json");
+    let aside = path.with_extension("aside");
+    fs::rename(&path, &aside).unwrap();
+    fs::create_dir(&path).unwrap(); // reading it fails
+    assert!(store.fail_abandoned_runs(&review.id, &|_| false).is_err());
+    assert!(store.cancel_run(&review.id, &run.id).is_err());
+    fs::remove_dir(&path).unwrap();
+    fs::rename(&aside, &path).unwrap();
+    assert_eq!(
+        store.fail_abandoned_runs(&review.id, &|_| false).unwrap(),
+        0
+    );
+    assert_eq!(
+        store.read_review(&review.id).unwrap().runs[0].state,
+        RunOutcome::Succeeded
+    );
+}

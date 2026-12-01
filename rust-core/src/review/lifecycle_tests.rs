@@ -10,9 +10,9 @@ use crate::{
     agents::{AgentAdapter, AgentTaskKind, EnvVar, RunSnapshot, RunState},
     review::{
         context::RefKind, parse::parse_follow_up_result, worktree_run::TamperCheck, Comment,
-        CommentOrigin, CommentStatus, FocusToggles, Message, MessageKind, MessageRole,
-        MessageState, Pointer, ProposalState, ReviewAgent, ReviewCounts, ReviewDepth, RunKind,
-        RunOutcome, Severity,
+        CommentOrigin, CommentPatch, CommentStatus, FocusToggles, Message, MessageKind,
+        MessageRole, MessageState, Pointer, ProposalState, ReviewAgent, ReviewCounts, ReviewDepth,
+        RunKind, RunOutcome, Severity,
     },
 };
 
@@ -855,4 +855,92 @@ fn discarding_a_run_of_a_deleted_review_removes_its_worktree() {
     session.discard_review_run(&review.id, &run.run_id).unwrap();
     assert!(!work_dir(&run).exists());
     assert!(!pending_runs().contains_key(&(session.common_dir(), run.run_id.clone())));
+}
+
+#[test]
+fn a_repeat_is_matched_against_the_comment_as_it_was_sent() {
+    let (_repo, session, review, run) = prepared();
+    finish(&session, &review, &run, done(RunState::Succeeded, ANSWER));
+    let store = session.review_store();
+    let first = read(&session, &review).comments[0].clone();
+    let mine = store
+        .add_comment(
+            &review.id,
+            Comment {
+                run_id: None,
+                origin: CommentOrigin::Human,
+                title: "Old title".into(),
+                ..first
+            },
+        )
+        .unwrap();
+    let second = session.prepare_review_run(&review.id, options()).unwrap();
+    // Renamed while the agent is working.
+    store
+        .update_comment(
+            &review.id,
+            &mine.id,
+            CommentPatch {
+                title: Some("New title".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let answer = ANSWER.replace("Check this", "Old title");
+    finish(
+        &session,
+        &review,
+        &second,
+        done(RunState::Succeeded, &answer),
+    );
+    assert_eq!(read(&session, &review).comments.len(), 2);
+}
+
+#[test]
+fn discarding_a_follow_up_whose_reply_was_saved_keeps_it() {
+    let (repo, session, review, comment, message) = with_question();
+    let run = session
+        .prepare_follow_up_run(&review.id, &message, options())
+        .unwrap();
+    let path = repo
+        .path()
+        .join(".git/gitcraft/reviews")
+        .join(&review.id)
+        .join("runs.json");
+    let before = fs::read(&path).unwrap();
+    let store = session.review_store();
+    let mut record = read(&session, &review).runs[1].clone();
+    record.state = RunOutcome::Succeeded;
+    let asked = read(&session, &review).comments[0].clone();
+    store
+        .apply_follow_up(
+            &review.id,
+            record,
+            parse_follow_up_result(&reply(&comment), &asked),
+            &message,
+        )
+        .unwrap();
+    fs::write(&path, before).unwrap(); // the run's record was never saved
+    session.discard_review_run(&review.id, &run.run_id).unwrap();
+    assert_eq!(read(&session, &review).runs[1].state, RunOutcome::Succeeded);
+    assert!(!work_dir(&run).exists());
+}
+
+#[test]
+fn a_run_that_cannot_be_recorded_as_cancelled_keeps_its_worktree() {
+    use std::os::unix::fs::PermissionsExt;
+    let (repo, session, review, run) = prepared();
+    let folder = repo.path().join(".git/gitcraft/reviews").join(&review.id);
+    let mode = |bits| fs::set_permissions(&folder, fs::Permissions::from_mode(bits)).unwrap();
+    mode(0o500);
+    let result = session.discard_review_run(&review.id, &run.run_id);
+    mode(0o700);
+    assert!(result.is_err());
+    assert!(work_dir(&run).exists());
+    // Nothing was lost: the run can still be finished.
+    let result = finish(&session, &review, &run, done(RunState::Succeeded, ANSWER));
+    assert!(
+        matches!(result, ReviewRunResult::Saved { .. }),
+        "{result:?}"
+    );
 }
