@@ -2,7 +2,10 @@ import SwiftUI
 
 /// The Review tab: which review shows, its files, and the saved diff of one of them.
 struct ReviewPaneView: View {
+    private let tab: RepoTab
     @ObservedObject private var reviews: ReviewTabModel
+    @ObservedObject private var runner: ReviewRunner
+    @ObservedObject private var agents: AgentModel
     @AppStorage(BottomPanelDefaults.maximizedKey) private var isMaximized = false
     @AppStorage(BottomPanelDefaults.collapsedKey) private var isCollapsed = false
     @FocusState private var fileListFocused: Bool
@@ -10,8 +13,38 @@ struct ReviewPaneView: View {
     @State private var rows: [DiffRow] = []
     @State private var revision = UUID()
 
-    init(tab: RepoTab) {
+    init(tab: RepoTab, agents: AgentModel? = nil) {
+        self.tab = tab
         _reviews = ObservedObject(wrappedValue: tab.reviewTab)
+        _runner = ObservedObject(wrappedValue: tab.reviewRunner)
+        _agents = ObservedObject(wrappedValue: agents ?? .shared)
+    }
+
+    private var runKey: ReviewRunner.Key? {
+        reviews.shownID.map { ReviewRunner.Key(repository: tab.commonDir, reviewID: $0) }
+    }
+
+    /// Where the shown review stands with its agent. Nil until something is known.
+    private var runStatus: ReviewRunStatus? {
+        guard let key = runKey else { return nil }
+        let active = runner.active[key]
+        guard view != nil || active != nil else { return nil }
+        return ReviewRunStatus.of(
+            runs: view?.detail.runs ?? [], active: active, outcome: runner.outcomes[key])
+    }
+
+    /// The agent the shown review was set up with.
+    private var adapter: AgentAdapter? {
+        reviews.shown.flatMap { $0.problem == nil ? ReviewRunner.adapter(named: $0.agentAdapter) : nil }
+    }
+
+    /// Why a run cannot be started now.
+    private var blocked: String? {
+        guard agents.isEnabled, let adapter, let status = runStatus else { return nil }
+        if case .running = status { return nil }
+        let name = agentDisplayName(adapter: adapter)
+        guard let probe = agents.probe(for: adapter) else { return "Checking \(name)…" }
+        return ReviewStartModel.agentProblem(probe: probe, agent: name)
     }
 
     private var view: ReviewView? {
@@ -27,6 +60,11 @@ struct ReviewPaneView: View {
         VStack(spacing: 0) {
             header
             Divider()
+            if let status = runStatus {
+                ReviewRunBanner(
+                    status: status, agent: adapter.map { agentDisplayName(adapter: $0) } ?? "The agent",
+                    blocked: blocked)
+            }
             notes
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -35,6 +73,11 @@ struct ReviewPaneView: View {
         .accessibilityIdentifier("review-pane")
         // The branch may have moved, or the review gone, since the tab was last looked at.
         .task { await reviews.reload() }
+        // So the button can say that the agent is missing before it is pressed. Again when the
+        // agent's setup changes and drops the result.
+        .task(id: "\(String(describing: adapter)) \(agents.isEnabled) \(adapter.map { agents.probe(for: $0) == nil } ?? false)") {
+            if agents.isEnabled, let adapter { _ = await agents.ensureProbe(for: adapter) }
+        }
         .onAppear {
             if isMaximized { DispatchQueue.main.async { fileListFocused = true } }
         }
@@ -89,6 +132,12 @@ struct ReviewPaneView: View {
                     .background(Capsule().fill(Color.primary.opacity(0.1)))
             }
             Spacer()
+            if let status = runStatus, let key = runKey {
+                ReviewRunButton(
+                    status: status, blocked: blocked, aiEnabled: agents.isEnabled,
+                    onStart: { tab.startReviewRun(key.reviewID, agents: agents) },
+                    onCancel: { runner.cancel(key) })
+            }
             Menu {
                 Button("Delete Review…", role: .destructive) { reviews.askToDelete() }
             } label: {
