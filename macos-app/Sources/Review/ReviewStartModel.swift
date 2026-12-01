@@ -210,20 +210,27 @@ final class ReviewStartModel: ObservableObject {
         defer { isCreating = false }
         // The agent's setup may have changed since the last check, which drops its result.
         await checkAgent()
-        guard blocker == nil, let base else { return nil }
+        // The plan on screen is what was agreed to, so only its commits are saved.
+        guard blocker == nil, let base, let shown = plan else { return nil }
         let session = self.session
         let branch = self.branch
         let settings = self.settings
         let effort = self.effort
         do {
             let review = try await Task.detached {
-                try session.createReview(branch: branch, base: base, settings: settings)
+                try session.createConfirmedReview(
+                    branch: branch, base: base, settings: settings,
+                    headOid: shown.headOid, baseOid: shown.baseOid)
             }.value
             preferences.remember(base: base, for: branch)
             agents.update { $0.reviewEffort = effort }
             return review
         } catch {
-            failure = error.displayMessage
+            let message = error.displayMessage
+            // The branch or base may have moved, so the changes are read again. Creating
+            // then asks whatever the new ones call for.
+            await choose(base)
+            failure = message
             return nil
         }
     }

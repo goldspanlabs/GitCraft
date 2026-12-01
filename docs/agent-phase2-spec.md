@@ -848,6 +848,7 @@ A review can be created from the graph menu, the sidebar's branch menus, and **R
 - An existing review of the branch is noted, with no button to open it until P6.
 - A sign-in state that cannot be told blocks creating a review, unlike commit message generation.
 - The preview call and the Context, focus, and profile fields stay in the core, unused by the app.
+- The app saves a review only for the commits the sheet showed (`create_confirmed_review`). If the branch or base has moved, nothing is saved and the sheet shows the new changes.
 
 ## 15a. Spike results
 

@@ -283,6 +283,26 @@ final class ReviewStartModelTests: XCTestCase {
         XCTAssertNil(agents.settings.reviewTier)
     }
 
+    func testABranchThatMovedSinceItWasShownIsShownAgainBeforeSaving() async throws {
+        let agents = try agents()
+        let model = await loaded(agents)
+        model.acknowledgePrivacyNotice()
+        try git(["switch", "topic"], in: repo)
+        try commit("c.txt", "charlie\n")
+        try git(["switch", "main"], in: repo)
+
+        let refused = await model.create()
+
+        XCTAssertNil(refused)
+        XCTAssertTrue(try session.listReviews().isEmpty)
+        XCTAssertEqual(model.summary, "2 commits · 2 files · +2 −0")
+        XCTAssertTrue(model.failure?.contains("changed") == true, model.failure ?? "no failure")
+        XCTAssertNil(model.blocker)
+        let created = await model.create()
+        XCTAssertEqual(created?.headOid, model.plan?.headOid)
+        XCTAssertNotNil(created)
+    }
+
     func testASecondReviewIsNotedAndStillAllowed() async throws {
         let agents = try agents()
         let first = await loaded(agents)
