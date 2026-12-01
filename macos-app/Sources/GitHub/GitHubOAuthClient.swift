@@ -176,7 +176,9 @@ final class GitHubOAuthClient: Sendable {
 
     /// Fetches the authenticated user's profile to verify a token and display account info.
     func fetchAuthenticatedUser(token: String, host: String = "github.com") async throws -> GitHubAccount {
-        var request = URLRequest(url: Self.userURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        let normalizedHost = host.lowercased()
+        let url = try Self.userEndpointURL(for: normalizedHost)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
@@ -200,8 +202,22 @@ final class GitHubOAuthClient: Sendable {
             login: user.login,
             name: user.name,
             avatarURL: avatarURL,
-            host: host.lowercased()
+            host: normalizedHost
         )
+    }
+
+    private static func userEndpointURL(for normalizedHost: String) throws -> URL {
+        if normalizedHost == "github.com" || normalizedHost.hasSuffix(".github.com") {
+            return userURL
+        }
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = normalizedHost
+        components.path = "/api/v3/user"
+        guard let url = components.url else {
+            throw GitHubAuthError.invalidResponse
+        }
+        return url
     }
 
     // MARK: - Private helpers

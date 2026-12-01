@@ -285,7 +285,17 @@ final class GitHubAPIClientTests: XCTestCase {
                                 "isDraft": false,
                                 "headRefName": "feat/one",
                                 "baseRefName": "main",
-                                "reviewRequests": ["nodes": []],
+                                "reviewRequests": [
+                                    "pageInfo": ["hasNextPage": true, "endCursor": "REQ_CURSOR_1"],
+                                    "nodes": [
+                                        [
+                                            "requestedReviewer": [
+                                                "__typename": "User",
+                                                "login": "alice",
+                                            ],
+                                        ],
+                                    ],
+                                ],
                                 "reviews": [
                                     "pageInfo": ["hasNextPage": true, "endCursor": "REVIEW_CURSOR_1"],
                                     "nodes": [
@@ -334,6 +344,25 @@ final class GitHubAPIClientTests: XCTestCase {
             ],
         ])
 
+        let nextReviewRequestsPage = jsonData([
+            "data": [
+                "node": [
+                    "reviewRequests": [
+                        "pageInfo": ["hasNextPage": false, "endCursor": NSNull()],
+                        "nodes": [
+                            [
+                                "requestedReviewer": [
+                                    "__typename": "Team",
+                                    "slug": "platform",
+                                    "teamName": "Platform",
+                                ],
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+        ])
+
         let nextReviewsPage = jsonData([
             "data": [
                 "node": [
@@ -364,6 +393,13 @@ final class GitHubAPIClientTests: XCTestCase {
                 let json = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
                 let variables = json?["variables"] as? [String: Any]
                 XCTAssertEqual(variables?["pullRequestId"] as? String, "PR_1")
+                XCTAssertEqual(variables?["cursor"] as? String, "REQ_CURSOR_1")
+                return makeStubHTTPResponse(data: nextReviewRequestsPage)
+            },
+            { request in
+                let json = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
+                let variables = json?["variables"] as? [String: Any]
+                XCTAssertEqual(variables?["pullRequestId"] as? String, "PR_1")
                 XCTAssertEqual(variables?["cursor"] as? String, "REVIEW_CURSOR_1")
                 return makeStubHTTPResponse(data: nextReviewsPage)
             },
@@ -376,6 +412,13 @@ final class GitHubAPIClientTests: XCTestCase {
 
         let prs = try await client.fetchPullRequests(for: repo)
         XCTAssertEqual(prs.map(\.number), [1, 2])
+        XCTAssertEqual(
+            prs[0].requestedReviewers,
+            [
+                .user(GitHubUser(login: "alice")),
+                .team(GitHubTeam(slug: "platform", name: "Platform")),
+            ]
+        )
         XCTAssertEqual(prs[0].reviews.map(\.id), ["REV_1", "REV_2"])
         XCTAssertEqual(prs[0].reviews.last?.state, .approved)
     }

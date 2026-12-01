@@ -8,6 +8,7 @@ enum GitHubAPIError: LocalizedError, Equatable {
     case notFound
     case httpError(status: Int, message: String?)
     case graphQLErrors([String])
+    case paginationLimitExceeded
     case invalidResponse
 
     var errorDescription: String? {
@@ -29,6 +30,8 @@ enum GitHubAPIError: LocalizedError, Equatable {
             return "GitHub answered with HTTP status \(status)."
         case .graphQLErrors(let messages):
             return messages.joined(separator: "\n")
+        case .paginationLimitExceeded:
+            return "GitHub returned more pages than GitCraft's safety limit allows."
         case .invalidResponse:
             return "GitHub returned an unexpected response."
         }
@@ -90,7 +93,7 @@ final class GitHubAPIClient: Sendable {
         var cursor: String?
         var pagesFetched = 0
 
-        while pagesFetched < Self.maxPaginationPages {
+        while true {
             let data: ResponseData = try await executeGraphQL(
                 host: repo.host,
                 query: Self.pullRequestsQuery,
@@ -110,6 +113,9 @@ final class GitHubAPIClient: Sendable {
             if repository.pullRequests.pageInfo?.hasNextPage == true,
                let nextCursor = repository.pullRequests.pageInfo?.endCursor
             {
+                if pagesFetched >= Self.maxPaginationPages {
+                    throw GitHubAPIError.paginationLimitExceeded
+                }
                 cursor = nextCursor
             } else {
                 break
@@ -249,7 +255,7 @@ final class GitHubAPIClient: Sendable {
         var seenLogins = Set<String>()
         var users: [GitHubUser] = []
 
-        while let url = nextURL, pagesFetched < Self.maxPaginationPages {
+        while let url = nextURL {
             let (data, httpResponse) = try await executeREST(host: repo.host, method: "GET", url: url)
             let page = try decoder.decode([RESTCollaborator].self, from: data)
             for collaborator in page where seenLogins.insert(collaborator.login).inserted {
@@ -265,6 +271,9 @@ final class GitHubAPIClient: Sendable {
                let candidate = Self.parseNextLinkURL(from: linkHeader),
                candidate.host?.lowercased() == expectedHost
             {
+                if pagesFetched >= Self.maxPaginationPages {
+                    throw GitHubAPIError.paginationLimitExceeded
+                }
                 nextURL = candidate
             } else {
                 nextURL = nil
@@ -326,14 +335,36 @@ final class GitHubAPIClient: Sendable {
     // MARK: - GraphQL pagination helpers
 
     private func hydratePullRequest(_ raw: GraphQLPullRequest, host: String) async throws -> GitHubPullRequest {
+        var hydratedReviewers = raw.reviewRequests.nodes.compactMap { $0?.requestedReviewer?.toModel() }
+        var reviewerPageInfo = raw.reviewRequests.pageInfo
+        var reviewerPages = 1
+
+        while reviewerPageInfo?.hasNextPage == true,
+              let cursor = reviewerPageInfo?.endCursor
+        {
+            if reviewerPages >= Self.maxPaginationPages {
+                throw GitHubAPIError.paginationLimitExceeded
+            }
+            let nextRequests = try await fetchMoreReviewRequests(
+                host: host,
+                pullRequestID: raw.id,
+                after: cursor
+            )
+            hydratedReviewers.append(contentsOf: nextRequests.nodes.compactMap { $0?.requestedReviewer?.toModel() })
+            reviewerPageInfo = nextRequests.pageInfo
+            reviewerPages += 1
+        }
+
         var hydratedReviews = raw.reviews.nodes.compactMap { $0?.toModel() }
         var reviewPageInfo = raw.reviews.pageInfo
         var reviewPages = 1
 
         while reviewPageInfo?.hasNextPage == true,
-              let cursor = reviewPageInfo?.endCursor,
-              reviewPages < Self.maxPaginationPages
+              let cursor = reviewPageInfo?.endCursor
         {
+            if reviewPages >= Self.maxPaginationPages {
+                throw GitHubAPIError.paginationLimitExceeded
+            }
             let nextReviews = try await fetchMoreReviews(
                 host: host,
                 pullRequestID: raw.id,
@@ -349,9 +380,11 @@ final class GitHubAPIClient: Sendable {
         var threadPages = 1
 
         while threadPageInfo?.hasNextPage == true,
-              let cursor = threadPageInfo?.endCursor,
-              threadPages < Self.maxPaginationPages
+              let cursor = threadPageInfo?.endCursor
         {
+            if threadPages >= Self.maxPaginationPages {
+                throw GitHubAPIError.paginationLimitExceeded
+            }
             let nextConnection = try await fetchMoreReviewThreads(
                 host: host,
                 pullRequestID: raw.id,
@@ -369,9 +402,11 @@ final class GitHubAPIClient: Sendable {
             var commentPages = 1
 
             while commentPageInfo?.hasNextPage == true,
-                  let cursor = commentPageInfo?.endCursor,
-                  commentPages < Self.maxPaginationPages
+                  let cursor = commentPageInfo?.endCursor
             {
+                if commentPages >= Self.maxPaginationPages {
+                    throw GitHubAPIError.paginationLimitExceeded
+                }
                 let nextComments = try await fetchMoreThreadComments(
                     host: host,
                     threadID: thread.id,
@@ -385,7 +420,38 @@ final class GitHubAPIClient: Sendable {
             hydratedThreads.append(thread.toModel(comments: comments))
         }
 
-        return raw.toModel(reviews: hydratedReviews, reviewThreads: hydratedThreads)
+        return raw.toModel(
+            requestedReviewers: hydratedReviewers,
+            reviews: hydratedReviews,
+            reviewThreads: hydratedThreads
+        )
+    }
+
+    private func fetchMoreReviewRequests(
+        host: String,
+        pullRequestID: String,
+        after cursor: String
+    ) async throws -> GraphQLPullRequest.ReviewRequestConnection {
+        struct Variables: Encodable {
+            let pullRequestId: String
+            let cursor: String
+        }
+        struct ResponseData: Decodable {
+            struct Node: Decodable {
+                let reviewRequests: GraphQLPullRequest.ReviewRequestConnection?
+            }
+            let node: Node?
+        }
+
+        let data: ResponseData = try await executeGraphQL(
+            host: host,
+            query: Self.pullRequestReviewRequestsQuery,
+            variables: Variables(pullRequestId: pullRequestID, cursor: cursor)
+        )
+        guard let connection = data.node?.reviewRequests else {
+            throw GitHubAPIError.invalidResponse
+        }
+        return connection
     }
 
     private func fetchMoreReviews(
@@ -682,6 +748,21 @@ final class GitHubAPIClient: Sendable {
     }
     """
 
+    private static let reviewRequestFieldsFragment = """
+    requestedReviewer {
+      __typename
+      ... on User {
+        login
+        name
+        avatarUrl
+      }
+      ... on Team {
+        slug
+        teamName: name
+      }
+    }
+    """
+
     private static let pullRequestFieldsFragment = """
     id
     number
@@ -700,19 +781,12 @@ final class GitHubAPIClient: Sendable {
       avatarUrl
     }
     reviewRequests(first: 20) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
       nodes {
-        requestedReviewer {
-          __typename
-          ... on User {
-            login
-            name
-            avatarUrl
-          }
-          ... on Team {
-            slug
-            teamName: name
-          }
-        }
+        \(reviewRequestFieldsFragment)
       }
     }
     reviews(first: 50) {
@@ -756,6 +830,24 @@ final class GitHubAPIClient: Sendable {
       repository(owner: $owner, name: $name) {
         pullRequest(number: $number) {
           \(pullRequestFieldsFragment)
+        }
+      }
+    }
+    """
+
+    private static let pullRequestReviewRequestsQuery = """
+    query PullRequestReviewRequests($pullRequestId: ID!, $cursor: String!) {
+      node(id: $pullRequestId) {
+        ... on PullRequest {
+          reviewRequests(first: 50, after: $cursor) {
+            pageInfo {
+              hasNextPage
+              endCursor
+            }
+            nodes {
+              \(reviewRequestFieldsFragment)
+            }
+          }
         }
       }
     }
@@ -984,6 +1076,7 @@ private struct GraphQLPullRequest: Decodable {
         struct Node: Decodable {
             let requestedReviewer: GraphQLRequestedReviewer?
         }
+        let pageInfo: GraphQLPageInfo?
         let nodes: [Node?]
     }
     struct ReviewConnection: Decodable {
@@ -1013,6 +1106,7 @@ private struct GraphQLPullRequest: Decodable {
     let reviewThreads: ReviewThreadConnection
 
     func toModel(
+        requestedReviewers resolvedReviewers: [GitHubReviewer],
         reviews resolvedReviews: [GitHubReview],
         reviewThreads resolvedThreads: [GitHubReviewThread]
     ) -> GitHubPullRequest {
@@ -1030,7 +1124,7 @@ private struct GraphQLPullRequest: Decodable {
             updatedAt: GitHubAPIClient.parseISO8601(updatedAt),
             author: author?.toUser(),
             reviewDecision: reviewDecision,
-            requestedReviewers: reviewRequests.nodes.compactMap { $0?.requestedReviewer?.toModel() },
+            requestedReviewers: resolvedReviewers,
             reviews: resolvedReviews,
             reviewThreads: resolvedThreads
         )

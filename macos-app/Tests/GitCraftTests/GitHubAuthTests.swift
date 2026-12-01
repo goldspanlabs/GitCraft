@@ -246,6 +246,23 @@ final class GitHubOAuthClientTests: XCTestCase {
             XCTFail("Unexpected error: \(error)")
         }
     }
+
+    func testFetchAuthenticatedUserUsesEnterpriseHostURL() async throws {
+        let transport = StubHTTPTransport([
+            { request in
+                XCTAssertEqual(request.url?.absoluteString, "https://github.corp.example/api/v3/user")
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer ghp_enterprise")
+                return StubHTTPTransport.jsonResponse(body: [
+                    "login": "corpuser",
+                    "name": "Corp User",
+                ])
+            },
+        ])
+        let client = GitHubOAuthClient(fetch: { try await transport.fetch($0) })
+        let account = try await client.fetchAuthenticatedUser(token: "ghp_enterprise", host: "github.corp.example")
+        XCTAssertEqual(account.login, "corpuser")
+        XCTAssertEqual(account.host, "github.corp.example")
+    }
 }
 
 @MainActor
