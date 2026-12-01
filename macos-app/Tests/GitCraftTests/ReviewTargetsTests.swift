@@ -32,7 +32,31 @@ final class ReviewTargetsTests: XCTestCase {
             badge("topic", .localBranch),
         ]
 
-        XCTAssertEqual(ReviewTargets.choices(refs: refs), [topic, remote])
+        XCTAssertEqual(ReviewTargets.choices(refs: refs), [topic])
+    }
+
+    /// Right after a push, a branch and its remote copy are the same commit.
+    func testARemoteCopyOfALocalBranchOnTheSameCommitIsNotOfferedTwice() {
+        let pushed = [badge("topic", .localBranch), badge("origin/topic", .remoteBranch), badge("upstream/topic", .remoteBranch)]
+        XCTAssertEqual(ReviewTargets.choices(refs: pushed), [topic])
+
+        // A remote branch with no local one of that name is still offered, and so are
+        // different branches.
+        let remoteOnly = [badge("origin/topic", .remoteBranch)]
+        XCTAssertEqual(ReviewTargets.choices(refs: remoteOnly), [remote])
+        let different = [badge("topic", .localBranch), badge("origin/other", .remoteBranch)]
+        XCTAssertEqual(
+            ReviewTargets.choices(refs: different),
+            [topic, ReviewRefChoice(name: "origin/other", kind: .remote)])
+        // A branch whose name has a slash in it is told from a remote's.
+        let slashed = [badge("feature/x", .localBranch), badge("origin/feature/x", .remoteBranch)]
+        XCTAssertEqual(ReviewTargets.choices(refs: slashed), [ReviewRefChoice(name: "feature/x", kind: .local)])
+    }
+
+    func testTheMenuCommandTakesThePushedBranchOnItsCommit() {
+        let pushed = commit(refs: [badge("topic", .localBranch), badge("origin/topic", .remoteBranch)])
+
+        XCTAssertEqual(ReviewTargets.menuBarChoice(selected: pushed, currentBranch: "main"), topic)
     }
 
     func testASidebarBranchGivesItsChoice() {
@@ -86,7 +110,7 @@ final class ReviewTargetsTests: XCTestCase {
     }
 
     func testSeveralBranchesOrNoneFallBackToTheCheckedOutOne() {
-        let two = commit(refs: [badge("topic", .localBranch), badge("origin/topic", .remoteBranch)])
+        let two = commit(refs: [badge("topic", .localBranch), badge("other", .localBranch)])
 
         XCTAssertEqual(ReviewTargets.menuBarChoice(selected: two, currentBranch: "main"), main)
         XCTAssertEqual(

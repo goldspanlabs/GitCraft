@@ -2,13 +2,22 @@ import Foundation
 
 /// Which branches each way of starting a review offers.
 enum ReviewTargets {
-    /// The local and then remote branches on a commit. Tags are not reviewed.
+    /// The local and then remote branches on a commit. Tags are not reviewed. A remote branch
+    /// whose local namesake is on the commit too, as after a push, is the same review, so only
+    /// the local one is offered.
     static func choices(refs: [RefBadge]) -> [ReviewRefChoice] {
+        let locals = Set(refs.filter { $0.kind == .localBranch }.map(\.name))
         func branches(_ kind: RefKind, as choiceKind: ReviewRefKind) -> [ReviewRefChoice] {
             refs.filter { $0.kind == kind && !isRemoteHead($0.name, kind: choiceKind) }
+                .filter { choiceKind == .local || !locals.contains(branchName(ofRemote: $0.name)) }
                 .map { ReviewRefChoice(name: $0.name, kind: choiceKind) }
         }
         return branches(.localBranch, as: .local) + branches(.remoteBranch, as: .remote)
+    }
+
+    /// `topic` for `origin/topic`: what follows the remote's name.
+    private static func branchName(ofRemote name: String) -> String {
+        name.split(separator: "/", maxSplits: 1).last.map(String.init) ?? name
     }
 
     static func choice(for branch: BranchInfo) -> ReviewRefChoice? {

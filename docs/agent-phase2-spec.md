@@ -460,7 +460,7 @@ The design's UX section is the source. This section settles what it left open an
 
 ### Entry points
 
-1. **Graph context menu.** `CommitTableView.menuNeedsUpdate` adds `Review '<branch>'…` on rows with a local or remote branch head, as a submenu when there are several. Tags are not offered. It stays enabled during a merge, rebase, cherry-pick, or revert, because reviewing does not touch the checkout.
+1. **Graph context menu.** `CommitTableView.menuNeedsUpdate` adds `Review '<branch>'…` on rows with a local or remote branch head, as a submenu when there are several. A remote branch whose local namesake is on the same row (as after a push) is not offered as well. Tags are not offered. It stays enabled during a merge, rebase, cherry-pick, or revert, because reviewing does not touch the checkout.
 2. **Sidebar branch rows.** The same entry on local and remote branch rows.
 3. **Menu bar.** `Review Branch…` in `RepositoryCommands.swift`, ⇧⌘R. The existing code defines only ⌘R (in `GitCraftApp.swift`) with the R key, so ⇧⌘R is free. P5 re-checks it with a search of all `.keyboardShortcut` calls and `NSMenuItem.keyEquivalent` values before merging. The command acts on the selected branch, else the checked-out one.
 4. **Show Reviews** in the same menu reopens the tab.
