@@ -577,3 +577,22 @@ fn a_long_last_reply_on_a_resolved_comment_is_cut() {
     assert!(p.stdin.contains("[cut]"));
     assert!(!p.stdin.contains(&"z".repeat(501)));
 }
+
+#[test]
+fn a_prompt_says_which_comments_it_sent() {
+    let comments = [
+        comment("a", CommentOrigin::Agent, CommentStatus::Open),
+        comment("b", CommentOrigin::Agent, CommentStatus::Resolved),
+        comment("c", CommentOrigin::Human, CommentStatus::Open),
+    ];
+    let review = build_review_prompt(&ctx(), ReviewDepth::Quick, &comments, &[]);
+    assert_eq!(review.sent_comment_ids, ["a", "c"]);
+    let follow = build_follow_up_prompt(
+        &ctx(),
+        ReviewDepth::Quick,
+        &comments[2],
+        &[],
+        &message_on("c", "why?"),
+    );
+    assert_eq!(follow.sent_comment_ids, ["c"]);
+}

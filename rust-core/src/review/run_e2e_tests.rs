@@ -13,13 +13,15 @@ use std::{
 
 use super::{
     context::{ContextRequest, RefChoice, RefKind},
+    lifecycle::ReviewRunResult,
     parse::{parse_review_result, ParsedFinding, ReviewedFiles},
     prompt::{build_review_prompt, ReviewPrompt},
     snapshot::{SnapshotFile, SnapshotHeader},
     store::{NewSnapshot, ReviewStore},
     worktree_run::{ReviewWorktree, TamperCheck},
-    Comment, CommentStatus, NewReview, Report, Resolver, ReviewAgent, ReviewDepth, ReviewRun,
-    ReviewSettings, RunKind, RunOutcome, SnapshotKey,
+    Comment, CommentStatus, Message, MessageKind, MessageRole, MessageState, NewReview, Pointer,
+    Report, Resolver, ReviewAgent, ReviewDepth, ReviewRun, ReviewSettings, RunKind, RunOutcome,
+    SnapshotKey,
 };
 use crate::{
     agents::{
@@ -86,6 +88,17 @@ fn fixture() -> Fixture {
 impl Fixture {
     /// A stand-in for `adapter` that does `before` and then answers.
     fn request(&self, adapter: AgentAdapter, before: &str, answer: &str) -> RunRequest {
+        let script = self.stand_in(adapter, before, answer);
+        build_review_request(
+            options(adapter, Some(script)),
+            prompt(),
+            self.tree.path().to_string_lossy().into_owned(),
+        )
+        .unwrap()
+    }
+
+    /// Writes the stand-in program and returns its path.
+    fn stand_in(&self, adapter: AgentAdapter, before: &str, answer: &str) -> String {
         let answer_file = self.bin.path().join("answer.json");
         fs::write(&answer_file, answer).unwrap();
         let reply = match adapter {
@@ -107,12 +120,112 @@ impl Fixture {
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        build_review_request(
-            options(adapter, Some(script.to_string_lossy().into_owned())),
-            prompt(),
-            self.tree.path().to_string_lossy().into_owned(),
-        )
-        .unwrap()
+        script.to_string_lossy().into_owned()
+    }
+
+    /// A review of the fixture's branch, saved through the session.
+    fn review(&self) -> super::Review {
+        let local = |name: &str| RefChoice {
+            name: name.into(),
+            kind: RefKind::Local,
+        };
+        self.session
+            .create_review(
+                local("topic"),
+                local("main"),
+                ReviewSettings {
+                    agent: ReviewAgent {
+                        adapter: "claude_code".into(),
+                        profile_id: None,
+                        model: None,
+                        effort: None,
+                        depth: ReviewDepth::Standard,
+                    },
+                    focus: Default::default(),
+                    context_text: String::new(),
+                },
+            )
+            .unwrap()
+    }
+}
+
+/// A message from the user on a comment.
+fn question(comment_id: &str, text: &str) -> Message {
+    Message {
+        id: String::new(),
+        review_id: String::new(),
+        role: MessageRole::User,
+        kind: MessageKind::Text,
+        text: text.into(),
+        pointer: Some(Pointer {
+            comment_id: Some(comment_id.into()),
+            path: None,
+            line_start: None,
+            line_end: None,
+        }),
+        state: MessageState::Sent,
+        run_id: None,
+        created_at_ms: 0,
+    }
+}
+
+#[test]
+fn a_whole_review_and_follow_up_through_the_supervisor() {
+    for adapter in AgentAdapter::ALL {
+        let f = fixture();
+        let review = f.review();
+        let answer = ANSWER.replace(
+            r#""confidence":0.5}]}"#,
+            r#""confidence":0.5}],"prior":[]}"#,
+        );
+        let script = f.stand_in(adapter, "", &answer);
+        let prepared = f
+            .session
+            .prepare_review_run(&review.id, options(adapter, Some(script)))
+            .unwrap();
+        let snapshot = run(prepared.request.clone());
+        let result = f
+            .session
+            .finish_review_run(&review.id, &prepared.run_id, snapshot)
+            .unwrap();
+        assert!(
+            matches!(result, ReviewRunResult::Saved { .. }),
+            "{result:?}"
+        );
+
+        let store = f.session.review_store();
+        let comment = store.read_review(&review.id).unwrap().comments[0]
+            .id
+            .clone();
+        let message = store
+            .append_message(&review.id, question(&comment, "Why?"))
+            .unwrap();
+        let script = f.stand_in(adapter, "", r#"{"answer":"Because.","proposals":[]}"#);
+        let prepared = f
+            .session
+            .prepare_follow_up_run(&review.id, &message.id, options(adapter, Some(script)))
+            .unwrap();
+        let snapshot = run(prepared.request.clone());
+        let result = f
+            .session
+            .finish_review_run(&review.id, &prepared.run_id, snapshot)
+            .unwrap();
+        assert!(
+            matches!(result, ReviewRunResult::Saved { .. }),
+            "{result:?}"
+        );
+
+        let detail = store.read_review(&review.id).unwrap();
+        assert_eq!(detail.comments.len(), 1);
+        let said: Vec<&str> = detail
+            .conversation
+            .messages
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect();
+        assert_eq!(said, ["Why?", "Because."], "{adapter:?}");
+        assert!(f.session.abandoned_review_worktrees().unwrap() == ["run-1"]); // the fixture's own
+        f.session.remove_review_worktree(f.tree).unwrap();
     }
 }
 
@@ -134,6 +247,7 @@ fn prompt() -> ReviewPrompt {
         instruction: "Review this.".into(),
         stdin: "the data".into(),
         delimiter: "0123".into(),
+        sent_comment_ids: vec![],
     }
 }
 
@@ -372,6 +486,8 @@ fn a_report_that_a_comment_is_fixed_resolves_it_in_the_store() {
                 summary: None,
                 suggested_verdict: None,
                 counts: None,
+                owner: None,
+                raw_output: None,
             },
         )
         .unwrap();
@@ -484,4 +600,117 @@ fn real_codex_reviews_a_branch_and_its_commands_carry_the_runs_name() {
             .contains("name=gitcraft-review-run-1"),
         "the shell did not get the run's environment"
     );
+}
+
+/// A reply in a comment's thread from the real program. It asks for the follow-up answer's
+/// schema, which a review run does not use.
+fn real_follow_up(adapter: AgentAdapter, model: &str) {
+    let probe = probe_agent(adapter, None, vec![], vec![]);
+    let f = fixture();
+    let review = f.review();
+    let store = f.session.review_store();
+    // A finished review to ask about, with nothing found, and a comment of the user's.
+    let record = store
+        .record_run(
+            &review.id,
+            ReviewRun {
+                id: String::new(),
+                review_id: String::new(),
+                kind: RunKind::Review,
+                supervisor_run_id: None,
+                head_oid: review.head_oid.clone(),
+                base_oid: review.base_oid.clone(),
+                merge_base_oid: review.merge_base_oid.clone(),
+                state: RunOutcome::Running,
+                started_at_ms: Some(1),
+                finished_at_ms: None,
+                model_used: None,
+                input_tokens: None,
+                output_tokens: None,
+                error: None,
+                dropped_items: 0,
+                summary: None,
+                suggested_verdict: None,
+                counts: None,
+                owner: None,
+                raw_output: None,
+            },
+        )
+        .unwrap();
+    let nothing = parse_review_result(
+        r#"{"summary":"s","findings":[]}"#,
+        &ReviewedFiles::default(),
+        false,
+        &[],
+    );
+    let mut finished = record;
+    finished.state = RunOutcome::Succeeded;
+    store
+        .apply_review_result(&review.id, finished, nothing, &[])
+        .unwrap();
+    let mut mine = earlier_comment();
+    mine.origin = super::CommentOrigin::Human;
+    mine.run_id = None;
+    mine.commit_oid = review.head_oid.clone();
+    let mine = store.add_comment(&review.id, mine).unwrap();
+    let message = store
+        .append_message(
+            &review.id,
+            question(
+                &mine.id,
+                "Does line 1 of b.txt read bravo? Answer in one sentence.",
+            ),
+        )
+        .unwrap();
+
+    let mut chosen = options(adapter, probe.binary_path);
+    chosen.binary_version = probe.version;
+    chosen.depth = ReviewDepth::Quick;
+    chosen.model = Some(model.into());
+    chosen.effort = Some("low".into());
+    let prepared = f
+        .session
+        .prepare_follow_up_run(&review.id, &message.id, chosen)
+        .unwrap();
+    let supervisor = AgentSupervisor::new(1);
+    let id = supervisor.start_run(prepared.request.clone()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let snapshot = loop {
+        let snapshot = supervisor.snapshot(&id).unwrap();
+        if snapshot.state.is_finished() {
+            break snapshot;
+        }
+        assert!(Instant::now() < deadline, "still running");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    println!("{snapshot:?}");
+    assert_eq!(snapshot.state, RunState::Succeeded, "{snapshot:?}");
+    // Plain words would be accepted as a reply, so check the schema was followed.
+    let text = snapshot.result_text.clone().unwrap();
+    let value: serde_json::Value = serde_json::from_str(text.trim()).expect(&text);
+    assert!(
+        value["answer"].is_string() && value["proposals"].is_array(),
+        "{text}"
+    );
+    let result = f
+        .session
+        .finish_review_run(&review.id, &prepared.run_id, snapshot)
+        .unwrap();
+    assert!(
+        matches!(result, ReviewRunResult::Saved { .. }),
+        "{result:?}"
+    );
+    f.session.remove_review_worktree(f.tree).unwrap();
+}
+
+#[test]
+#[ignore = "runs the real claude program"]
+fn real_claude_answers_a_follow_up() {
+    real_follow_up(AgentAdapter::ClaudeCode, "haiku");
+}
+
+#[test]
+#[ignore = "runs the real codex program"]
+fn real_codex_answers_a_follow_up() {
+    real_follow_up(AgentAdapter::Codex, "gpt-6-luna");
 }

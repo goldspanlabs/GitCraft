@@ -290,6 +290,8 @@ fn reviewed(id: &str) -> ReviewRun {
         summary: None,
         suggested_verdict: None,
         counts: None,
+        owner: None,
+        raw_output: None,
     }
 }
 

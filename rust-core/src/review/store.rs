@@ -18,7 +18,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use super::{
     model::*,
-    parse::ParsedReview,
+    parse::{ParsedFollowUp, ParsedReview},
     snapshot::{self, is_oid, SnapshotHeader},
 };
 use crate::GitCraftError;
@@ -99,6 +99,9 @@ enum FileProblem {
     Missing,
     Newer(u32),
     Damaged(String),
+    /// It could not be opened or read, which says nothing about what it holds, such as when
+    /// permission is missing or the system is out of file handles. It is never moved.
+    Unreadable(String),
 }
 
 impl FileProblem {
@@ -108,6 +111,9 @@ impl FileProblem {
             FileProblem::Newer(_) => GitCraftError::message(
                 "This review was made by a newer version of GitCraft, so it was left unchanged.",
             ),
+            FileProblem::Unreadable(reason) => GitCraftError::message(format!(
+                "The review's {what} could not be read ({reason}). It was left as it is."
+            )),
             FileProblem::Damaged(reason) => GitCraftError::message(format!(
                 "The review's {what} could not be read ({reason}). The file was kept, renamed to end in .corrupt."
             )),
@@ -199,7 +205,7 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, FileProblem> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err(FileProblem::Missing),
-        Err(err) => return Err(FileProblem::Damaged(err.to_string())),
+        Err(err) => return Err(FileProblem::Unreadable(err.to_string())),
     };
     let value: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|e| FileProblem::Damaged(e.to_string()))?;
@@ -560,6 +566,7 @@ impl ReviewStore {
                         Err(FileProblem::Missing) => ReviewProblem::Damaged {
                             reason: "the main file is missing".into(),
                         },
+                        Err(FileProblem::Unreadable(reason)) => ReviewProblem::Damaged { reason },
                         Err(FileProblem::Damaged(reason)) => {
                             self.quarantine::<Review>(&path, false);
                             ReviewProblem::Damaged { reason }
@@ -778,9 +785,23 @@ impl ReviewStore {
         })
     }
 
-    /// Replaces a run's record. A run that has finished cannot be changed again.
+    /// Replaces a run's record. A run that has finished cannot be changed again. A review run
+    /// cannot be marked succeeded here: only `apply_review_result` does that, with what the
+    /// run found.
     pub fn update_run(&self, id: &str, run: ReviewRun) -> Result<(), GitCraftError> {
-        self.mutate(id, |store, dir, review| store.replace_run(dir, review, run))
+        self.mutate(id, |store, dir, review| {
+            let runs: Vec<ReviewRun> = store.read_list(dir, "runs.json")?;
+            let saves_success = run.state == RunOutcome::Succeeded
+                && runs
+                    .iter()
+                    .any(|r| r.id == run.id && r.kind == RunKind::Review && r.state.is_active());
+            if saves_success {
+                return Err(GitCraftError::message(
+                    "A review run succeeds only when its result is saved.",
+                ));
+            }
+            store.replace_run(dir, review, run)
+        })
     }
 
     /// For callers inside `mutate`: replaces an active run's record.
@@ -939,6 +960,249 @@ impl ReviewStore {
         });
         self.write_list_noted(dir, "comments.json", comments, notes)?;
         Ok(done)
+    }
+
+    /// Fails the active runs whose owner is not alive. A run whose result or reply was saved
+    /// is not one of them: it is completed from what was saved. Returns how many were failed.
+    pub fn fail_abandoned_runs(
+        &self,
+        id: &str,
+        alive: &dyn Fn(&str) -> bool,
+    ) -> Result<u32, GitCraftError> {
+        let dir = self.review_dir(id)?;
+        let runs: Vec<ReviewRun> = self.read_list_with(&dir, "runs.json", false)?;
+        // Looked at first, so that opening a review does not count as changing it.
+        if !runs.iter().any(|r| r.state.is_active()) {
+            return Ok(0);
+        }
+        self.mutate(id, |store, dir, _| {
+            let mut runs: Vec<ReviewRun> = store.read_list(dir, "runs.json")?;
+            let mut failed = 0;
+            let mut changed = false;
+            for run in runs.iter_mut().filter(|r| r.state.is_active()) {
+                if run.owner.as_deref().is_some_and(alive) {
+                    continue;
+                }
+                changed = true;
+                if let Some(saved) = store.saved_outcome(dir, run)? {
+                    *run = saved;
+                    continue;
+                }
+                run.state = RunOutcome::Failed;
+                run.error = Some("GitCraft quit while this review was running.".into());
+                run.finished_at_ms = Some(now_ms());
+                failed += 1;
+            }
+            if changed {
+                store.write_list(dir, "runs.json", runs)?;
+            }
+            Ok(failed)
+        })
+    }
+
+    /// Records an active run as cancelled, unless its result or reply was already saved, which
+    /// then stands. Returns the record as it ended up.
+    pub fn cancel_run(&self, id: &str, run_id: &str) -> Result<ReviewRun, GitCraftError> {
+        self.mutate(id, |store, dir, _| {
+            let mut runs: Vec<ReviewRun> = store.read_list(dir, "runs.json")?;
+            let run = runs
+                .iter_mut()
+                .find(|r| r.id == run_id)
+                .ok_or_else(|| GitCraftError::message("That run is not part of this review."))?;
+            if !run.state.is_active() {
+                return Ok(run.clone());
+            }
+            *run = match store.saved_outcome(dir, run)? {
+                Some(saved) => saved,
+                None => ReviewRun {
+                    state: RunOutcome::Cancelled,
+                    finished_at_ms: Some(now_ms()),
+                    ..run.clone()
+                },
+            };
+            let ended = run.clone();
+            store.write_list(dir, "runs.json", runs)?;
+            Ok(ended)
+        })
+    }
+
+    /// Records an active run from the result or reply already saved for it, if there is one,
+    /// and returns it. Nothing changes when there is none.
+    pub fn complete_saved_run(
+        &self,
+        id: &str,
+        run_id: &str,
+    ) -> Result<Option<ReviewRun>, GitCraftError> {
+        self.mutate(id, |store, dir, _| {
+            let mut runs: Vec<ReviewRun> = store.read_list(dir, "runs.json")?;
+            let Some(run) = runs
+                .iter_mut()
+                .find(|r| r.id == run_id && r.state.is_active())
+            else {
+                return Ok(None);
+            };
+            let Some(saved) = store.saved_outcome(dir, run)? else {
+                return Ok(None);
+            };
+            *run = saved.clone();
+            store.write_list(dir, "runs.json", runs)?;
+            Ok(Some(saved))
+        })
+    }
+
+    /// What an active run came to, if that was saved before its record could be. A file that
+    /// cannot be read is an error: it must not be taken to hold nothing, or a run that
+    /// succeeded would be ended for good as one that did not. For callers inside `mutate`.
+    fn saved_outcome(
+        &self,
+        dir: &Path,
+        run: &ReviewRun,
+    ) -> Result<Option<ReviewRun>, GitCraftError> {
+        match run.kind {
+            // Not through `read_list`, which would move a file it cannot read out of the way.
+            RunKind::Review => {
+                match read_json::<ListFile<serde_json::Value>>(&dir.join("comments.json")) {
+                    Ok(list) => Ok(list
+                        .results
+                        .into_iter()
+                        .map(|result| result.run)
+                        .find(|saved| saved.id == run.id)),
+                    Err(FileProblem::Missing) => Ok(None),
+                    Err(problem) => Err(problem.into_error("comments.json")),
+                }
+            }
+            RunKind::FollowUp => Ok(has_answer(&self.read_conversation(dir)?, &run.id).then(
+                || ReviewRun {
+                    state: RunOutcome::Succeeded,
+                    finished_at_ms: Some(now_ms()),
+                    ..run.clone()
+                },
+            )),
+        }
+    }
+
+    /// The active runs of a review, from its runs file alone, so that they can be told even
+    /// when the rest of the review cannot be opened. A runs file that cannot be read is an
+    /// error, and is left where it is.
+    pub fn active_runs(&self, id: &str) -> Result<Vec<ReviewRun>, GitCraftError> {
+        let path = self.review_dir(id)?.join("runs.json");
+        match read_json::<ListFile<ReviewRun>>(&path) {
+            Ok(list) => Ok(list
+                .items
+                .into_iter()
+                .filter(|r| r.state.is_active())
+                .collect()),
+            Err(FileProblem::Missing) => Ok(Vec::new()),
+            Err(problem) => Err(problem.into_error("runs.json")),
+        }
+    }
+
+    /// Stores a follow-up that succeeded: its proposals, that the message it answers was
+    /// delivered, and the reply in that message's thread. It changes no comment. Applying the
+    /// same run again adds only what is missing. If the comment was removed, nothing is added
+    /// and the run is recorded, and returned, as failed.
+    pub fn apply_follow_up(
+        &self,
+        id: &str,
+        run: ReviewRun,
+        parsed: ParsedFollowUp,
+        message_id: &str,
+    ) -> Result<ReviewRun, GitCraftError> {
+        if run.kind != RunKind::FollowUp || run.state != RunOutcome::Succeeded {
+            return Err(GitCraftError::message(
+                "Only a follow-up that succeeded has a reply to save.",
+            ));
+        }
+        check_text("answer", &parsed.answer, MAX_TEXT_BYTES)?;
+        self.mutate(id, |store, dir, review| {
+            let runs: Vec<ReviewRun> = store.read_list(dir, "runs.json")?;
+            let stored = runs
+                .into_iter()
+                .find(|r| r.id == run.id && r.kind == RunKind::FollowUp)
+                .ok_or_else(|| {
+                    GitCraftError::message("That follow-up is not part of this review.")
+                })?;
+            let conversation = store.read_conversation(dir)?;
+            let answered = has_answer(&conversation, &run.id);
+            if !stored.state.is_active() {
+                return if answered {
+                    Ok(stored)
+                } else {
+                    Err(GitCraftError::message("That run has already finished."))
+                };
+            }
+            let question = conversation
+                .messages
+                .iter()
+                .find(|m| m.id == message_id)
+                .ok_or_else(|| GitCraftError::message("That message no longer exists."))?;
+            if !answered {
+                // Checked under the lock: the user may have removed the comment meanwhile.
+                // A reply saved before that stays as it is.
+                let about = question
+                    .pointer
+                    .as_ref()
+                    .and_then(|p| p.comment_id.as_ref());
+                let comments: Vec<Comment> = store.read_list(dir, "comments.json")?;
+                if !comments.iter().any(|c| Some(&c.id) == about) {
+                    let ended = ReviewRun {
+                        state: RunOutcome::Failed,
+                        error: Some("The comment this reply was about no longer exists.".into()),
+                        review_id: id.to_owned(),
+                        ..run
+                    };
+                    store.replace_run(dir, review, ended.clone())?;
+                    return Ok(ended);
+                }
+                let mut entries = Vec::new();
+                for proposal in &parsed.proposals {
+                    let mut proposal = proposal.clone().into_proposal(&run.id);
+                    // Left from an attempt that stopped before the reply was written.
+                    let saved = conversation.proposals.iter().any(|p| {
+                        p.run_id == proposal.run_id
+                            && p.kind == proposal.kind
+                            && p.target_comment_id == proposal.target_comment_id
+                            && p.new_title == proposal.new_title
+                            && p.new_rationale == proposal.new_rationale
+                            && p.new_severity == proposal.new_severity
+                    });
+                    if !saved {
+                        proposal.id = new_id()?;
+                        proposal.review_id = id.to_owned();
+                        entries.push(ConversationEntry::Proposal(Box::new(proposal)));
+                    }
+                }
+                if question.state != MessageState::Delivered {
+                    entries.push(ConversationEntry::MessageDelivered {
+                        message_id: message_id.to_owned(),
+                    });
+                }
+                // Last, so that its presence says the rest was written.
+                entries.push(ConversationEntry::Message(Message {
+                    id: new_id()?,
+                    review_id: id.to_owned(),
+                    role: MessageRole::Agent,
+                    kind: MessageKind::Answer,
+                    text: parsed.answer.clone(),
+                    pointer: question.pointer.clone(),
+                    state: MessageState::Sent,
+                    run_id: Some(run.id.clone()),
+                    created_at_ms: now_ms(),
+                }));
+                store.append_entries(dir, &entries)?;
+            }
+            let done = ReviewRun {
+                review_id: id.to_owned(),
+                head_oid: stored.head_oid,
+                base_oid: stored.base_oid,
+                merge_base_oid: stored.merge_base_oid,
+                started_at_ms: stored.started_at_ms,
+                dropped_items: parsed.dropped_items,
+                ..run
+            };
+            store.replace_run(dir, review, done.clone())?;
+            Ok(done)
+        })
     }
 
     // ----- comments -----
@@ -1182,9 +1446,21 @@ impl ReviewStore {
     /// Adds one line. A line is one `write`, followed by a sync. If a crash left the last line
     /// without its newline, a newline goes first so the new entry is not glued onto it.
     fn append_entry(&self, dir: &Path, entry: &ConversationEntry) -> Result<(), GitCraftError> {
+        self.append_entries(dir, std::slice::from_ref(entry))
+    }
+
+    /// Adds several lines as one `write`, in order.
+    fn append_entries(
+        &self,
+        dir: &Path,
+        entries: &[ConversationEntry],
+    ) -> Result<(), GitCraftError> {
         let path = dir.join("conversation.jsonl");
-        let mut line = serde_json::to_string(entry).map_err(GitCraftError::from_display)?;
-        line.push('\n');
+        let mut line = String::new();
+        for entry in entries {
+            line.push_str(&serde_json::to_string(entry).map_err(GitCraftError::from_display)?);
+            line.push('\n');
+        }
         // Reads and writes both work on this handle, and every write goes to the end. Only the
         // last byte is looked at, so a long conversation does not cost a read of all of it
         // for each new entry.
@@ -1380,6 +1656,14 @@ impl ReviewStore {
             )
         })
     }
+}
+
+/// Whether the reply of follow-up `run_id` is saved.
+fn has_answer(conversation: &Conversation, run_id: &str) -> bool {
+    conversation
+        .messages
+        .iter()
+        .any(|m| m.role == MessageRole::Agent && m.run_id.as_deref() == Some(run_id))
 }
 
 fn validate_comment(comment: &Comment) -> Result<(), GitCraftError> {
