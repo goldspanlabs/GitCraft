@@ -37,6 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // UI tests that don't open a fixture still must not reach GitHub.
         if UserDefaults.standard.string(forKey: "UITestGitAvailability") == nil {
             Task { await UpdateChecker.shared.checkAutomatically() }
+            Task { await GitHubAuthManager.shared.restoreSession() }
         }
         workspace.deferTabRestore()
         Task { @MainActor in

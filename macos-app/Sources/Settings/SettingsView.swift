@@ -14,6 +14,7 @@ struct SettingsView: View {
     static let generalTab = "general"
     static let gitTab = "git"
     static let agentsTab = "agents"
+    static let githubTab = "github"
 
     @AppStorage(SettingsView.tabKey) private var selectedTab = SettingsView.generalTab
     @AppStorage(AppearancePreference.storageKey)
@@ -33,6 +34,9 @@ struct SettingsView: View {
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("agents-settings")
                 .tag(Self.agentsTab)
+            GitHubSettingsView()
+                .tabItem { Label("GitHub", systemImage: "person.crop.circle") }
+                .tag(Self.githubTab)
         }
         .preferredColorScheme((AppearancePreference(rawValue: appearanceRaw) ?? .system).colorScheme)
     }
