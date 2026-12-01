@@ -21,6 +21,11 @@ final class ReviewTabModel: ObservableObject {
 
     typealias Exporter = @Sendable (_ session: RepoSession, _ reviewID: String) throws -> String
 
+    /// Saves a reply and returns its id.
+    typealias Poster = @Sendable (
+        _ session: RepoSession, _ reviewID: String, _ commentID: String, _ text: String
+    ) throws -> String
+
     /// The review shown last, for each repository.
     static let shownKey = "shownReviews"
 
@@ -38,6 +43,8 @@ final class ReviewTabModel: ObservableObject {
     @Published private(set) var leftoversAsked: [ReviewLeftoverWorktree]?
     /// The comments whose resolution is being saved.
     @Published private(set) var changing: Set<String> = []
+    /// The comments whose reply is being saved.
+    @Published private(set) var posting: Set<String> = []
     /// The review whose prompt was just copied.
     @Published private(set) var copiedID: String?
     @Published var selectedPath: String?
@@ -54,6 +61,10 @@ final class ReviewTabModel: ObservableObject {
     private let exporter: Exporter
     /// The writes under way, by comment, which a copy waits for.
     private var saves: [String: Task<Void, Error>] = [:]
+    private let poster: Poster
+    private var posts: [String: Task<String, Error>] = [:]
+    /// What is typed under each comment, kept for as long as the tab is.
+    private var drafts: [String: ReviewDraft] = [:]
     private let copy: @MainActor (String) -> Void
     private let copiedFor: Duration
     /// Counts copies, so that an earlier one neither overwrites a later one nor cuts its
@@ -78,7 +89,7 @@ final class ReviewTabModel: ObservableObject {
 
     init(
         session: RepoSession, defaults: UserDefaults = .standard, loader: Loader? = nil,
-        saver: Saver? = nil, exporter: Exporter? = nil,
+        saver: Saver? = nil, exporter: Exporter? = nil, poster: Poster? = nil,
         copy: @escaping @MainActor (String) -> Void = { Clipboard.copy($0) },
         copiedFor: Duration = .seconds(2)
     ) {
@@ -89,6 +100,9 @@ final class ReviewTabModel: ObservableObject {
             _ = try $0.setReviewCommentStatus(reviewId: $1, commentId: $2, status: $3)
         }
         self.exporter = exporter ?? { try $0.exportReviewPrompt(reviewId: $1, commentIds: nil) }
+        self.poster = poster ?? {
+            try $0.addReviewMessage(reviewId: $1, commentId: $2, text: $3).id
+        }
         self.copy = copy
         self.copiedFor = copiedFor
     }
@@ -281,6 +295,44 @@ final class ReviewTabModel: ObservableObject {
         return saved
     }
 
+    /// The reply box of a comment. Always the same one, and not published, so that asking for
+    /// it changes nothing.
+    func draft(for commentID: String) -> ReviewDraft {
+        if let draft = drafts[commentID] { return draft }
+        let draft = ReviewDraft()
+        drafts[commentID] = draft
+        return draft
+    }
+
+    /// Saves what is typed under a comment of the shown review as a reply, and empties the box.
+    /// Nil if there was nothing to send or it could not be saved, which leaves the box as it is.
+    func post(_ commentID: String) async -> String? {
+        let draft = draft(for: commentID)
+        let text = draft.text
+        guard let reviewID = shownID, !posting.contains(commentID),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        posting.insert(commentID)
+        defer { posting.remove(commentID) }
+        failure = nil
+        let session = self.session
+        let poster = self.poster
+        let write = Task.detached { try poster(session, reviewID, commentID, text) }
+        posts[commentID] = write
+        defer { posts[commentID] = nil }
+        let messageID: String
+        do {
+            messageID = try await write.value
+        } catch {
+            if shownID == reviewID { failure = error.displayMessage }
+            return nil
+        }
+        // Anything typed since is the next reply.
+        if draft.text == text { draft.text = "" }
+        await reload(force: true)
+        return messageID
+    }
+
     /// Puts the shown review's unresolved comments on the clipboard, as a prompt for a coding
     /// agent.
     func copyPrompt() async {
@@ -292,6 +344,8 @@ final class ReviewTabModel: ObservableObject {
         let this = copies
         // A comment just resolved must not go out as unresolved.
         for save in Array(saves.values) { _ = await save.result }
+        // Nor may a reply just sent be left behind.
+        for post in Array(posts.values) { _ = await post.result }
         let session = self.session
         let exporter = self.exporter
         do {

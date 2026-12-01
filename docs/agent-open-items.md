@@ -11,16 +11,16 @@ Everything the agent pull requests and specs left open, kept in one place so it 
 | ID | Item | From | Checked |
 |---|---|---|---|
 | C1 | Creating a review confirms the head and base commits but not the merge base shown in the sheet. Deepening a shallow clone can change the diff and skip a newly needed size confirmation. Unresolved review thread. | #99 | yes |
-| C2 | A message added just as a run starts can be saved as sent instead of queued. No screen sends messages yet (P9). | #98 | yes |
+| C2 | A reply sent just as a run starts can be saved as queued. It shows in the thread and in *Copy as Prompt*, but the reviewer is not given a queued message when a later reply on the comment is asked about. | #98 | yes |
 | C3 | At most 500 earlier comments can be reported on in one run. | #96 | yes |
 | C4 | A collapsed or same-commit comment's placement can fall back to an old place. | #96 | no |
-| C5 | A run may fail to save if the linked worktree it started from is removed during it. | #101 | no |
 | C6 | A run missing from its record leaves its worktree to the leftover list. | #97 | no |
 | C7 | If recording a failed preparation also fails, the run stays running until the app quits. | #97 | no |
 | C8 | One unreadable review stops the leftover-worktree list from loading. | #97 | no |
 | C9 | A worktree can briefly be listed as left over while its run is saved, and the notice can flash as a run ends. | #97, #98, #101 | no |
 | C10 | A second running copy of the app shows a change only when its Review tab is next selected, and keeps showing an earlier failure after the other copy's later run ended. | #101 | no |
 | C11 | A comment written by a person would be labelled "Reviewer". The app cannot create one yet. | #101 | no |
+| C12 | A lone carriage return in a quoted reply or explanation is not split into quoted lines in *Copy as Prompt*. | P9a | no |
 
 ## 2. Review screens
 
@@ -47,6 +47,10 @@ Everything the agent pull requests and specs left open, kept in one place so it 
 | U20 | A resolved or reopened comment's card and counts change only once the whole review is read again, which is slow on a large one (see F1). | P8 | no |
 | U21 | A card opened by hand may show for one frame as resolved and still open before it collapses. | P8 | no |
 | U22 | The header shifts while *Copy as Prompt* reads *Copied*. | P8 | no |
+| U23 | A reply box loses the keyboard, keeping its text, when the diff is laid out again: a refresh that changes the file, or lines opened. | P9a | no |
+| U24 | Why a reply failed is forgotten when the app quits. | P9a | no |
+| U25 | A reply under way shows only on its card, so it is out of sight on another file. The quit question calls it a review. | P9a | no |
+| U26 | *Not answered* and **Ask again** can show for a frame after **Comment**, before the run is set. | P9a | no |
 
 ## 3. Performance and cleanup
 
@@ -72,7 +76,6 @@ Everything the agent pull requests and specs left open, kept in one place so it 
 | T7 | Agent screens by hand on macOS 15 | macOS 15 |
 | T8 | fish in the login-shell lookup | fish |
 | T9 | Wording of the Keychain permission prompt after an update; deleting a Keychain item with prompts allowed | Ad-hoc build |
-| T10 | The follow-up schema as it stands since re-reviews, against both agents | Real agents |
 | T11 | Real gateway through `ANTHROPIC_BASE_URL` (deferred) | A gateway account |
 | T12 | Claude on Bedrock or Vertex, admin-managed settings, MCP servers set by an administrator | Those accounts |
 | T13 | Codex review with a profile's API key or a custom provider (`--ignore-user-config` drops providers) | A key or gateway |
@@ -81,6 +84,8 @@ Everything the agent pull requests and specs left open, kept in one place so it 
 | T16 | Whether the Codex sandbox can reach a local socket, the clipboard, or a Keychain item | Targeted tests |
 | T17 | Cost of Quick and Thorough depth, and of a follow-up by replay | More runs |
 | T18 | A very large repository (worktree time and size), and a repository on an external volume | Such a setup |
+| T19 | In the running app: resolve, unresolve, *Copy as Prompt* and paste, click into a reply box and type, send, cancel, and ask again | A hand check |
+| T20 | git 2.39 to 2.44 with `safe.bareRepository=explicit`: review runs now read refs with Git run inside the shared `.git`, which those versions may refuse. Passing `--git-dir` would avoid it | An old git |
 
 ## 5. Known limits
 
@@ -113,7 +118,9 @@ Accepted so far. Listed so they are not rediscovered as bugs.
 | Milestone | Left |
 |---|---|
 | P8 | Stacked files, *Viewed*, and the J, K, and R keys. Resolve and unresolve are built. |
-| P9 | Replies and conversation, queued messages, proposals, standing instructions, comment threads in Copy as Prompt, Copy as Markdown, finishing a review, open at location, retention, *Changes since last review*, keeping the worktree while a conversation is open. |
+| P9b | The reviewer's proposals (saved since P9a, not shown), and queued replies. |
+| P9c | *Finish review* and Copy as Markdown. |
+| P9d | Open at line, standing instructions, retention, *Changes since last review*, keeping the worktree while a conversation is open. |
 | P10 | README note, `AGENTS.md` note on review state and worktrees, spec status. |
 | Later | A person's own comments, in the Changes tab. |
 | Release | Merge `feature/agent-review` into `main`. |

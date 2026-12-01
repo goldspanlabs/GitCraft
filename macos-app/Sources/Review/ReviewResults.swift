@@ -14,6 +14,11 @@ struct ReviewCardModel: Hashable, Identifiable {
     let resolvedReason: String?
     /// Why it is not under its line.
     let note: String?
+    /// Its thread, oldest first.
+    var replies: [ReviewReplyModel] = []
+    /// The reply still waiting for an answer: the thread's last message, if it is the person's
+    /// and the reviewer has not had it.
+    var unanswered: String? = nil
 
     /// As on GitHub: only a resolved comment is put away.
     var startsCollapsed: Bool { resolvedBy != nil }
@@ -155,6 +160,13 @@ enum ReviewResults {
                 ? "lines \(place.lineStart)–\(place.lineEnd)" : "line \(place.lineStart)"
         }
         let resolvedBy = comment.status == .resolved ? comment.resolvedBy ?? .user : nil
+        let thread = view.detail.conversation.messages.filter { message in
+            message.pointer?.commentId == comment.id && message.role != .system
+                && [.text, .pointer, .answer].contains(message.kind)
+        }
+        let unanswered = thread.last.flatMap { last in
+            last.role == .user && last.state != .delivered ? last.id : nil
+        }
         return ReviewCardModel(
             id: comment.id,
             place: withPath ? "\(place.path), \(lines)" : lines,
@@ -166,6 +178,8 @@ enum ReviewResults {
             resolvedBy: resolvedBy,
             resolvedReason: resolvedBy == .agent
                 ? comment.checks.last { $0.report == .fixed }?.reason : nil,
-            note: note)
+            note: note,
+            replies: thread.map { ReviewReplyModel(id: $0.id, isUser: $0.role == .user, text: $0.text) },
+            unanswered: unanswered)
     }
 }

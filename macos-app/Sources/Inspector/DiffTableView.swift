@@ -43,7 +43,7 @@ struct DiffTableView: NSViewRepresentable {
         scrollView.drawsBackground = true
         scrollView.backgroundColor = .textBackgroundColor
 
-        let table = NSTableView()
+        let table = DiffNSTableView()
         table.headerView = nil
         // The default `.inset` style pads the table (and tints rows) away from the edges.
         table.style = .plain
@@ -183,7 +183,13 @@ struct DiffTableView: NSViewRepresentable {
             let changed = Set(next.filter { before[$0.id] != $0.revision }.map(\.id))
             let rowsToDraw = cardRows(in: changed)
             table.noteHeightOfRows(withIndexesChanged: rowsToDraw)
-            table.reloadData(forRowIndexes: rowsToDraw, columnIndexes: IndexSet(integer: 0))
+            for row in rowsToDraw {
+                // A row not on screen is made fresh when it comes into view.
+                guard case let .card(id) = items[row], let view = cardView?(id),
+                      let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? DiffCardCellView
+                else { continue }
+                MainActor.assumeIsolated { cell.show(view) }
+            }
         }
 
         private func cardRows(in ids: Set<String>? = nil) -> IndexSet {

@@ -402,9 +402,11 @@ impl RepoSession {
             .join("worktrees")
     }
 
+    /// Read from the shared Git directory, which is still there if the checkout a run was
+    /// started from is removed while the agent works.
     fn all_refs(&self) -> Result<Refs, GitCraftError> {
         let listed = quiet_git(
-            &self.path,
+            Path::new(&self.common_dir()),
             &[
                 "for-each-ref",
                 "--format=%(refname) %(objectname) %(symref)",
@@ -671,7 +673,7 @@ impl RepoSession {
         let path_text = path.to_string_lossy().into_owned();
         let common_dir = PathBuf::from(self.common_dir());
         self.with_mutation_lock(|| {
-            if !crate::worktree::contains_path(&self.path, &path_text)? {
+            if !crate::worktree::contains_path(&common_dir, &path_text)? {
                 return match fs::remove_dir_all(&path) {
                     Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err.into()),
                     _ => Ok(()),

@@ -114,6 +114,8 @@ fn mutation_lock_for(common_dir: PathBuf) -> Arc<Mutex<()>> {
 pub struct RepoSession {
     pub(crate) path: PathBuf,
     pub(crate) git_dir: PathBuf,
+    /// The shared Git directory, resolved while the checkout is certainly there.
+    common_dir: String,
     pub(crate) sync_repo: gix::ThreadSafeRepository,
     mutation_lock: Arc<Mutex<()>>,
     dirty: Arc<AtomicBool>,
@@ -141,9 +143,7 @@ impl RepoSession {
     /// repository reports the same value, so it identifies the repository itself and stays
     /// valid after a linked worktree is deleted or pruned.
     pub fn common_dir(&self) -> String {
-        validation::canonical_or_given(self.sync_repo.to_thread_local().common_dir())
-            .to_string_lossy()
-            .into_owned()
+        self.common_dir.clone()
     }
 
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, GitCraftError> {
@@ -175,9 +175,15 @@ impl RepoSession {
             },
         );
         highlight::prewarm();
+        // A linked worktree's own spelling of it goes through the worktree's git directory,
+        // which is gone once the worktree is removed.
+        let resolved_common_dir = validation::canonical_or_given(&common_dir)
+            .to_string_lossy()
+            .into_owned();
         Ok(Self {
             path,
             git_dir,
+            common_dir: resolved_common_dir,
             sync_repo,
             mutation_lock: mutation_lock_for(common_dir),
             dirty,

@@ -646,4 +646,95 @@ final class ReviewTabModelTests: XCTestCase {
         XCTAssertEqual(copied.texts, [second.id])
         XCTAssertEqual(model.copiedID, second.id)
     }
+
+    // MARK: - replying
+
+    private func said(_ review: Review) throws -> [String] {
+        try session.readReview(reviewId: review.id).conversation.messages.map(\.text)
+    }
+
+    func testPostingSavesTheReplyAndClearsTheDraft() async throws {
+        let (model, review, comment) = try await commented()
+        model.draft(for: comment.id).text = "Why?"
+
+        let id = await model.post(comment.id)
+
+        XCTAssertNotNil(id)
+        XCTAssertEqual(try said(review), ["Why?"])
+        XCTAssertEqual(model.draft(for: comment.id).text, "")
+        guard case let .loaded(view) = model.content else { return XCTFail("not loaded") }
+        XCTAssertEqual(view.detail.conversation.messages.map(\.id), [id])
+        XCTAssertEqual(model.posting, [])
+    }
+
+    func testABlankReplyIsNotPosted() async throws {
+        let (model, review, comment) = try await commented()
+        model.draft(for: comment.id).text = " \n "
+
+        let id = await model.post(comment.id)
+
+        XCTAssertNil(id)
+        XCTAssertEqual(try said(review), [])
+        XCTAssertNil(model.failure)
+    }
+
+    func testAReplyThatCannotBeSavedStaysInTheBox() async throws {
+        let (model, review, comment) = try await commented()
+        model.draft(for: comment.id).text = "Why?"
+
+        try await whileUnwritable(review) {
+            let id = await model.post(comment.id)
+
+            XCTAssertNil(id)
+        }
+
+        XCTAssertNotNil(model.failure)
+        XCTAssertEqual(model.draft(for: comment.id).text, "Why?")
+        XCTAssertEqual(model.posting, [])
+    }
+
+    func testPostingTwiceMakesOneMessage() async throws {
+        let (model, review, comment) = try await commented()
+        model.draft(for: comment.id).text = "Why?"
+
+        async let first = model.post(comment.id)
+        async let second = model.post(comment.id)
+        let ids = await [first, second]
+
+        XCTAssertEqual(ids.compactMap { $0 }.count, 1)
+        XCTAssertEqual(try said(review), ["Why?"])
+    }
+
+    func testADraftSurvivesSwitchingReviews() async throws {
+        try create(other)
+        let (model, review, comment) = try await commented()
+        await model.show(review.id)
+        let draft = model.draft(for: comment.id)
+        draft.text = "Half typed"
+
+        await model.show(try XCTUnwrap(model.summaries.first { $0.id != review.id }).id)
+        await model.show(review.id)
+        await model.reload(force: true)
+
+        XCTAssertTrue(model.draft(for: comment.id) === draft)
+        XCTAssertEqual(draft.text, "Half typed")
+    }
+
+    func testAFailedPostDoesNotShowOnAnotherReview() async throws {
+        try create(other)
+        let (model, review, comment) = try await commented()
+        let another = try XCTUnwrap(model.summaries.first { $0.id != review.id })
+        await model.show(review.id)
+        model.draft(for: comment.id).text = "Why?"
+
+        try await whileUnwritable(review) {
+            let posting = Task { await model.post(comment.id) }
+            while model.posting.isEmpty { await Task.yield() }
+            await model.show(another.id)
+            let id = await posting.value
+
+            XCTAssertNil(id)
+            XCTAssertNil(model.failure)
+        }
+    }
 }

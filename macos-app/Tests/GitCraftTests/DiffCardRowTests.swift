@@ -220,4 +220,82 @@ final class DiffCardRowTests: XCTestCase {
         XCTAssertEqual(table.numberOfRows, 62)
         XCTAssertEqual(scroll.contentView.bounds.origin.y, before, accuracy: 2)
     }
+
+    // MARK: - typing in a card
+
+    private func replyCard(_ id: String, draft: ReviewDraft, blocked: String?) -> AnyView {
+        AnyView(ReviewCommentCard(
+            card: ReviewCardModel(
+                id: id, place: "line 1", severity: .low, title: "T", body: "B", suggestion: nil,
+                isNew: false, resolvedBy: nil, resolvedReason: nil, note: nil),
+            isOpen: true, isSaving: false,
+            reply: ReviewCardReply(
+                draft: draft, agentName: "Claude Code", aiEnabled: true, blocked: blocked,
+                isPosting: false, answering: nil, failure: nil,
+                onPost: {}, onAskAgain: {}, onCancel: {}),
+            onToggle: {}, onSetStatus: {}))
+    }
+
+    private func replies(
+        _ drafts: [String: ReviewDraft], revision: Int, blocked: String? = nil
+    ) -> DiffTableView {
+        DiffTableView(
+            rows: rows(3), revision: Self.revision,
+            cards: [DiffCard(id: "a", afterRow: 0, revision: revision),
+                    DiffCard(id: "b", afterRow: 1, revision: revision)],
+            cardView: { id in self.replyCard(id, draft: drafts[id]!, blocked: blocked) })
+    }
+
+    private func box(_ table: NSTableView, row: Int) throws -> NSTextView {
+        let cell = try XCTUnwrap(table.view(atColumn: 0, row: row, makeIfNecessary: true))
+        return try XCTUnwrap(find(NSTextView.self, in: cell))
+    }
+
+    func testAReplyBoxInTheDiffTakesTheKeyboard() throws {
+        TestWindows.keepOutOfSight()
+        let drafts = ["a": ReviewDraft(), "b": ReviewDraft()]
+        let (host, _, table) = show(replies(drafts, revision: 0))
+        window?.setContentSize(NSSize(width: 600, height: 600))
+        settle(host)
+        let text = try box(table, row: 1)
+
+        XCTAssertTrue(table.validateProposedFirstResponder(text, for: nil))
+        XCTAssertTrue(try XCTUnwrap(window).makeFirstResponder(text))
+        text.insertText("hello", replacementRange: NSRange(location: 0, length: 0))
+        settle(host)
+
+        XCTAssertEqual(drafts["a"]?.text, "hello")
+        XCTAssertEqual(drafts["b"]?.text, "")
+    }
+
+    func testDiffsWithoutCardsRefuseAsBefore() throws {
+        let (_, _, table) = show(DiffTableView(rows: rows(3)))
+        let cell = try XCTUnwrap(table.view(atColumn: 0, row: 1, makeIfNecessary: true))
+        let label = try XCTUnwrap(find(NSTextField.self, in: cell))
+        let plain = NSTableView()
+
+        XCTAssertEqual(
+            table.validateProposedFirstResponder(label, for: nil),
+            plain.validateProposedFirstResponder(label, for: nil))
+    }
+
+    /// Another reply starting changes what every card says, not just its own.
+    func testRedrawingTheCardsKeepsTheKeyboard() throws {
+        TestWindows.keepOutOfSight()
+        let drafts = ["a": ReviewDraft(), "b": ReviewDraft()]
+        let (host, _, table) = show(replies(drafts, revision: 0))
+        window?.setContentSize(NSSize(width: 600, height: 600))
+        settle(host)
+        let text = try box(table, row: 1)
+        XCTAssertTrue(try XCTUnwrap(window).makeFirstResponder(text))
+        text.insertText("half", replacementRange: NSRange(location: 0, length: 0))
+        let before = table.rect(ofRow: 1).height
+
+        host.rootView = replies(drafts, revision: 1, blocked: "The reviewer is answering another reply.")
+        settle(host)
+
+        XCTAssertTrue(window?.firstResponder === text)
+        XCTAssertGreaterThan(table.rect(ofRow: 1).height, before, "the reason has a line of its own")
+        XCTAssertEqual(drafts["a"]?.text, "half")
+    }
 }

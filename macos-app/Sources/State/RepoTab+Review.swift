@@ -62,6 +62,27 @@ extension RepoTab {
         reviewRunner.start(reviewID: reviewID, session: session, agents: agents)
     }
 
+    /// Saves the reply typed under a comment and asks the reviewer about it. If a run of the
+    /// review got in first, the reply stays unanswered. Nothing happens with AI features off.
+    func postReply(_ commentID: String, agents: AgentModel? = nil) async {
+        let agents = agents ?? .shared
+        guard agents.isEnabled, let reviewID = reviewTab.shownID,
+              let messageID = await reviewTab.post(commentID)
+        else { return }
+        reviewRunner.startReply(
+            ReviewRunner.Reply(commentID: commentID, messageID: messageID),
+            reviewID: reviewID, session: session, agents: agents)
+    }
+
+    /// Asks the reviewer again about a reply that got no answer.
+    func askAgain(_ commentID: String, messageID: String, agents: AgentModel? = nil) {
+        let agents = agents ?? .shared
+        guard agents.isEnabled, let reviewID = reviewTab.shownID else { return }
+        reviewRunner.startReply(
+            ReviewRunner.Reply(commentID: commentID, messageID: messageID),
+            reviewID: reviewID, session: session, agents: agents)
+    }
+
     /// Starts the run of a review just saved, and shows it.
     func reviewCreated(
         _ review: Review, agents: AgentModel? = nil, defaults: UserDefaults = .standard

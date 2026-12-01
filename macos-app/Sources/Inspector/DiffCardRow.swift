@@ -16,6 +16,19 @@ struct DiffJump: Equatable {
     let token: UUID
 }
 
+/// A diff's table. A click in a card goes to what is in the card, such as its reply box, though
+/// the diff's rows cannot be selected.
+final class DiffNSTableView: NSTableView {
+    override func validateProposedFirstResponder(_ responder: NSResponder, for event: NSEvent?) -> Bool {
+        var view = responder as? NSView
+        while let current = view, current !== self {
+            if current is DiffCardCellView { return true }
+            view = current.superview
+        }
+        return super.validateProposedFirstResponder(responder, for: event)
+    }
+}
+
 /// The table row holding a card. The card is as wide as what is visible and stays there while
 /// the code scrolls sideways.
 final class DiffCardCellView: NSView {
@@ -56,6 +69,12 @@ final class DiffCardCellView: NSView {
             .fixedSize(horizontal: false, vertical: true)
         return ceil(NSHostingController(rootView: sized)
             .sizeThatFits(in: CGSize(width: width, height: 100_000)).height)
+    }
+
+    /// Draws the card again in place, so that what is being typed in it keeps the keyboard.
+    func show(_ view: AnyView) {
+        self.view = view
+        draw()
     }
 
     private func draw() {

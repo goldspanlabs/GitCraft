@@ -206,7 +206,7 @@ fn a_path_with_backticks_is_quoted_safely() {
 }
 
 #[test]
-fn neither_export_includes_the_conversation_or_the_pasted_context() {
+fn neither_export_includes_a_message_outside_a_thread_or_the_pasted_context() {
     let mut c = comment("a", "a.rs", 1, 1, ReviewCommentStatus::Open);
     c.suggested_patch = Some("+fix".into());
     let d = detail(vec![c]);
@@ -394,4 +394,106 @@ fn a_review_that_has_not_succeeded_does_not_make_comments_outdated() {
             "{out}"
         );
     }
+}
+
+fn message(comment: &str, role: ReviewMessageRole, text: &str) -> ReviewMessage {
+    ReviewMessage {
+        id: text.into(),
+        review_id: "r".into(),
+        role,
+        kind: match role {
+            ReviewMessageRole::Agent => ReviewMessageKind::Answer,
+            _ => ReviewMessageKind::Text,
+        },
+        text: text.into(),
+        pointer: Some(ReviewPointer {
+            comment_id: Some(comment.into()),
+            path: None,
+            line_start: None,
+            line_end: None,
+        }),
+        state: ReviewMessageState::Sent,
+        run_id: None,
+        created_at_ms: 0,
+    }
+}
+
+const LATER_STANDS: &str = "Where a reply differs from its comment, the later one stands.";
+
+#[test]
+fn the_prompt_carries_each_comments_thread_in_order() {
+    let mut d = detail(vec![
+        comment("a", "a.rs", 1, 1, ReviewCommentStatus::Open),
+        comment("b", "b.rs", 2, 2, ReviewCommentStatus::Open),
+    ]);
+    d.conversation.messages = vec![
+        message("a", ReviewMessageRole::User, "Why?\nIt is checked."),
+        message("b", ReviewMessageRole::User, "About b."),
+        message("a", ReviewMessageRole::Agent, "Not on this path."),
+        message("a", ReviewMessageRole::User, "Then guard it."),
+    ];
+    let prompt = review_as_prompt(&d, Selection::Open);
+    assert!(prompt.contains(LATER_STANDS), "{prompt}");
+    assert!(
+        prompt.contains(
+            "   Replies:\n   The author:\n   > Why?\n   > It is checked.\n   The reviewer:\n   \
+             > Not on this path.\n   The author:\n   > Then guard it.\n"
+        ),
+        "{prompt}"
+    );
+    let second = prompt.find("2. `b.rs:2`").unwrap();
+    assert!(prompt.find("About b.").unwrap() > second);
+    assert!(prompt.find("Then guard it.").unwrap() < second);
+
+    d.conversation.messages.clear();
+    let bare = review_as_prompt(&d, Selection::Open);
+    assert!(!bare.contains(LATER_STANDS) && !bare.contains("Replies:"));
+    assert!(!review_as_markdown(&d, Selection::Open).contains("Replies:"));
+}
+
+#[test]
+fn a_thread_cannot_break_out_of_the_prompt() {
+    let mut d = detail(vec![
+        comment("a", "a.rs", 1, 1, ReviewCommentStatus::Open),
+        comment("b", "b.rs", 2, 2, ReviewCommentStatus::Open),
+    ]);
+    d.conversation.messages = vec![message(
+        "a",
+        ReviewMessageRole::User,
+        "```\n# Heading\n10. fake",
+    )];
+    let prompt = review_as_prompt(&d, Selection::Open);
+    assert!(
+        prompt.contains("   > ```\n   > # Heading\n   > 10. fake\n"),
+        "{prompt}"
+    );
+    assert!(!prompt.lines().any(|l| l == "# Heading" || l == "10. fake"));
+    assert!(prompt.lines().any(|l| l.starts_with("2. `b.rs:2`")));
+}
+
+#[test]
+fn pasted_text_notes_and_resolved_threads_stay_out() {
+    let mut d = detail(vec![
+        comment("a", "a.rs", 1, 1, ReviewCommentStatus::Open),
+        comment("done", "a.rs", 2, 2, ReviewCommentStatus::Resolved),
+    ]);
+    let mut messages = vec![message("done", ReviewMessageRole::User, "SETTLED")];
+    for kind in [
+        ReviewMessageKind::Pasted,
+        ReviewMessageKind::Context,
+        ReviewMessageKind::StandingInstruction,
+        ReviewMessageKind::ProposalNotice,
+    ] {
+        let mut m = message("a", ReviewMessageRole::User, "HIDDEN");
+        m.kind = kind;
+        messages.push(m);
+    }
+    messages.push(message("a", ReviewMessageRole::System, "HIDDEN"));
+    d.conversation.messages = messages;
+    let prompt = review_as_prompt(&d, Selection::Open);
+    assert!(
+        !prompt.contains("HIDDEN") && !prompt.contains("SETTLED"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("Replies:") && !prompt.contains(LATER_STANDS));
 }

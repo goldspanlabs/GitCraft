@@ -253,8 +253,97 @@ final class ReviewResultsTests: XCTestCase {
         XCTAssertTrue(summary.isEmpty)
         XCTAssertEqual(summary.counts, "No findings. The reviewer found nothing to raise.")
     }
+
+    // MARK: - threads
+
+    private func said(
+        _ id: String, on comment: String, role: ReviewMessageRole = .user,
+        kind: ReviewMessageKind = .text, state: ReviewMessageState = .sent
+    ) -> ReviewMessage {
+        ReviewMessage(
+            id: id, reviewId: "review", role: role, kind: kind, text: "Text \(id)",
+            pointer: ReviewPointer(commentId: comment, path: nil, lineStart: nil, lineEnd: nil),
+            state: state, runId: nil, createdAtMs: 0)
+    }
+
+    private func threaded(_ messages: [ReviewMessage]) -> ReviewCardModel {
+        var view = view([comment("c")], [placed("c", row: 3)])
+        view.detail.conversation.messages = messages
+        return ReviewResults.cards(in: view, path: "a.txt")[0].card
+    }
+
+    func testACardCarriesItsThreadInOrder() {
+        let card = threaded([
+            said("one", on: "c", state: .delivered), said("elsewhere", on: "other"),
+            said("two", on: "c", role: .agent, kind: .answer),
+        ])
+
+        XCTAssertEqual(card.replies.map(\.id), ["one", "two"])
+        XCTAssertEqual(card.replies.map(\.isUser), [true, false])
+        XCTAssertEqual(card.replies.map(\.text), ["Text one", "Text two"])
+    }
+
+    func testOnlyUserAndReviewerMessagesShow() {
+        let card = threaded([
+            said("pasted", on: "c", kind: .pasted), said("note", on: "c", role: .system),
+            said("rule", on: "c", kind: .standingInstruction), said("mine", on: "c"),
+        ])
+
+        XCTAssertEqual(card.replies.map(\.id), ["mine"])
+    }
+
+    func testTheLastUndeliveredReplyIsUnanswered() {
+        XCTAssertEqual(threaded([said("a", on: "c"), said("b", on: "c")]).unanswered, "b")
+        XCTAssertEqual(threaded([said("q", on: "c", state: .queued)]).unanswered, "q")
+    }
+
+    func testAnAnsweredThreadHasNothingUnanswered() {
+        XCTAssertNil(threaded([]).unanswered)
+        XCTAssertNil(threaded([said("a", on: "c", state: .delivered)]).unanswered)
+        XCTAssertNil(
+            threaded([said("a", on: "c"), said("b", on: "c", role: .agent, kind: .answer)]).unanswered)
+    }
+
+    // MARK: - whether a reply can be sent
+
+    private func gate(
+        status: ReviewRunStatus? = .reviewed, active: ReviewRunner.Active? = nil,
+        posting: Set<String> = [], agentProblem: String? = nil
+    ) -> String? {
+        ReviewReplyGate.reason(
+            commentID: "c", status: status, active: active, posting: posting,
+            agentProblem: agentProblem)
+    }
+
+    /// A reply being saved is about to be asked about, so a second one would get no run.
+    func testAReplyBeingSavedElsewhereIsInTheWay() {
+        XCTAssertEqual(gate(posting: ["d"]), "The reviewer is answering another reply.")
+        XCTAssertNil(gate(posting: ["c"]))
+    }
+
+    private func underWay(_ comment: String? = nil) -> ReviewRunner.Active {
+        ReviewRunner.Active(
+            stage: .running, startedAt: Date(), activity: [],
+            reply: comment.map { ReviewRunner.Reply(commentID: $0, messageID: "m") })
+    }
+
+    func testAReplyCanBeSentWhenNothingIsUnderWay() {
+        XCTAssertNil(gate())
+        XCTAssertNil(gate(status: .problem("Broken.")))
+        // Its own card shows the progress instead.
+        XCTAssertNil(gate(active: underWay("c")))
+    }
+
+    func testEachThingInTheWaySaysSo() {
+        XCTAssertEqual(
+            gate(status: .running(underWay()), active: underWay()), "Wait for the review to finish.")
+        XCTAssertEqual(gate(active: underWay("d")), "The reviewer is answering another reply.")
+        XCTAssertEqual(gate(status: .runningElsewhere), "Another GitCraft is working on this review.")
+        XCTAssertEqual(gate(agentProblem: "Signed out."), "Signed out.")
+    }
 }
 
+@MainActor
 final class ReviewCardStateTests: XCTestCase {
     private func card(_ id: String, resolved: Bool = false, title: String = "t") -> ReviewCardModel {
         ReviewCardModel(
@@ -305,5 +394,33 @@ final class ReviewCardStateTests: XCTestCase {
         state.toggle(card("a"))
         let renamed = [ReviewCardEntry(afterRow: 2, card: card("a", title: "other"))]
         XCTAssertNotEqual(state.diffCards(renamed)[0].revision, first[0].revision)
+    }
+
+    func testACardIsRedrawnWhenItsReplyStateChangesButNotAsItsAnswerProgresses() {
+        let started = Date()
+        func reply(
+            _ stage: ReviewRunner.Stage? = nil, activity: [String] = [], blocked: String? = nil,
+            failure: String? = nil, aiEnabled: Bool = true, draft: ReviewDraft? = nil
+        ) -> ReviewCardReply {
+            ReviewCardReply(
+                draft: draft ?? ReviewDraft(), agentName: "Claude Code", aiEnabled: aiEnabled, blocked: blocked,
+                isPosting: false,
+                answering: stage.map {
+                    ReviewRunner.Active(stage: $0, startedAt: started, activity: activity)
+                },
+                failure: failure, onPost: {}, onAskAgain: {}, onCancel: {})
+        }
+        let typed = ReviewDraft()
+        typed.text = "typing"
+
+        XCTAssertEqual(reply(draft: typed).state, reply().state)
+        XCTAssertEqual(reply(.running, activity: ["Reading"]).state, reply(.running).state)
+        for changed in [
+            reply(.running), reply(blocked: "Busy."), reply(failure: "Broken."),
+            reply(aiEnabled: false),
+        ] {
+            XCTAssertNotEqual(changed.state, reply().state)
+        }
+        XCTAssertNotEqual(reply(.saving).state, reply(.running).state)
     }
 }

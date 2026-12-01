@@ -664,6 +664,35 @@ fn a_linked_checkout_puts_review_worktrees_in_the_shared_git_directory() {
     assert!(session.verify_review_worktree(&tree).is_clean());
 }
 
+/// The checkout a run was started from can be removed while the agent works.
+#[test]
+fn a_run_is_checked_and_cleared_away_after_its_checkout_is_removed() {
+    let f = fixture();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let linked = elsewhere.path().join("linked");
+    let linked_text = linked.to_string_lossy().into_owned();
+    git(
+        f.path(),
+        &["worktree", "add", "-q", "--detach", &linked_text],
+    );
+    let session = RepoSession::new(linked_text.clone()).unwrap();
+    let tree = session.create_review_worktree(RUN, &f.head).unwrap();
+    git(f.path(), &["worktree", "remove", &linked_text]);
+
+    let verdict = session.verify_review_worktree(&tree);
+
+    assert!(verdict.is_clean(), "{:?}", verdict.failures);
+    assert!(
+        verdict.changed_refs.is_empty(),
+        "{:?}",
+        verdict.changed_refs
+    );
+    let path = tree.path().to_owned();
+    session.remove_review_worktree(tree).unwrap();
+    assert!(!path.exists());
+    assert!(f.session.leftover_review_worktrees(&[]).unwrap().is_empty());
+}
+
 // Git's names are bytes. Two that are not valid text must not be read as the same name.
 
 fn raw(bytes: &[u8]) -> &std::ffi::OsStr {

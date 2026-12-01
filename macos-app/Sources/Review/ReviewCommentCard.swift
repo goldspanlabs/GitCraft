@@ -56,12 +56,16 @@ struct ReviewCardState: Equatable {
     }
 
     /// The diff table's cards. A card's revision changes with anything that it shows.
-    func diffCards(_ entries: [ReviewCardEntry], saving: Set<String> = []) -> [DiffCard] {
+    func diffCards(
+        _ entries: [ReviewCardEntry], saving: Set<String> = [],
+        state: (ReviewCardModel) -> AnyHashable = { _ in AnyHashable(false) }
+    ) -> [DiffCard] {
         entries.map { entry in
             var hasher = Hasher()
             hasher.combine(entry.card)
             hasher.combine(isOpen(entry.card))
             hasher.combine(saving.contains(entry.card.id))
+            hasher.combine(state(entry.card))
             return DiffCard(id: entry.card.id, afterRow: entry.afterRow, revision: hasher.finalize())
         }
     }
@@ -73,6 +77,8 @@ struct ReviewCommentCard: View {
     let isOpen: Bool
     /// A change to its resolution is being saved.
     let isSaving: Bool
+    /// Nil where a card takes no replies.
+    var reply: ReviewCardReply? = nil
     let onToggle: () -> Void
     let onSetStatus: () -> Void
 
@@ -81,7 +87,10 @@ struct ReviewCommentCard: View {
             heading
             if isOpen {
                 details
-                statusButton
+                ReviewThreadView(card: card, reply: reply)
+                    .font(.system(size: 12))
+                    .padding(.leading, 16)
+                buttons
             }
         }
         .padding(10)
@@ -149,13 +158,23 @@ struct ReviewCommentCard: View {
         .padding(.leading, 16)
     }
 
-    private var statusButton: some View {
-        HStack {
+    @ViewBuilder private var buttons: some View {
+        if let reply, reply.aiEnabled, reply.answering == nil, let blocked = reply.blocked {
+            Text(blocked)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.leading, 16)
+        }
+        HStack(spacing: 8) {
             Spacer(minLength: 0)
             Button(card.statusTitle, action: onSetStatus)
                 .controlSize(.small)
                 .disabled(isSaving)
                 .accessibilityIdentifier("review-resolve:\(card.id)")
+            if let reply, reply.aiEnabled {
+                ReviewCommentButton(id: card.id, draft: reply.draft, reply: reply)
+            }
         }
     }
 

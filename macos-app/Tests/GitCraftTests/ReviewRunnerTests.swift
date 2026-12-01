@@ -225,6 +225,177 @@ final class ReviewRunnerTests: XCTestCase {
         await runner.wait(for: key(review))
     }
 
+    // MARK: - replies
+
+    /// A review that has run once, with a reply waiting on its comment.
+    private func asked(_ text: String = "Why?") async throws -> (Review, ReviewRunner.Reply) {
+        let review = try stand.createReview(in: session)
+        try stand.letTheAgentAnswer()
+        start(review, try stand.agents())
+        await runner.wait(for: key(review))
+        let comment = try XCTUnwrap(session.readReview(reviewId: review.id).comments.first)
+        let message = try session.addReviewMessage(reviewId: review.id, commentId: comment.id, text: text)
+        return (review, ReviewRunner.Reply(commentID: comment.id, messageID: message.id))
+    }
+
+    @discardableResult
+    private func reply(_ reply: ReviewRunner.Reply, to review: Review, _ agents: AgentModel) -> Bool {
+        runner.startReply(reply, reviewID: review.id, session: session, agents: agents)
+    }
+
+    private func messages(_ review: Review) throws -> [ReviewMessage] {
+        try session.readReview(reviewId: review.id).conversation.messages
+    }
+
+    private func answering() throws -> AgentModel {
+        try stand.agents(answer: ReviewAgentStandIn.reply)
+    }
+
+    func testAReplyIsAnsweredInItsThread() async throws {
+        let (review, ask) = try await asked()
+        let outcome = runner.outcomes[key(review)]
+        let outcomeRun = runner.outcomeRuns[key(review)]
+
+        XCTAssertTrue(reply(ask, to: review, try answering()))
+        await runner.wait(for: key(review))
+
+        let thread = try messages(review)
+        XCTAssertEqual(thread.map(\.role), [.user, .agent])
+        XCTAssertEqual(thread.map(\.text), ["Why?", "Because."])
+        XCTAssertEqual(thread.first?.state, .delivered)
+        XCTAssertEqual(stand.worktrees(), [])
+        XCTAssertEqual(runner.replyFailures, [:])
+        XCTAssertEqual(runner.outcomes[key(review)], outcome)
+        XCTAssertEqual(runner.outcomeRuns[key(review)], outcomeRun)
+        let followUp = try XCTUnwrap(runs(review).last)
+        XCTAssertEqual(followUp.kind, .followUp)
+        XCTAssertTrue(runner.replyRuns.contains(followUp.id))
+    }
+
+    func testAReplyUnderWaySaysWhichComment() async throws {
+        let (review, ask) = try await asked()
+        try stand.holdTheAgent()
+
+        reply(ask, to: review, try answering())
+
+        XCTAssertEqual(runner.active[key(review)]?.reply, ask)
+        try await stand.waitFor("the agent") { stand.agentStarted }
+        XCTAssertEqual(runner.active[key(review)]?.reply, ask)
+        try stand.letTheAgentAnswer()
+        await runner.wait(for: key(review))
+    }
+
+    func testAFailingReplyKeepsItsReasonAndLeavesTheReviewAlone() async throws {
+        let (review, ask) = try await asked()
+
+        reply(ask, to: review, try stand.agents(before: "echo 'it broke' >&2; exit 1"))
+        await runner.wait(for: key(review))
+
+        XCTAssertFalse(try XCTUnwrap(runner.replyFailures[ask.messageID]).isEmpty)
+        XCTAssertEqual(runner.outcomes[key(review)], .saved)
+        XCTAssertEqual(try messages(review).map(\.state), [.sent])
+        XCTAssertEqual(stand.worktrees(), [])
+    }
+
+    func testATamperedReplySaysSo() async throws {
+        let (review, ask) = try await asked()
+
+        reply(ask, to: review, try stand.agents(
+            before: "echo changed > a_new_file.txt", answer: ReviewAgentStandIn.reply))
+        await runner.wait(for: key(review))
+
+        let why = try XCTUnwrap(runner.replyFailures[ask.messageID])
+        XCTAssertTrue(why.hasPrefix("The agent changed files, so nothing it found was kept."), why)
+        XCTAssertEqual(try messages(review).count, 1)
+    }
+
+    func testACancelledReplyHasNoFailure() async throws {
+        let (review, ask) = try await asked()
+        try stand.holdTheAgent()
+        reply(ask, to: review, try answering())
+        try await stand.waitFor("the agent") { stand.agentStarted }
+
+        runner.cancel(key(review))
+        await runner.wait(for: key(review))
+
+        XCTAssertEqual(runner.replyFailures, [:])
+        XCTAssertEqual(try messages(review).map(\.state), [.sent])
+        XCTAssertEqual(try runs(review).last?.state, .cancelled)
+        XCTAssertEqual(stand.worktrees(), [])
+    }
+
+    func testAnUnreadyAgentStartsNoReply() async throws {
+        let (review, ask) = try await asked()
+
+        reply(ask, to: review, try stand.agents(signedIn: false))
+        await runner.wait(for: key(review))
+
+        XCTAssertEqual(
+            runner.replyFailures[ask.messageID],
+            "Claude Code is signed out. Sign in, then press Re-check in Settings ▸ Agents.")
+        XCTAssertEqual(try runs(review).count, 1)
+    }
+
+    func testASecondRunDoesNotStartDuringAReply() async throws {
+        let (review, ask) = try await asked()
+        try stand.holdTheAgent()
+        let agents = try answering()
+        reply(ask, to: review, agents)
+
+        XCTAssertFalse(reply(ask, to: review, agents))
+        start(review, agents)
+        try stand.letTheAgentAnswer()
+        await runner.wait(for: key(review))
+
+        XCTAssertEqual(try runs(review).map(\.kind), [.review, .followUp])
+    }
+
+    func testResolvingDuringAReplyStillSavesTheAnswer() async throws {
+        let (review, ask) = try await asked()
+        try stand.holdTheAgent()
+        reply(ask, to: review, try answering())
+        try await stand.waitFor("the agent") { stand.agentStarted }
+
+        _ = try session.setReviewCommentStatus(
+            reviewId: review.id, commentId: ask.commentID, status: .resolved)
+        try stand.letTheAgentAnswer()
+        await runner.wait(for: key(review))
+
+        let detail = try session.readReview(reviewId: review.id)
+        XCTAssertEqual(detail.conversation.messages.last?.text, "Because.")
+        XCTAssertEqual(detail.comments.first?.status, .resolved)
+    }
+
+    func testAReviewDeletedDuringAReplyEndsCleanly() async throws {
+        let (review, ask) = try await asked()
+        try stand.holdTheAgent()
+        reply(ask, to: review, try answering())
+        try await stand.waitFor("the agent") { stand.agentStarted }
+        try FileManager.default.removeItem(
+            atPath: session.commonDir() + "/gitcraft/reviews/\(review.id)")
+
+        try stand.letTheAgentAnswer()
+        await runner.wait(for: key(review))
+
+        XCTAssertNil(runner.active[key(review)])
+        XCTAssertEqual(stand.worktrees(), [])
+        XCTAssertNotNil(runner.replyFailures[ask.messageID])
+    }
+
+    func testAskingAgainClearsTheEarlierFailure() async throws {
+        let (review, ask) = try await asked()
+        reply(ask, to: review, try stand.agents(before: "exit 1"))
+        await runner.wait(for: key(review))
+        XCTAssertNotNil(runner.replyFailures[ask.messageID])
+
+        reply(ask, to: review, try answering())
+        XCTAssertNil(runner.replyFailures[ask.messageID])
+        await runner.wait(for: key(review))
+
+        XCTAssertNil(runner.replyFailures[ask.messageID])
+        XCTAssertEqual(try messages(review).last?.text, "Because.")
+    }
+
     private final class Saves: @unchecked Sendable {
         private let lock = NSLock()
         private var made = 0
@@ -327,6 +498,92 @@ final class ReviewRunnerTests: XCTestCase {
         await runner.wait(for: key(review))
 
         XCTAssertEqual(ended, [key(review)])
+    }
+
+    /// The header must not go on asking to end a run that a reply has ended on its way.
+    func testAReplyThatEndsAStrandedRunTakesItsFailureAway() async throws {
+        let saves = Saves()
+        let discards = Saves()
+        runner = ReviewRunner(retryDelay: .milliseconds(10), discard: { session, reviewID, runID in
+            if discards.next() <= 3 { throw GitCraftError.Message(msg: "The disk is full.") }
+            try session.discardReviewRun(reviewId: reviewID, runId: runID)
+        }, finish: { session, reviewID, runID, snapshot in
+            // The second review's three tries to save.
+            if (2...4).contains(saves.next()) { throw GitCraftError.Message(msg: "Cannot save.") }
+            return try session.finishReviewRun(reviewId: reviewID, runId: runID, snapshot: snapshot)
+        })
+        let (review, ask) = try await asked()
+        start(review, try stand.agents())
+        await runner.wait(for: key(review))
+        guard case .failed = runner.outcomes[key(review)] else {
+            return XCTFail("\(String(describing: runner.outcomes[key(review)]))")
+        }
+
+        reply(ask, to: review, try answering())
+        await runner.wait(for: key(review))
+
+        XCTAssertEqual(runner.replyFailures, [:])
+        XCTAssertNil(runner.outcomes[key(review)])
+        XCTAssertNil(runner.outcomeRuns[key(review)])
+    }
+
+    // MARK: - replying from the tab
+
+    /// A tab showing a review that has run once, and its comment.
+    private func tabWithAComment() async throws -> (RepoTab, Review, String) {
+        let review = try stand.createReview(in: session)
+        try stand.letTheAgentAnswer()
+        start(review, try stand.agents())
+        await runner.wait(for: key(review))
+        let tab = try RepoTab(url: stand.repo, reviewRunner: runner)
+        tab.reviewTab.isSelected = true
+        await tab.reviewTab.reload()
+        await tab.reviewTab.show(review.id)
+        let comment = try XCTUnwrap(session.readReview(reviewId: review.id).comments.first)
+        return (tab, review, comment.id)
+    }
+
+    func testPostingAsksTheReviewer() async throws {
+        let (tab, review, comment) = try await tabWithAComment()
+        defer { tab.stopWatcher() }
+        tab.reviewTab.draft(for: comment).text = "Why?"
+
+        await tab.postReply(comment, agents: try answering())
+        XCTAssertEqual(runner.active[key(review)]?.reply?.commentID, comment)
+        await runner.wait(for: key(review))
+
+        XCTAssertEqual(try messages(review).map(\.text), ["Why?", "Because."])
+    }
+
+    func testPostingWithAIOffDoesNothing() async throws {
+        let (tab, review, comment) = try await tabWithAComment()
+        defer { tab.stopWatcher() }
+        tab.reviewTab.draft(for: comment).text = "Why?"
+        let agents = try answering()
+        agents.update { $0.enabled = false }
+
+        await tab.postReply(comment, agents: agents)
+
+        XCTAssertEqual(try messages(review), [])
+        XCTAssertEqual(tab.reviewTab.draft(for: comment).text, "Why?")
+        XCTAssertNil(runner.active[key(review)])
+    }
+
+    func testAReplyOvertakenByAnotherRunStaysUnanswered() async throws {
+        let (tab, review, comment) = try await tabWithAComment()
+        defer { tab.stopWatcher() }
+        try stand.holdTheAgent()
+        let agents = try answering()
+        tab.reviewTab.draft(for: comment).text = "Why?"
+        // Another run of the review starts here just before.
+        start(review, agents)
+
+        await tab.postReply(comment, agents: agents)
+
+        XCTAssertNil(runner.active[key(review)]?.reply)
+        XCTAssertEqual(try messages(review).map(\.text), ["Why?"])
+        runner.cancel(key(review))
+        await runner.wait(for: key(review))
     }
 }
 

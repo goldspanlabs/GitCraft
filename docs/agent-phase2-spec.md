@@ -615,7 +615,7 @@ Decided 2026-12-01. **Comments come only from the review agent.** The Review tab
 | P6 | No reviews list or closing the tab (see *The Review tab* above). The saved files and diff show read-only, and delete moves here from P9 |
 | P7 | Running a review, with its summary, read-only inline cards, and *Re-request review* (see *Who comments* above) |
 | P8 | Resolve and unresolve, and *Copy as prompt*. Cards are in the diff table since P7. Stacked files, *Viewed*, and keys come later |
-| P9 | Conversation is per comment only. Archive, reopen, and the reviews list are dropped. Copy as prompt gains comment threads (see *Finishing a review*) |
+| P9 | Conversation is per comment only. Archive, reopen, and the reviews list are dropped. Copy as prompt gains comment threads (see *Finishing a review*). Built as P9a to P9d (see *Built in P9a*) |
 
 ### Settled defaults
 
@@ -908,6 +908,22 @@ A review's comments can be resolved, reopened, and handed to a coding agent.
 - The file list counts open comments. A file stays listed after its comments are resolved, and so does *Outside the diff*, without a count.
 - **Copy as Prompt**, brought forward from P9, is in the tab's header once the review has a comment, and is off when none is unresolved. It copies every unresolved comment. Threads are not in it yet, since nothing in the app adds replies.
 - Stacked files, *Viewed*, and keys are still not built.
+
+### Built in P9a, and where it differs from the plan
+
+A comment can be replied to, and the reviewer answers in its thread.
+
+- P9 is built in four parts: P9a replies and threads in *Copy as Prompt*; P9b the reviewer's proposals and queued replies; P9c *Finish review* and Copy as Markdown; P9d open at line, standing instructions, retention, and *Changes since last review*.
+- An open card shows its thread, a reply box, and **Comment**, which saves the reply and asks the reviewer with the review's saved agent, model, effort, and depth, at the commit of the latest successful review. An answer changes no comment. Proposals are saved and not shown yet.
+- A reply's run shows on its card, with the time and **Cancel**. It is not shown as a review run, and the header's run button is off while it is under way.
+- One agent task per review: while a review or another reply is under way, here or in another GitCraft, **Comment** is off and says why. Nothing is queued yet.
+- A reply with no answer is marked *Not answered*, with **Ask again**. Why it failed is shown until the app quits.
+- Drafts are kept while the repository's window is open. The reply box has a fixed height and scrolls inside.
+- With AI features off, threads show and no reply can be sent.
+- **Copy as Prompt** carries each unresolved comment's thread, marked *The author* or *The reviewer*, quoted, with a line saying a later reply stands.
+- **A worktree removed during a run** it started no longer loses the result or blocks later runs: the shared Git directory is resolved when a repository is opened, and the run's checks run Git there.
+
+**Real agents.** On macOS, one follow-up each through Claude Code 2.1.330 and Codex 0.171.0 passed on this branch (`real_claude_answers_a_follow_up`, `real_codex_answers_a_follow_up`). They run the core on a throwaway repository, not the app.
 
 ## 15a. Spike results
 

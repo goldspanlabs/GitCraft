@@ -110,4 +110,24 @@ final class ReviewRunStatusTests: XCTestCase {
             status([], outcome: .tampered(["HEAD moved.", "a.txt was changed."])),
             .problem("The agent changed files, so nothing it found was kept. HEAD moved. a.txt was changed."))
     }
+
+    func testAReplyHereIsNotShownAsAReviewRun() {
+        let replying = ReviewRunner.Active(
+            stage: .running, startedAt: Date(), activity: [],
+            reply: ReviewRunner.Reply(commentID: "c", messageID: "m"))
+        let mine = run(.running, kind: .followUp)
+
+        XCTAssertEqual(status([run(.succeeded), mine], active: replying), .reviewed)
+        XCTAssertEqual(status([run(.failed, error: "Broken.")], active: replying), .problem("Broken."))
+    }
+
+    func testAFollowUpElsewhereIsRunningElsewhere() {
+        let theirs = run(.running, kind: .followUp)
+        XCTAssertEqual(status([run(.succeeded), theirs]), .runningElsewhere)
+        // One that ran here, whose record is not read again yet or could not be ended.
+        XCTAssertEqual(
+            ReviewRunStatus.of(
+                runs: [run(.succeeded), theirs], active: nil, outcome: nil, replyRuns: [theirs.id]),
+            .reviewed)
+    }
 }

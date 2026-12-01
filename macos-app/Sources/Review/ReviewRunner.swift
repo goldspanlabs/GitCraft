@@ -1,8 +1,8 @@
 import Combine
 import Foundation
 
-/// Carries review runs from preparing them to saving what they found. One for the app, so that
-/// every window of a repository shows the same run. Each prepared run ends in exactly one of
+/// Carries review runs, and the reviewer's answers to replies, from preparing them to saving
+/// what they found. One for the app, so that every window of a repository shows the same run. Each prepared run ends in exactly one of
 /// the core's finish or discard calls.
 @MainActor
 final class ReviewRunner: ObservableObject {
@@ -25,6 +25,12 @@ final class ReviewRunner: ObservableObject {
         let reviewID: String
     }
 
+    /// The reply a run answers.
+    struct Reply: Equatable {
+        let commentID: String
+        let messageID: String
+    }
+
     enum Stage: Equatable {
         case preparing, queued, running, saving
         /// Cancel was pressed, and what is under way is being stopped.
@@ -36,6 +42,8 @@ final class ReviewRunner: ObservableObject {
         let startedAt: Date
         /// The latest of what the agent says it is doing.
         var activity: [String]
+        /// Nil for a review run.
+        var reply: Reply? = nil
     }
 
     enum Outcome: Equatable {
@@ -78,6 +86,10 @@ final class ReviewRunner: ObservableObject {
     @Published private(set) var outcomes: [Key: Outcome] = [:]
     /// The core's id of the run each outcome is about, if that run was recorded.
     @Published private(set) var outcomeRuns: [Key: String] = [:]
+    /// Why asking about each reply, by its message id, came to nothing here.
+    @Published private(set) var replyFailures: [String: String] = [:]
+    /// The core's ids of the reply runs made here, whose records are not another GitCraft's.
+    @Published private(set) var replyRuns: Set<String> = []
     /// Sent when a run is over, however it ended.
     let ended = PassthroughSubject<Key, Never>()
 
@@ -88,6 +100,11 @@ final class ReviewRunner: ObservableObject {
         /// The core's id, from preparing the run until it is finished or discarded.
         var preparedID: String?
         var agentRunID: String?
+        var reply: Reply?
+        /// How the review's own run stood before a reply, which the reply leaves as it was.
+        var previous: (outcome: Outcome?, run: String?) = (nil, nil)
+        /// A run of the review that could not be ended, when this one started.
+        var strandedBefore: String?
     }
 
     private var runs: [Key: Run] = [:]
@@ -95,15 +112,53 @@ final class ReviewRunner: ObservableObject {
     /// Starts a review of the branch as it is now. A review has one run at a time, so a second
     /// start while one is under way does nothing.
     func start(reviewID: String, session: RepoSession, agents: AgentModel) {
+        begin(nil, reviewID: reviewID, session: session, agents: agents)
+    }
+
+    /// Asks the reviewer about a saved reply. False when the review already has a run.
+    @discardableResult
+    func startReply(_ reply: Reply, reviewID: String, session: RepoSession, agents: AgentModel) -> Bool {
+        begin(reply, reviewID: reviewID, session: session, agents: agents)
+    }
+
+    @discardableResult
+    private func begin(_ reply: Reply?, reviewID: String, session: RepoSession, agents: AgentModel) -> Bool {
         let key = Key(repository: session.commonDir(), reviewID: reviewID)
-        guard runs[key] == nil else { return }
+        guard runs[key] == nil else { return false }
+        var run = Run(session: session, agents: agents)
+        run.reply = reply
+        run.previous = (outcomes[key], outcomeRuns[key])
+        run.strandedBefore = stranded[key]?.runID
+        if let reply { replyFailures[reply.messageID] = nil }
         outcomes[key] = nil
         outcomeRuns[key] = stranded[key]?.runID
-        active[key] = Active(stage: .preparing, startedAt: Date(), activity: [])
-        runs[key] = Run(session: session, agents: agents)
+        active[key] = Active(stage: .preparing, startedAt: Date(), activity: [], reply: reply)
+        runs[key] = run
         runs[key]?.task = Task { [weak self] in
             await self?.carry(key, session: session, agents: agents)
         }
+        return true
+    }
+
+    /// Files how a reply's run went under the reply, and puts back how the review stood.
+    private func settleReply(_ key: Key) {
+        guard let run = runs[key], let reply = run.reply else { return }
+        switch outcomes[key] {
+        case let .failed(why):
+            replyFailures[reply.messageID] = why
+        case let .tampered(failures):
+            replyFailures[reply.messageID] = ReviewRunStatus.tamperedText(failures)
+        case .saved, .cancelled, nil:
+            break
+        }
+        // What was wrong with a run this one has ended on its way is no longer so.
+        if let left = run.strandedBefore, run.previous.run == left, stranded[key]?.runID != left {
+            outcomes[key] = nil
+            outcomeRuns[key] = nil
+            return
+        }
+        outcomes[key] = run.previous.outcome
+        outcomeRuns[key] = run.previous.run
     }
 
     /// Stops a run, and shows at once that it is stopping. Once the agent has answered and its
@@ -149,6 +204,7 @@ final class ReviewRunner: ObservableObject {
     private func carry(_ key: Key, session: RepoSession, agents: AgentModel) async {
         defer {
             if Task.isCancelled, outcomes[key] == nil { outcomes[key] = .cancelled }
+            settleReply(key)
             runs[key] = nil
             active[key] = nil
             ended.send(key)
@@ -180,10 +236,16 @@ final class ReviewRunner: ObservableObject {
                 adapter: adapter, binaryPath: probe?.binaryPath, binaryVersion: probe?.version,
                 depth: saved.depth, model: saved.model, effort: saved.effort,
                 profileEnv: environment.profileEnv, secretEnv: environment.secretEnv)
+            let reply = runs[key]?.reply
             let prepared = try await Task.detached {
-                try session.prepareReviewRun(reviewId: reviewID, options: options)
+                if let reply {
+                    return try session.prepareFollowUpRun(
+                        reviewId: reviewID, messageId: reply.messageID, options: options)
+                }
+                return try session.prepareReviewRun(reviewId: reviewID, options: options)
             }.value
             runs[key]?.preparedID = prepared.runId
+            if reply != nil { replyRuns.insert(prepared.runId) }
             outcomeRuns[key] = prepared.runId
             // Cancel may have been pressed while the copy of the code was being made.
             if Task.isCancelled {

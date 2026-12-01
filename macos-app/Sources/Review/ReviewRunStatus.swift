@@ -12,12 +12,23 @@ enum ReviewRunStatus: Equatable {
 
     private static let tampered = "The agent changed files, so nothing it found was kept."
 
-    /// `outcomeRun` is the run `outcome` is about, if one was recorded.
+    static func tamperedText(_ failures: [String]) -> String {
+        ([tampered] + failures).joined(separator: " ")
+    }
+
+    /// `outcomeRun` is the run `outcome` is about, if one was recorded. `replyRuns` are the
+    /// reply runs made here. A reply under way here leaves the status as the reviews have it.
     static func of(
         runs: [ReviewRun], active: ReviewRunner.Active?, outcome: ReviewRunner.Outcome?,
-        outcomeRun: String? = nil
+        outcomeRun: String? = nil, replyRuns: Set<String> = []
     ) -> ReviewRunStatus {
-        if let active { return .running(active) }
+        if let active, active.reply == nil { return .running(active) }
+        if active == nil, runs.contains(where: {
+            $0.kind == .followUp && ($0.state == .queued || $0.state == .running)
+                && !replyRuns.contains($0.id)
+        }) {
+            return .runningElsewhere
+        }
         let latest = runs.last { $0.kind == .review }
         // A run under way that is not the one that ended here belongs to another GitCraft,
         // and is newer than anything that happened here.
@@ -29,7 +40,7 @@ enum ReviewRunStatus: Equatable {
         // A start that failed leaves no record, so what happened here comes first.
         switch outcome {
         case let .failed(why): return .problem(why)
-        case let .tampered(failures): return .problem(([tampered] + failures).joined(separator: " "))
+        case let .tampered(failures): return .problem(tamperedText(failures))
         case .cancelled: return cancelled
         case .saved, nil: break
         }

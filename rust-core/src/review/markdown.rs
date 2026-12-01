@@ -6,6 +6,7 @@
 
 use super::model::{
     FinishedReview, ReviewAnchor, ReviewComment, ReviewCommentStatus, ReviewDecision, ReviewDetail,
+    ReviewMessage, ReviewMessageKind, ReviewMessageRole,
 };
 
 /// Which comments to include.
@@ -246,7 +247,28 @@ pub fn review_as_markdown(detail: &ReviewDetail, selection: Selection<'_>) -> St
     out
 }
 
-/// The comments as instructions for the author's coding agent. The conversation and any notes
+/// What the person and the reviewer said in a comment's thread, oldest first. Pasted text and
+/// GitCraft's own notes are not replies.
+fn replies<'a>(detail: &'a ReviewDetail, comment_id: &str) -> Vec<&'a ReviewMessage> {
+    detail
+        .conversation
+        .messages
+        .iter()
+        .filter(|m| {
+            m.pointer.as_ref().and_then(|p| p.comment_id.as_deref()) == Some(comment_id)
+                && m.role != ReviewMessageRole::System
+                && matches!(
+                    m.kind,
+                    ReviewMessageKind::Text
+                        | ReviewMessageKind::Pointer
+                        | ReviewMessageKind::Answer
+                )
+                && !m.text.trim().is_empty()
+        })
+        .collect()
+}
+
+/// The comments as instructions for the author's coding agent, each with its thread. Notes
 /// the reviewer pasted are not included.
 pub fn review_as_prompt(detail: &ReviewDetail, selection: Selection<'_>) -> String {
     let review = &detail.review;
@@ -258,6 +280,12 @@ pub fn review_as_prompt(detail: &ReviewDetail, selection: Selection<'_>) -> Stri
         inline_code(short(detail.reviewed_head())),
         inline_code(base_name(&review.base_ref)),
     );
+    if comments
+        .iter()
+        .any(|placed| !replies(detail, &placed.comment.id).is_empty())
+    {
+        out.push_str("Where a reply differs from its comment, the later one stands.\n\n");
+    }
     if let Some(summary) = finished(detail)
         .map(|f| f.summary.as_str())
         .filter(|s| !s.trim().is_empty())
@@ -304,6 +332,21 @@ pub fn review_as_prompt(detail: &ReviewDetail, selection: Selection<'_>) -> Stri
             ));
             for line in fenced(patch).lines() {
                 out.push_str(&format!("{indent}{line}\n"));
+            }
+        }
+        let thread = replies(detail, &comment.id);
+        if !thread.is_empty() {
+            out.push_str(&format!("{indent}Replies:\n"));
+            for message in thread {
+                let who = match message.role {
+                    ReviewMessageRole::Agent => "The reviewer:",
+                    _ => "The author:",
+                };
+                out.push_str(&format!("{indent}{who}\n"));
+                // Quoted, like the explanation, so a reply cannot pass for another item.
+                for line in quoted(&message.text).lines() {
+                    out.push_str(&format!("{indent}{line}\n"));
+                }
             }
         }
         out.push('\n');

@@ -86,6 +86,14 @@ struct ReviewAgentStandIn {
         return kill(pid, 0) == 0
     }
 
+    /// Makes the next agent wait again, and forgets that one has started.
+    func holdTheAgent() throws {
+        try FileManager.default.removeItem(at: go)
+        try? FileManager.default.removeItem(at: pidFile)
+    }
+
+    static let reply = #"{"answer":"Because.","proposals":[]}"#
+
     func letTheAgentAnswer() throws {
         try Data().write(to: go)
     }

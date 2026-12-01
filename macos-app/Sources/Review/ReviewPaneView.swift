@@ -44,8 +44,11 @@ struct ReviewPaneView: View {
         guard view != nil || active != nil else { return nil }
         return ReviewRunStatus.of(
             runs: view?.detail.runs ?? [], active: active, outcome: runner.outcomes[key],
-            outcomeRun: runner.outcomeRuns[key])
+            outcomeRun: runner.outcomeRuns[key], replyRuns: runner.replyRuns)
     }
+
+    /// The run of the shown review under way here, a reply's included.
+    private var activeRun: ReviewRunner.Active? { runKey.flatMap { runner.active[$0] } }
 
     /// The agent the shown review was set up with.
     private var adapter: AgentAdapter? {
@@ -54,8 +57,15 @@ struct ReviewPaneView: View {
 
     /// Why a run cannot be started now.
     private var blocked: String? {
-        guard agents.isEnabled, let adapter, let status = runStatus else { return nil }
+        guard agents.isEnabled, let status = runStatus else { return nil }
         if case .running = status { return nil }
+        if activeRun?.reply != nil { return "The reviewer is answering a reply." }
+        return agentProblem
+    }
+
+    /// Why the review's agent cannot be asked anything.
+    private var agentProblem: String? {
+        guard let adapter else { return nil }
         let name = agentDisplayName(adapter: adapter)
         guard let probe = agents.probe(for: adapter) else { return "Checking \(name)…" }
         return ReviewStartModel.agentProblem(probe: probe, agent: name)
@@ -310,7 +320,8 @@ struct ReviewPaneView: View {
                 diffRows: focus.rows,
                 diffRevision: revision,
                 emptyMessage: ReviewText.emptyDiff(selectedFile),
-                cards: cardState.diffCards(focus.entries, saving: reviews.changing)
+                cards: cardState.diffCards(
+                    focus.entries, saving: reviews.changing, state: { reply(to: $0).state })
                     + focus.gaps.map { DiffCard(id: $0.id, afterRow: $0.afterRow, revision: $0.hidden.count) },
                 cardView: { id in
                     if let gap = focus.gaps.first(where: { $0.id == id }) {
@@ -352,12 +363,36 @@ struct ReviewPaneView: View {
     private func commentCard(_ card: ReviewCardModel) -> ReviewCommentCard {
         ReviewCommentCard(
             card: card, isOpen: cardState.isOpen(card), isSaving: reviews.changing.contains(card.id),
+            reply: reply(to: card),
             onToggle: { cardState.toggle(card) },
             onSetStatus: {
                 Task {
                     // A card opened or closed by hand goes back to how its new status starts.
                     if await reviews.setStatus(card.statusChange, of: card.id) { cardState.reset(card.id) }
                 }
+            })
+    }
+
+    private func reply(to card: ReviewCardModel) -> ReviewCardReply {
+        let active = activeRun
+        let key = runKey
+        return ReviewCardReply(
+            draft: reviews.draft(for: card.id),
+            agentName: adapter.map { agentDisplayName(adapter: $0) } ?? "The agent",
+            aiEnabled: agents.isEnabled,
+            blocked: ReviewReplyGate.reason(
+                commentID: card.id, status: runStatus, active: active, posting: reviews.posting,
+                agentProblem: agentProblem),
+            isPosting: reviews.posting.contains(card.id),
+            answering: active?.reply?.commentID == card.id ? active : nil,
+            failure: card.unanswered.flatMap { runner.replyFailures[$0] },
+            onPost: { Task { await tab.postReply(card.id, agents: agents) } },
+            onAskAgain: {
+                guard let message = card.unanswered else { return }
+                tab.askAgain(card.id, messageID: message, agents: agents)
+            },
+            onCancel: {
+                if let key { runner.cancel(key) }
             })
     }
 
