@@ -72,7 +72,7 @@ struct ReviewPaneView: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("review-pane")
         // The branch may have moved, or the review gone, since the tab was last looked at.
-        .task { await reviews.reload() }
+        .task { await reviews.reload(force: true) }
         // So the button can say that the agent is missing before it is pressed. Again when the
         // agent's setup changes and drops the result.
         .task(id: "\(String(describing: adapter)) \(agents.isEnabled) \(adapter.map { agents.probe(for: $0) == nil } ?? false)") {

@@ -319,7 +319,7 @@ final class RepoTab: ObservableObject, Identifiable {
         runsObserver = self.reviewRunner.ended
             .filter { $0.repository == repository }
             .sink { [weak self] _ in
-                Task { await self?.reviewTab.reload() }
+                Task { await self?.reviewTab.reload(force: true) }
             }
     }
 
@@ -824,7 +824,6 @@ final class RepoTab: ObservableObject, Identifiable {
 
         refreshWorktrees()
         refreshCompare()
-        Task { await reviewTab.reload() }
 
         Task {
             defer {
@@ -876,6 +875,9 @@ final class RepoTab: ObservableObject, Identifiable {
                 guard self.session === session else { return }
                 branches = branchList
                 refreshCompareBranches(branchList)
+                let tips = Dictionary(
+                    branchList.map { ($0.fullRef, $0.targetOidHex) }, uniquingKeysWith: { first, _ in first })
+                Task { await reviewTab.reload(branchTips: tips) }
                 // The core already returns tags newest-created first.
                 tags = tagList
                 stashes = stashList

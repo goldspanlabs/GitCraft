@@ -38,11 +38,20 @@ final class ReviewTabModel: ObservableObject {
     private let loader: Loader
     /// Bumped by every change to what shows, so that a late read of a diff changes nothing.
     private var generation = 0
-    /// Lists are numbered as they are asked for, and none replaces a later one. One that a
-    /// newer request has overtaken still counts if it arrives first, so that whoever awaited
-    /// it sees the reviews.
-    private var listsAsked = 0
-    private var listApplied = 0
+    /// The reload under way. Requests made meanwhile are answered by one more pass of it.
+    private var reading: Task<Void, Never>?
+    private var readAgain = false
+    private var forced = false
+    /// Where each branch stands, by full ref name, as last told.
+    private var branchTips: [String: String] = [:]
+    /// What the shown diff was read from, to tell whether it would read differently now.
+    private var readFrom: Stamp?
+
+    private struct Stamp: Equatable {
+        let reviewID: String
+        let updatedAtMs: UInt64
+        let branchTip: String?
+    }
 
     init(session: RepoSession, defaults: UserDefaults = .standard, loader: Loader? = nil) {
         self.session = session
@@ -75,22 +84,41 @@ final class ReviewTabModel: ObservableObject {
         content = .none
     }
 
-    /// Reads which reviews there are, and the shown one while the tab is selected.
-    func reload() async {
-        listsAsked += 1
-        let asked = listsAsked
+    /// Reads which reviews there are, and the shown one while the tab is selected, if it or
+    /// its branch changed since it was last read. `force` reads it whatever the records say.
+    func reload(branchTips: [String: String]? = nil, force: Bool = false) async {
+        if let branchTips { self.branchTips = branchTips }
+        if force { forced = true }
+        if let reading {
+            readAgain = true
+            await reading.value
+            return
+        }
+        let task = Task {
+            repeat {
+                readAgain = false
+                await readOnce()
+            } while readAgain
+            // In the same step as the check above, so that no request falls between them.
+            reading = nil
+        }
+        reading = task
+        await task.value
+    }
+
+    private func readOnce() async {
         let session = self.session
         let listed = await Task.detached { try? session.listReviews() }.value
         // A list that cannot be read says nothing about which reviews there are.
-        guard asked > listApplied, let listed else { return }
-        listApplied = asked
-        summaries = listed
+        guard let listed else { return }
+        if listed != summaries { summaries = listed }
         guard !listed.isEmpty else {
             generation += 1
-            shownID = nil
-            selectedPath = nil
-            content = .none
-            isSelected = false
+            readFrom = nil
+            if shownID != nil { shownID = nil }
+            if selectedPath != nil { selectedPath = nil }
+            if content != .none { content = .none }
+            if isSelected { isSelected = false }
             return
         }
         let remembered = defaults.dictionary(forKey: Self.shownKey)?[session.commonDir()] as? String
@@ -103,7 +131,22 @@ final class ReviewTabModel: ObservableObject {
             selectedPath = nil
             content = .none
         }
-        if isSelected { await load() }
+        let force = forced
+        forced = false
+        guard isSelected else {
+            // So that selecting the tab later reads it, whatever changed meanwhile.
+            if force { readFrom = nil }
+            return
+        }
+        if case .loaded = content, !force, readFrom == shown.map(stamp) { return }
+        await load()
+    }
+
+    private func stamp(of summary: ReviewSummary) -> Stamp {
+        let prefix = summary.branchKind == .remote ? "refs/remotes/" : "refs/heads/"
+        return Stamp(
+            reviewID: summary.id, updatedAtMs: summary.updatedAtMs,
+            branchTip: branchTips[prefix + summary.branch])
     }
 
     func show(_ id: String) async {
@@ -140,10 +183,12 @@ final class ReviewTabModel: ObservableObject {
         }
         let session = self.session
         let loader = self.loader
+        let from = stamp(of: summary)
         do {
             let view = try await Task.detached { try loader(session, summary.id) }.value
             guard asked == generation else { return }
-            content = .loaded(view)
+            readFrom = from
+            if content != .loaded(view) { content = .loaded(view) }
             if !view.files.contains(where: { $0.path == selectedPath }) {
                 selectedPath = view.files.first?.path
             }
