@@ -649,9 +649,86 @@ impl RepoSession {
         Ok(())
     }
 
-    /// The review worktrees no running GitCraft is using, such as ones a crash left behind.
-    /// They are removed only when the user asks.
+    /// Gives up this GitCraft's runs of a review as it quits, including one still being
+    /// prepared. Each is recorded as cancelled, and its worktree is marked for
+    /// `remove_discarded_review_worktrees` and not removed here: that can take long.
+    pub fn abandon_review_runs_for_quit(&self, review_id: &str) -> Result<(), GitCraftError> {
+        let store = self.review_store();
+        let me = owner::current(&self.review_root())?;
+        let mine = store
+            .runs_file(review_id)?
+            .into_iter()
+            .filter(|run| run.state.is_active() && run.owner.as_deref() == Some(me.as_str()));
+        for run in mine {
+            // Marked first, so that a copy whose record cannot be written is still removed
+            // once this GitCraft is gone.
+            let marks = self.discarded_marks();
+            std::fs::create_dir_all(&marks)?;
+            std::fs::write(marks.join(&run.id), b"")?;
+            pending_runs().remove(&(self.common_dir(), run.id.clone()));
+            store.cancel_run(review_id, &run.id)?;
+        }
+        Ok(())
+    }
+
+    /// Removes the worktrees of runs given up as GitCraft quit, and returns how many. It does
+    /// not ask: nobody was working in them. One that cannot be removed loses its mark, so
+    /// that it is listed as left over.
+    pub fn remove_discarded_review_worktrees(&self) -> Result<u32, GitCraftError> {
+        let marked = self.discarded_run_ids()?;
+        if marked.is_empty() {
+            return Ok(0);
+        }
+        let unused: Vec<String> = self
+            .unused_review_worktrees()?
+            .into_iter()
+            .map(|left| left.run_id)
+            .collect();
+        let mut removed = 0;
+        for run_id in marked {
+            let present = self.review_root().join("worktrees").join(&run_id).exists();
+            if unused.contains(&run_id) {
+                if self.remove_leftover_review_worktree(&run_id).is_ok() {
+                    removed += 1;
+                }
+            } else if present {
+                // Still in use. The mark waits.
+                continue;
+            }
+            let _ = std::fs::remove_file(self.discarded_marks().join(&run_id));
+        }
+        Ok(removed)
+    }
+
+    /// Where the runs whose worktrees may be removed without asking are named.
+    fn discarded_marks(&self) -> PathBuf {
+        self.review_root().join("discarded")
+    }
+
+    fn discarded_run_ids(&self) -> Result<Vec<String>, GitCraftError> {
+        let entries = match std::fs::read_dir(self.discarded_marks()) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err.into()),
+        };
+        let mut found = Vec::new();
+        for entry in entries {
+            found.extend(entry?.file_name().into_string().ok());
+        }
+        Ok(found)
+    }
+
+    /// The review worktrees to ask the user about: those no running GitCraft is using, such as
+    /// ones a crash left behind. They are removed only when the user asks.
     pub fn abandoned_review_worktrees(&self) -> Result<Vec<ReviewLeftoverWorktree>, GitCraftError> {
+        let marked = self.discarded_run_ids()?;
+        let mut unused = self.unused_review_worktrees()?;
+        unused.retain(|left| !marked.contains(&left.run_id));
+        Ok(unused)
+    }
+
+    /// Every review worktree no running GitCraft is using.
+    fn unused_review_worktrees(&self) -> Result<Vec<ReviewLeftoverWorktree>, GitCraftError> {
         let common_dir = self.common_dir();
         let mut live: Vec<String> = pending_runs()
             .keys()

@@ -59,8 +59,7 @@ extension RepoTab {
     func startReviewRun(_ reviewID: String, agents: AgentModel? = nil) {
         let agents = agents ?? .shared
         guard agents.isEnabled else { return }
-        reviewRunner.start(
-            reviewID: reviewID, session: session, owner: ObjectIdentifier(self), agents: agents)
+        reviewRunner.start(reviewID: reviewID, session: session, agents: agents)
     }
 
     /// Starts the run of a review just saved, and shows it.

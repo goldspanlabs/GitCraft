@@ -885,7 +885,9 @@ A saved review shows in the bottom pane's **Review** tab with its base, file cou
 A review can be started, watched, cancelled, and requested again from the Review tab, and its comments show under their lines.
 
 - **Create Review** is now **Start Review**. A saved review that never ran has the same button.
-- A run is owned by one app-wide runner, so every window shows it. Closing the window that started it, or quitting, cancels it. A run still preparing when the app quits is found as left over at the next start.
+- A run is owned by one app-wide runner, so every window shows it. **Closing a window does not cancel it**: the app stays running, and the result is there when the repository is reopened.
+- **Quitting with reviews running asks**: *Finish in Background* hides the app, lets the reviews finish and save, then quits (opening the app again keeps it open); *Quit and Cancel Review*; or *Don't Quit*. A shutdown, restart, or log out is not asked about and cancels.
+- A run cancelled by quitting, even one still preparing, is recorded as cancelled and its worktree is marked. The next time the repository is opened it is removed in the background, without asking. Only those are: a worktree a crash left is still asked about.
 - **Cancel** shows *Cancelling…* at once and does not wait for an agent check. A cancelled run reads *Review cancelled* and is not shown as a problem: the button is *Re-request review*, or *Start Review* if none has succeeded. Once the agent has answered, Cancel is off while its findings are saved.
 - The run uses the review's saved agent, model, effort, and depth, with the agent's current program and profile. An agent that is not ready starts no run.
 - Comments are read-only. A card goes under the last line of its range that the diff shows, as on GitHub. Low severity and resolved comments start collapsed. Comments that are outdated or off the shown lines sit at the top of their file, and those whose file left the diff are under *Outside the diff*.

@@ -937,3 +937,89 @@ fn retrying_a_finish_never_overwrites_a_saved_reply() {
     );
     assert!(!work_dir(&run).exists());
 }
+
+// ----- quitting -----
+
+/// A run recorded as under way, with its worktree, as one still being prepared is.
+fn preparing(session: &RepoSession, review: &Review, owner: String) -> ReviewRun {
+    let run = session
+        .review_store()
+        .record_run(
+            &review.id,
+            new_run(
+                ReviewRunKind::Review,
+                (&review.head_oid, &review.base_oid, &review.merge_base_oid),
+                owner,
+            ),
+        )
+        .unwrap();
+    session
+        .create_review_worktree(&run.id, &review.head_oid)
+        .unwrap();
+    run
+}
+
+fn copy_of(session: &RepoSession, run_id: &str) -> std::path::PathBuf {
+    Path::new(&session.common_dir())
+        .join("gitcraft/worktrees")
+        .join(run_id)
+}
+
+#[test]
+fn quitting_records_a_run_as_cancelled_and_leaves_its_copy_for_later() {
+    let (_repo, session, review, run) = prepared();
+
+    session.abandon_review_runs_for_quit(&review.id).unwrap();
+
+    let detail = session.review_store().read_review(&review.id).unwrap();
+    assert_eq!(detail.runs[0].state, ReviewRunOutcome::Cancelled);
+    assert!(copy_of(&session, &run.run_id).exists(), "not removed yet");
+    assert!(
+        session.abandoned_review_worktrees().unwrap().is_empty(),
+        "nothing to ask about"
+    );
+
+    assert_eq!(session.remove_discarded_review_worktrees().unwrap(), 1);
+
+    assert!(!copy_of(&session, &run.run_id).exists());
+    assert_eq!(session.list_worktree_entries().unwrap().len(), 1);
+    assert_eq!(session.remove_discarded_review_worktrees().unwrap(), 0);
+}
+
+#[test]
+fn quitting_marks_a_run_that_is_still_being_prepared() {
+    let (_repo, session, review) = reviewed_fixture();
+    let me = owner::current(&session.review_root()).unwrap();
+    let run = preparing(&session, &review, me);
+
+    session.abandon_review_runs_for_quit(&review.id).unwrap();
+
+    assert_eq!(session.remove_discarded_review_worktrees().unwrap(), 1);
+    assert!(!copy_of(&session, &run.id).exists());
+}
+
+/// A copy a crash left may have been opened by the user, so it is still asked about.
+#[test]
+fn only_a_copy_marked_at_quit_is_removed_without_asking() {
+    let (_repo, session, review) = reviewed_fixture();
+    let crashed = preparing(&session, &review, "gone".repeat(8));
+
+    assert_eq!(session.remove_discarded_review_worktrees().unwrap(), 0);
+
+    assert!(copy_of(&session, &crashed.id).exists());
+    let left = session.abandoned_review_worktrees().unwrap();
+    assert_eq!(left[0].run_id, crashed.id);
+}
+
+#[test]
+fn quitting_leaves_the_runs_of_another_gitcraft_alone() {
+    let (_repo, session, review) = reviewed_fixture();
+    let other = preparing(&session, &review, "else".repeat(8));
+
+    session.abandon_review_runs_for_quit(&review.id).unwrap();
+
+    let detail = session.review_store().read_review(&review.id).unwrap();
+    assert_eq!(detail.runs[0].id, other.id);
+    assert!(detail.runs[0].state.is_active());
+    assert_eq!(session.remove_discarded_review_worktrees().unwrap(), 0);
+}

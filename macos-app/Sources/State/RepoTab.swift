@@ -314,6 +314,11 @@ final class RepoTab: ObservableObject, Identifiable {
             .map { !$0.isEmpty }
             .removeDuplicates()
             .sink { [weak self] in self?.hasReviews = $0 }
+        // Copies of the code left by reviews cancelled as the app last quit. Removing them
+        // can take long, so nothing waits for it.
+        Task.detached(priority: .utility) {
+            _ = try? session.removeDiscardedReviewWorktrees()
+        }
         // A run of this repository ending, whoever started it, changes what its review holds.
         let repository = self.commonDir
         runsObserver = self.reviewRunner.ended
@@ -607,10 +612,9 @@ final class RepoTab: ObservableObject, Identifiable {
     }
 
     func stopWatcher() {
-        // A commit message being drafted is stopped with the tab, along with its agent run,
-        // and so are the reviews the tab started.
+        // A commit message being drafted is stopped with the tab, along with its agent run.
+        // A review carries on: the app stays running without its windows.
         cancelCommitMessageGeneration()
-        reviewRunner.cancelRuns(ownedBy: ObjectIdentifier(self))
         autoFetchTask?.cancel()
         autoFetchTask = nil
         if let sortObserver {

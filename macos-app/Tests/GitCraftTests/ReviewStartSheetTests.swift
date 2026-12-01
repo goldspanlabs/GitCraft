@@ -157,31 +157,24 @@ final class ReviewStartSheetTests: XCTestCase {
         await runner.wait(for: ReviewRunner.Key(repository: tab.commonDir, reviewID: review.id))
     }
 
-    func testClosingATabCancelsOnlyItsRuns() async throws {
+    /// The app stays running when its windows close, so a review carries on.
+    func testClosingATabLeavesItsReviewRunning() async throws {
         let stand = try ReviewAgentStandIn()
         defer { stand.remove() }
         let runner = ReviewRunner()
         defer { runner.shutdown() }
-        let closing = try RepoTab(url: stand.repo, reviewRunner: runner)
-        let staying = try RepoTab(url: stand.repo, reviewRunner: runner)
-        defer { staying.stopWatcher() }
-        try git(["branch", "second", "topic"], in: stand.repo)
-        let first = try stand.createReview(in: closing.session)
-        let second = try stand.createReview(in: staying.session, branch: "second")
-        let agents = try stand.agents()
-        closing.startReviewRun(first.id, agents: agents)
-        staying.startReviewRun(second.id, agents: agents)
-        let firstKey = ReviewRunner.Key(repository: closing.commonDir, reviewID: first.id)
-        let secondKey = ReviewRunner.Key(repository: staying.commonDir, reviewID: second.id)
+        let tab = try RepoTab(url: stand.repo, reviewRunner: runner)
+        let review = try stand.createReview(in: tab.session)
+        let key = ReviewRunner.Key(repository: tab.commonDir, reviewID: review.id)
+        tab.startReviewRun(review.id, agents: try stand.agents())
+        try await stand.waitFor("the agent") { stand.agentStarted }
 
-        closing.stopWatcher()
-        await runner.wait(for: firstKey)
+        tab.stopWatcher()
 
-        XCTAssertNil(runner.active[firstKey])
-        XCTAssertNotNil(runner.active[secondKey])
+        XCTAssertEqual(runner.active[key]?.stage, .running)
         try stand.letTheAgentAnswer()
-        await runner.wait(for: secondKey)
-        XCTAssertEqual(runner.outcomes[secondKey], .saved)
+        await runner.wait(for: key)
+        XCTAssertEqual(runner.outcomes[key], .saved)
     }
 
     func testWithAIOffNoRunStarts() throws {

@@ -70,7 +70,6 @@ final class ReviewRunner: ObservableObject {
     let ended = PassthroughSubject<Key, Never>()
 
     private struct Run {
-        let owner: ObjectIdentifier
         let session: RepoSession
         let agents: AgentModel
         var task: Task<Void, Never>?
@@ -83,12 +82,12 @@ final class ReviewRunner: ObservableObject {
 
     /// Starts a review of the branch as it is now. A review has one run at a time, so a second
     /// start while one is under way does nothing.
-    func start(reviewID: String, session: RepoSession, owner: ObjectIdentifier, agents: AgentModel) {
+    func start(reviewID: String, session: RepoSession, agents: AgentModel) {
         let key = Key(repository: session.commonDir(), reviewID: reviewID)
         guard runs[key] == nil else { return }
         outcomes[key] = nil
         active[key] = Active(stage: .preparing, startedAt: Date(), activity: [])
-        runs[key] = Run(owner: owner, session: session, agents: agents)
+        runs[key] = Run(session: session, agents: agents)
         runs[key]?.task = Task { [weak self] in
             await self?.carry(key, session: session, agents: agents)
         }
@@ -102,27 +101,23 @@ final class ReviewRunner: ObservableObject {
         run.task?.cancel()
     }
 
-    /// Cancels the runs started by one window's tab.
-    func cancelRuns(ownedBy owner: ObjectIdentifier) {
-        for (key, run) in runs where run.owner == owner {
-            cancel(key)
-        }
-    }
+    /// How many reviews are under way.
+    var runCount: Int { runs.count }
 
     /// Stops every agent and records its run as cancelled, before returning: the app is
-    /// quitting. A run still being prepared is found as left over at the next start.
+    /// quitting. The copies of the code are left, marked to be removed when the repository is
+    /// next opened, because removing one can take long.
     func shutdown() {
-        let underWay = Array(runs.values)
-        for run in underWay {
+        let underWay = runs
+        for run in underWay.values {
             run.task?.cancel()
         }
-        // Waits for the processes, so that no worktree is removed under a running agent.
-        for run in underWay where run.agentRunID != nil {
+        // Waits for the processes, so that no copy is removed under a running agent.
+        for run in underWay.values where run.agentRunID != nil {
             run.agents.stopRuns()
         }
-        for (key, run) in runs {
-            guard let id = run.preparedID else { continue }
-            try? run.session.discardReviewRun(reviewId: key.reviewID, runId: id)
+        for (key, run) in underWay {
+            try? run.session.abandonReviewRunsForQuit(reviewId: key.reviewID)
             runs[key]?.preparedID = nil
         }
     }

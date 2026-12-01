@@ -6,9 +6,6 @@ final class ReviewRunnerTests: XCTestCase {
     private var stand: ReviewAgentStandIn!
     private var session: RepoSession!
     private var runner: ReviewRunner!
-    private final class Owner {}
-    private let owner = Owner()
-
     override func setUp() async throws {
         stand = try ReviewAgentStandIn()
         session = try RepoSession(path: stand.repo.path)
@@ -24,9 +21,8 @@ final class ReviewRunnerTests: XCTestCase {
         ReviewRunner.Key(repository: session.commonDir(), reviewID: review.id)
     }
 
-    private func start(_ review: Review, _ agents: AgentModel, owner: AnyObject? = nil) {
-        runner.start(
-            reviewID: review.id, session: session, owner: ObjectIdentifier(owner ?? (self.owner as AnyObject)), agents: agents)
+    private func start(_ review: Review, _ agents: AgentModel) {
+        runner.start(reviewID: review.id, session: session, agents: agents)
     }
 
     private func runs(_ review: Review) throws -> [ReviewRun] {
@@ -176,29 +172,9 @@ final class ReviewRunnerTests: XCTestCase {
         XCTAssertEqual(try runs(review).count, 1)
     }
 
-    func testCancellingAnOwnersRunsLeavesTheOthers() async throws {
-        try git(["branch", "second", "topic"], in: stand.repo)
-        let first = try stand.createReview(in: session)
-        let second = try stand.createReview(in: session, branch: "second")
-        let other = Owner()
-        let agents = try stand.agents()
-        start(first, agents)
-        start(second, agents, owner: other)
-        try await stand.waitFor("both runs") {
-            runner.active[key(first)]?.stage == .running && runner.active[key(second)]?.stage == .running
-        }
-
-        runner.cancelRuns(ownedBy: ObjectIdentifier(other))
-        await runner.wait(for: key(second))
-
-        XCTAssertEqual(try runs(second).map(\.state), [.cancelled])
-        XCTAssertNotNil(runner.active[key(first)])
-        try stand.letTheAgentAnswer()
-        await runner.wait(for: key(first))
-        XCTAssertEqual(try runs(first).map(\.state), [.succeeded])
-    }
-
-    func testShutdownDiscardsEveryRun() async throws {
+    /// Quitting stops the agent and records the run at once. Removing the copy can take long,
+    /// so it waits for the next time the repository is opened.
+    func testShutdownCancelsEveryRunAndLeavesItsCopyForLater() async throws {
         let review = try stand.createReview(in: session)
         start(review, try stand.agents())
         try await stand.waitFor("the agent") { runner.active[key(review)]?.stage == .running }
@@ -207,9 +183,14 @@ final class ReviewRunnerTests: XCTestCase {
 
         // At once, since the app is quitting and nothing runs after this.
         XCTAssertFalse(stand.agentIsRunning())
-        XCTAssertEqual(stand.worktrees(), [])
         XCTAssertEqual(try runs(review).map(\.state), [.cancelled])
+        XCTAssertEqual(stand.worktrees().count, 1)
+        XCTAssertEqual(try session.abandonedReviewWorktrees(), [], "nothing to ask about")
         await runner.wait(for: key(review))
+
+        let opened = try RepoTab(url: stand.repo, reviewRunner: runner)
+        defer { opened.stopWatcher() }
+        try await stand.waitFor("the copy to go") { stand.worktrees().isEmpty }
     }
 
     func testAReviewDeletedDuringItsRunEndsCleanly() async throws {
