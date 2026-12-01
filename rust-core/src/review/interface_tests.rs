@@ -225,3 +225,14 @@ fn a_new_comment_is_on_the_diff_shown_after_a_first_review_fails() {
     assert!(!view.comments[0].outdated);
     assert!(view.comments[0].row_index.is_some());
 }
+
+#[test]
+fn a_left_over_worktree_no_run_knows_has_no_review() {
+    let (_repo, session, review) = reviewed_fixture();
+    session
+        .create_review_worktree("left-over", &review.head_oid)
+        .unwrap();
+    let left = session.abandoned_review_worktrees().unwrap();
+    assert_eq!(left[0].run_id, "left-over");
+    assert_eq!((&left[0].review_id, &left[0].branch), (&None, &None));
+}

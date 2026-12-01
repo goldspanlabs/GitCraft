@@ -199,7 +199,15 @@ fn a_worktree_of_a_live_owner_is_not_left_over() {
         ReviewRunOutcome::Running
     );
     release(held);
-    assert_eq!(session.abandoned_review_worktrees().unwrap(), [run.id]);
+    let left = session.abandoned_review_worktrees().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].run_id, run.id);
+    assert_eq!(left[0].review_id.as_deref(), Some(review.id.as_str()));
+    assert_eq!(left[0].branch.as_deref(), Some("topic"));
+    assert!(left[0]
+        .path
+        .ends_with(&format!("gitcraft/worktrees/{}", run.id)));
+    assert!(left[0].modified_at_ms.is_some_and(|at| at > 0));
     assert_eq!(
         session.open_review(&review.id).unwrap().runs[0].state,
         ReviewRunOutcome::Failed

@@ -1081,17 +1081,13 @@ impl ReviewStore {
         }
     }
 
-    /// The active runs of a review, from its runs file alone, so that they can be told even
-    /// when the rest of the review cannot be opened. A runs file that cannot be read is an
-    /// error, and is left where it is.
-    pub fn active_runs(&self, id: &str) -> Result<Vec<ReviewRun>, GitCraftError> {
+    /// The runs of a review, from its runs file alone, so that they can be told even when the
+    /// rest of the review cannot be opened. A runs file that cannot be read is an error, and
+    /// is left where it is.
+    pub fn runs_file(&self, id: &str) -> Result<Vec<ReviewRun>, GitCraftError> {
         let path = self.review_dir(id)?.join("runs.json");
         match read_json::<ListFile<ReviewRun>>(&path) {
-            Ok(list) => Ok(list
-                .items
-                .into_iter()
-                .filter(|r| r.state.is_active())
-                .collect()),
+            Ok(list) => Ok(list.items),
             Err(FileProblem::Missing) => Ok(Vec::new()),
             Err(problem) => Err(problem.into_error("runs.json")),
         }

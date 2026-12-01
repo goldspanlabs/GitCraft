@@ -32,6 +32,7 @@ final class ReviewBindingsTests: XCTestCase {
         XCTAssertEqual(view.branch, .current)
         XCTAssertEqual(view.files.map(\.path), ["b.txt"])
         XCTAssertTrue(view.files[0].rows.contains { $0.text == "+bravo" })
+        XCTAssertNil(view.files[0].notStoredReason)
 
         let comment = try session.addReviewComment(
             reviewId: review.id,
@@ -53,7 +54,7 @@ final class ReviewBindingsTests: XCTestCase {
         XCTAssertNotNil(prepared.request.workDir)
         try session.discardReviewRun(reviewId: review.id, runId: prepared.runId)
         XCTAssertEqual(try session.readReview(reviewId: review.id).runs.map(\.state), [.cancelled])
-        XCTAssertEqual(try session.abandonedReviewWorktrees(), [])
+        XCTAssertTrue(try session.abandonedReviewWorktrees().isEmpty)
 
         try session.deleteReview(reviewId: review.id)
         XCTAssertTrue(try session.listReviews().isEmpty)

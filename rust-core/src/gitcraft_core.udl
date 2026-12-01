@@ -588,7 +588,8 @@ dictionary ReviewDiffRow {
 };
 enum ReviewBranchState { "Current", "Moved", "Missing" };
 dictionary ReviewViewFile {
-  string path; u32 additions; u32 deletions; boolean stored; sequence<ReviewDiffRow> rows;
+  string path; u32 additions; u32 deletions; boolean stored; string? not_stored_reason;
+  sequence<ReviewDiffRow> rows;
   string diff_hash; boolean viewed; u32 open_comments; u32 total_comments;
   sequence<string> focus_reasons;
 };
@@ -609,6 +610,9 @@ interface ReviewChanges {
 dictionary ReviewRunOptions {
   AgentAdapter adapter; string? binary_path; string? binary_version; ReviewDepth depth;
   string? model; string? effort; sequence<EnvVar> profile_env; sequence<EnvVar> secret_env;
+};
+dictionary ReviewLeftoverWorktree {
+  string run_id; string path; string? review_id; string? branch; u64? modified_at_ms;
 };
 dictionary PreparedReviewRun { string run_id; RunRequest request; };
 enum ReviewTamperCheck { "GitFile", "Head", "Index", "Files", "Refs" };
@@ -948,7 +952,7 @@ interface RepoSession {
   [Throws=GitCraftError]
   void discard_review_run([ByRef] string review_id, [ByRef] string run_id);
   [Throws=GitCraftError]
-  sequence<string> abandoned_review_worktrees();
+  sequence<ReviewLeftoverWorktree> abandoned_review_worktrees();
   [Throws=GitCraftError]
   void remove_abandoned_review_worktree([ByRef] string run_id);
 

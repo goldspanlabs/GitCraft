@@ -32,6 +32,8 @@ pub struct ReviewViewFile {
     pub deletions: u32,
     /// `false` when the file is listed without its changes.
     pub stored: bool,
+    /// Why they are not shown, such as "looks like a secret" or "over the size limit".
+    pub not_stored_reason: Option<String>,
     pub rows: Vec<ReviewDiffRow>,
     /// What to save when the user marks the file as viewed.
     pub diff_hash: String,
@@ -144,6 +146,7 @@ pub fn files_of(
                 additions: file.additions,
                 deletions: file.deletions,
                 stored: section.is_some(),
+                not_stored_reason: file.not_stored_reason.clone(),
                 rows,
                 diff_hash,
                 viewed: false,

@@ -43,6 +43,7 @@ fn snapshot_for(head: &str) -> NewSnapshot {
             base_oid: BASE.into(),
             merge_base_oid: MERGE_BASE.into(),
             files: vec![SnapshotFile {
+                not_stored_reason: None,
                 path: "a.rs".into(),
                 additions: 1,
                 deletions: 0,

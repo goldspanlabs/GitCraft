@@ -39,7 +39,7 @@ pub use review::{
         ReviewPlanProblem, ReviewRefChoice, ReviewRefKind, ReviewSizeLevel,
     },
     interface::NewReviewComment,
-    lifecycle::{PreparedReviewRun, ReviewRunResult},
+    lifecycle::{PreparedReviewRun, ReviewLeftoverWorktree, ReviewRunResult},
     view::{ReviewBranchState, ReviewChanges, ReviewPlacedComment, ReviewView, ReviewViewFile},
     worktree_run::{ReviewTamperCheck, ReviewTamperFailure},
     FinishedReview, Review, ReviewAgent, ReviewAnchor, ReviewBranchKind, ReviewComment,

@@ -23,6 +23,10 @@ const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotFile {
     pub path: String,
+    /// Why its patch was not kept, to tell the user. Absent when it was, and in a snapshot
+    /// saved before reasons were recorded.
+    #[serde(default)]
+    pub not_stored_reason: Option<String>,
     pub additions: u32,
     pub deletions: u32,
     /// `false` when the file's patch was too large to keep. Its size is still listed.
@@ -201,6 +205,7 @@ mod tests {
             merge_base_oid: MB.to_owned(),
             files: vec![
                 SnapshotFile {
+                    not_stored_reason: None,
                     path: "src/a.rs".into(),
                     additions: 3,
                     deletions: 1,
@@ -208,6 +213,7 @@ mod tests {
                     patch_bytes: 120,
                 },
                 SnapshotFile {
+                    not_stored_reason: None,
                     path: "big.sql".into(),
                     additions: 9000,
                     deletions: 0,

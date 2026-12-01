@@ -814,6 +814,8 @@ Every review call is now declared in `gitcraft_core.udl`, under the names used t
 - Exported review types carry a `Review` prefix, so they do not collide with SwiftUI or the core's other types. What is saved is unchanged.
 - `review_view` shows the diff of the latest successful review, by file in focus order, each file parsed by itself so the diff view's row limit applies per file. A comment is under a row, off the diff, or outdated.
 - A file listed without its changes can be marked viewed, and the mark lasts until another commit is shown.
+- A file listed without its changes says why (`not_stored_reason`), as the preview does. A snapshot saved before reasons were recorded has none.
+- `abandoned_review_worktrees` returns each worktree's run id, folder, last change, and the review and branch it was made for when a run on record says. It does not measure size.
 - `review_changes_since_last` gives the diff from the last reviewed commit to the branch, or one of four reasons it cannot.
 - A new comment's title is the first line of its text, cut to 120 characters.
 - A follow-up is refused for a message already delivered.

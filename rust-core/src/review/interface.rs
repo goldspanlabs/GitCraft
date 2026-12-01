@@ -110,7 +110,7 @@ impl RepoSession {
         if !self
             .abandoned_review_worktrees()?
             .iter()
-            .any(|id| id == run_id)
+            .any(|left| left.run_id == run_id)
         {
             return Err(GitCraftError::message(
                 "That worktree is in use, or is no longer there.",

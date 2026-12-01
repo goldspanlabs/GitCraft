@@ -273,3 +273,33 @@ fn a_secret_added_since_is_not_shown() {
     assert!(!key.stored && key.rows.is_empty());
     assert!(!format!("{files:?}").contains("PRIVATE-MATERIAL"));
 }
+
+// ----- why a file's changes are not shown -----
+
+#[test]
+fn each_file_without_its_changes_says_why() {
+    let (repo, session) = fixture();
+    commit_on_topic(repo.path(), "Cargo.lock", "locked\n");
+    commit_on_topic(repo.path(), "logo.bin", "\0\0binary\0");
+    commit_on_topic(
+        repo.path(),
+        ".gitattributes",
+        "made.txt linguist-generated\n",
+    );
+    commit_on_topic(repo.path(), "made.txt", "by a tool\n");
+    let review = session
+        .create_review(topic(), main_ref(), settings())
+        .unwrap();
+    let view = session.review_view(&review.id).unwrap();
+    let why = |path: &str| file(&view, path).not_stored_reason.as_deref();
+    assert_eq!(why(".env"), Some("looks like a secret"));
+    assert_eq!(why("Cargo.lock"), Some("lockfile"));
+    assert_eq!(why("logo.bin"), Some("binary file"));
+    assert_eq!(why("big.txt"), Some("over the size limit"));
+    assert_eq!(why("b.txt"), None);
+    // Reading attributes of a commit needs git 2.40, as in the agent's own context.
+    assert!(matches!(
+        why("made.txt"),
+        Some("marked as generated") | None
+    ));
+}

@@ -61,6 +61,19 @@ fn result_of(run: ReviewRun) -> ReviewRunResult {
     }
 }
 
+/// A review worktree that no running GitCraft is using.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewLeftoverWorktree {
+    pub run_id: String,
+    /// The folder, which may already be gone while Git still lists it.
+    pub path: String,
+    /// The review and branch it was made for, when a run on record says.
+    pub review_id: Option<String>,
+    pub branch: Option<String>,
+    /// When the folder itself last changed.
+    pub modified_at_ms: Option<u64>,
+}
+
 /// What is held between preparing a run and finishing it.
 struct Pending {
     review_id: String,
@@ -599,7 +612,7 @@ impl RepoSession {
 
     /// The review worktrees no running GitCraft is using, such as ones a crash left behind.
     /// They are removed only when the user asks.
-    pub fn abandoned_review_worktrees(&self) -> Result<Vec<String>, GitCraftError> {
+    pub fn abandoned_review_worktrees(&self) -> Result<Vec<ReviewLeftoverWorktree>, GitCraftError> {
         let common_dir = self.common_dir();
         let mut live: Vec<String> = pending_runs()
             .keys()
@@ -608,22 +621,46 @@ impl RepoSession {
             .collect();
         let store = self.review_store();
         let root = self.review_root();
+        // The review each run belongs to.
+        let mut made_for: HashMap<String, (String, Option<String>)> = HashMap::new();
         // Every review, including one that cannot be opened: its agent may be running in
         // another GitCraft all the same.
         for summary in store.list_reviews()? {
-            live.extend(
-                store
-                    .active_runs(&summary.id)?
-                    .into_iter()
-                    .filter(|r| {
-                        r.owner
-                            .as_deref()
-                            .is_some_and(|id| owner::is_alive(&root, id))
-                    })
-                    .map(|r| r.id),
-            );
+            let branch = (!summary.branch.is_empty()).then_some(summary.branch);
+            for run in store.runs_file(&summary.id)? {
+                let alive = run
+                    .owner
+                    .as_deref()
+                    .is_some_and(|id| owner::is_alive(&root, id));
+                if run.state.is_active() && alive {
+                    live.push(run.id.clone());
+                }
+                made_for.insert(run.id, (summary.id.clone(), branch.clone()));
+            }
         }
-        self.leftover_review_worktrees(&live)
+        Ok(self
+            .leftover_review_worktrees(&live)?
+            .into_iter()
+            .map(|run_id| {
+                let path = root.join("worktrees").join(&run_id);
+                let modified_at_ms = std::fs::symlink_metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|since| since.as_millis() as u64);
+                let (review_id, branch) = match made_for.remove(&run_id) {
+                    Some((review, branch)) => (Some(review), branch),
+                    None => (None, None),
+                };
+                ReviewLeftoverWorktree {
+                    path: path.to_string_lossy().into_owned(),
+                    run_id,
+                    review_id,
+                    branch,
+                    modified_at_ms,
+                }
+            })
+            .collect())
     }
 }
 

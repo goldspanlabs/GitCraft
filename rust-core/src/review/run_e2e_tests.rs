@@ -224,7 +224,9 @@ fn a_whole_review_and_follow_up_through_the_supervisor() {
             .map(|m| m.text.as_str())
             .collect();
         assert_eq!(said, ["Why?", "Because."], "{adapter:?}");
-        assert!(f.session.abandoned_review_worktrees().unwrap() == ["run-1"]); // the fixture's own
+        let left = f.session.abandoned_review_worktrees().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].run_id, "run-1"); // the fixture's own
         f.session.remove_review_worktree(f.tree).unwrap();
     }
 }
