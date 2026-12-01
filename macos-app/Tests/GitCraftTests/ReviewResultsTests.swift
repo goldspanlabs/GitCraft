@@ -307,39 +307,40 @@ final class ReviewResultsTests: XCTestCase {
     // MARK: - whether a reply can be sent
 
     private func gate(
-        status: ReviewRunStatus? = .reviewed, active: ReviewRunner.Active? = nil,
-        posting: Set<String> = [], agentProblem: String? = nil
+        status: ReviewRunStatus? = .reviewed, agentProblem: String? = nil, pending: Bool = false
     ) -> String? {
-        ReviewReplyGate.reason(
-            commentID: "c", status: status, active: active, posting: posting,
-            agentProblem: agentProblem)
+        ReviewReplyGate.reason(status: status, agentProblem: agentProblem, ownReplyPending: pending)
     }
 
-    /// A reply being saved is about to be asked about, so a second one would get no run.
-    func testAReplyBeingSavedElsewhereIsInTheWay() {
-        XCTAssertEqual(gate(posting: ["d"]), "The reviewer is answering another reply.")
-        XCTAssertNil(gate(posting: ["c"]))
+    /// A second reply on a comment whose reply is still being answered would leave the thread
+    /// in an order the card cannot show.
+    func testACommentWhoseReplyIsWaitingTakesNoAnother() {
+        XCTAssertEqual(gate(pending: true), "Waiting for the reviewer to answer your reply.")
+        XCTAssertEqual(gate(status: .runningElsewhere, pending: true), "Another GitCraft is working on this review.")
     }
 
-    private func underWay(_ comment: String? = nil) -> ReviewRunner.Active {
-        ReviewRunner.Active(
-            stage: .running, startedAt: Date(), activity: [],
-            reply: comment.map { ReviewRunner.Reply(commentID: $0, messageID: "m") })
-    }
-
-    func testAReplyCanBeSentWhenNothingIsUnderWay() {
+    /// A reply waits for a run of this GitCraft, so only another one, or the agent, is in the way.
+    func testAReplyCanBeSentWhateverIsUnderWayHere() {
         XCTAssertNil(gate())
         XCTAssertNil(gate(status: .problem("Broken.")))
-        // Its own card shows the progress instead.
-        XCTAssertNil(gate(active: underWay("c")))
+        let active = ReviewRunner.Active(stage: .running, startedAt: Date(), activity: [])
+        XCTAssertNil(gate(status: .running(active)))
     }
 
     func testEachThingInTheWaySaysSo() {
-        XCTAssertEqual(
-            gate(status: .running(underWay()), active: underWay()), "Wait for the review to finish.")
-        XCTAssertEqual(gate(active: underWay("d")), "The reviewer is answering another reply.")
         XCTAssertEqual(gate(status: .runningElsewhere), "Another GitCraft is working on this review.")
         XCTAssertEqual(gate(agentProblem: "Signed out."), "Signed out.")
+    }
+
+    func testAQueuedOrBusyCardIsDrawnAgain() {
+        func reply(queued: Bool = false, busy: Bool = false) -> ReviewCardReply {
+            ReviewCardReply(
+                draft: ReviewDraft(), agentName: "Claude Code", aiEnabled: true, blocked: nil,
+                isPosting: false, answering: nil, failure: nil, isQueued: queued, isBusy: busy,
+                onPost: {}, onAskAgain: {}, onCancel: {})
+        }
+        XCTAssertNotEqual(reply(queued: true).state, reply().state)
+        XCTAssertNotEqual(reply(busy: true).state, reply().state)
     }
 }
 

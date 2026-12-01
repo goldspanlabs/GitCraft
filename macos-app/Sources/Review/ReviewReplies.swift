@@ -17,19 +17,15 @@ struct ReviewReplyModel: Hashable, Identifiable {
 
 /// Whether a comment's thread can ask the reviewer now.
 enum ReviewReplyGate {
-    /// Why a reply on `commentID` cannot be sent. Nil when it can, and also while that
-    /// comment's own reply is under way, which its card shows instead. `posting` are the
-    /// comments whose reply is being saved, each about to be asked about.
+    /// Why a reply cannot be sent. A run of this GitCraft does not stop one: the reply waits
+    /// for it. Another GitCraft's does, since its end cannot be seen, and so does an agent that
+    /// is not ready, and a reply of the comment's own that is still waiting for its answer.
     static func reason(
-        commentID: String, status: ReviewRunStatus?, active: ReviewRunner.Active?,
-        posting: Set<String>, agentProblem: String?
+        status: ReviewRunStatus?, agentProblem: String?, ownReplyPending: Bool
     ) -> String? {
-        if let active {
-            guard let reply = active.reply else { return "Wait for the review to finish." }
-            return reply.commentID == commentID ? nil : "The reviewer is answering another reply."
-        }
-        if !posting.subtracting([commentID]).isEmpty { return "The reviewer is answering another reply." }
         if status == .runningElsewhere { return "Another GitCraft is working on this review." }
-        return agentProblem
+        if let agentProblem { return agentProblem }
+        // Another reply on the comment would come before the answer to this one.
+        return ownReplyPending ? "Waiting for the reviewer to answer your reply." : nil
     }
 }

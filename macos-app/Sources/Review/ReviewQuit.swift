@@ -46,6 +46,8 @@ final class ReviewQuit {
             // Reviews carry on while the question shows. With none left, no run will end to
             // say it is time to quit.
             guard reviews() > 0 else { return .terminateNow }
+            // What waits for a run would start new ones in a hidden app.
+            runner.stopQueueing()
             waiting = runner.ended
                 // In a later step, once the run that ended is fully cleared away.
                 .receive(on: DispatchQueue.main)
@@ -59,7 +61,10 @@ final class ReviewQuit {
     /// finish, in which case its windows are still there.
     @discardableResult
     func personReturned() -> Bool {
-        defer { waiting = nil }
+        defer {
+            if waiting != nil { runner.resumeQueueing() }
+            waiting = nil
+        }
         return waiting != nil
     }
 

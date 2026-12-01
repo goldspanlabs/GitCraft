@@ -925,6 +925,15 @@ A comment can be replied to, and the reviewer answers in its thread.
 
 **Real agents.** On macOS, one follow-up each through Claude Code 2.1.330 and Codex 0.171.0 passed on this branch (`real_claude_answers_a_follow_up`, `real_codex_answers_a_follow_up`). They run the core on a throwaway repository, not the app.
 
+### Built in P9b, and where it differs from the plan
+
+- **Proposals.** A pending revision or withdrawal the reviewer makes shows in the comment's thread, with **Accept** and **Reject**. Accepting a revision changes the card; accepting a withdrawal resolves the comment as resolved by the reviewer. A decided proposal shows nothing more. Both work with AI features off.
+- **Queued replies.** **Comment** stays on while a review or another reply runs in this GitCraft. The reply is saved at once, shows *Queued*, and is asked about when the review's current run ends, oldest first, one at a time. A run in another GitCraft still turns it off.
+- **Cancel** stops the current run and drops that review's queue; its replies then say *Not answered* with **Ask again**. Quitting drops it too, including *Finish in Background*. A comment whose own reply is waiting takes no further reply, and turning AI features off drops the queue. The queue lives in the app and is not kept across quits (design D10 said a queued message is stored as `queued`; the core's state is not used for this).
+- A reply already being asked about is not queued again.
+
+**Not checked.** The reviewer's proposals were made only by stand-in agents; no real agent has been asked for one.
+
 ## 15a. Spike results
 
 Run on macOS 27.2.1 with Claude Code 2.1.330, codex-cli 0.171.0, and git 2.54, on 2026-11-30. Fixtures are in `rust-core/tests/fixtures/agents/review/`, cut to the fields an adapter reads, with ids and paths replaced.

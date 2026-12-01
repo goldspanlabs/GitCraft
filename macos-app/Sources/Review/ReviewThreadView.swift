@@ -12,6 +12,13 @@ struct ReviewCardReply {
     let answering: ReviewRunner.Active?
     /// Why the unanswered reply got no answer here.
     let failure: String?
+    /// The unanswered reply is waiting for a run to end.
+    var isQueued = false
+    /// The review has a run going here, so a reply sent now waits.
+    var isBusy = false
+    /// The proposals being decided.
+    var deciding: Set<String> = []
+    var onDecide: (String, Bool) -> Void = { _, _ in }
     let onPost: () -> Void
     let onAskAgain: () -> Void
     let onCancel: () -> Void
@@ -22,7 +29,8 @@ struct ReviewCardReply {
         [
             aiEnabled ? "on" : "off", agentName, blocked ?? "", isPosting ? "posting" : "",
             answering.map { "\($0.stage) \($0.startedAt.timeIntervalSince1970)" } ?? "",
-            failure ?? "",
+            failure ?? "", isQueued ? "queued" : "", isBusy ? "busy" : "",
+            deciding.sorted().joined(separator: ","),
         ]
     }
 }
@@ -41,15 +49,45 @@ struct ReviewThreadView: View {
                 }
                 .fixedSize(horizontal: false, vertical: true)
             }
+            ForEach(card.proposals) { proposal in
+                proposalView(proposal)
+            }
             if let reply {
-                if let answering = reply.answering {
-                    progress(answering, reply: reply)
-                } else if card.unanswered != nil {
+                if let answering = reply.answering { progress(answering, reply: reply) }
+                // One waiting behind the answer under way says so.
+                if (reply.answering == nil && card.unanswered != nil) || reply.isQueued {
                     unanswered(reply)
                 }
                 if reply.aiEnabled { ReviewReplyBox(draft: reply.draft) }
             }
         }
+    }
+
+    private func proposalView(_ proposal: ReviewProposalModel) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(proposal.isWithdrawal
+                ? "The reviewer suggests withdrawing this comment"
+                : "The reviewer suggests changing this comment")
+                .fontWeight(.semibold)
+            if let title = proposal.title { Text("Title: \(title)") }
+            if let explanation = proposal.explanation { Text("Explanation: \(explanation)") }
+            if let severity = proposal.severity {
+                Text("Severity: \(ReviewCommentCard.title(of: severity))")
+            }
+            HStack(spacing: 8) {
+                Button("Accept") { reply?.onDecide(proposal.id, true) }
+                    .accessibilityIdentifier("review-proposal-accept:\(proposal.id)")
+                Button("Reject") { reply?.onDecide(proposal.id, false) }
+                    .accessibilityIdentifier("review-proposal-reject:\(proposal.id)")
+            }
+            .controlSize(.small)
+            .disabled(reply == nil || reply?.deciding.contains(proposal.id) == true)
+        }
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.08)))
     }
 
     private func progress(_ answering: ReviewRunner.Active, reply: ReviewCardReply) -> some View {
@@ -74,8 +112,8 @@ struct ReviewThreadView: View {
     private func unanswered(_ reply: ReviewCardReply) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
-                Text("Not answered").foregroundStyle(.secondary)
-                if reply.aiEnabled {
+                Text(reply.isQueued ? "Queued" : "Not answered").foregroundStyle(.secondary)
+                if reply.aiEnabled, !reply.isQueued {
                     Button("Ask again", action: reply.onAskAgain)
                         .buttonStyle(.link)
                         .disabled(reply.blocked != nil)
@@ -130,7 +168,7 @@ struct ReviewCommentButton: View {
         Button("Comment", action: reply.onPost)
             .controlSize(.small)
             .disabled(
-                reply.blocked != nil || reply.isPosting || reply.answering != nil
+                reply.blocked != nil || reply.isPosting
                     || draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             .help(reply.blocked ?? "Reply, and ask the reviewer")
             .accessibilityIdentifier("review-comment-send:\(id)")

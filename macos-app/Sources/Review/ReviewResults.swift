@@ -19,6 +19,8 @@ struct ReviewCardModel: Hashable, Identifiable {
     /// The reply still waiting for an answer: the thread's last message, if it is the person's
     /// and the reviewer has not had it.
     var unanswered: String? = nil
+    /// What the reviewer suggests doing to this comment, not yet answered.
+    var proposals: [ReviewProposalModel] = []
 
     /// As on GitHub: only a resolved comment is put away.
     var startsCollapsed: Bool { resolvedBy != nil }
@@ -28,6 +30,16 @@ struct ReviewCardModel: Hashable, Identifiable {
     var statusTitle: String {
         resolvedBy == nil ? "Resolve conversation" : "Unresolve conversation"
     }
+}
+
+/// A suggested change to a comment, from the reviewer.
+struct ReviewProposalModel: Hashable, Identifiable {
+    let id: String
+    /// Withdrawing the comment, else revising it.
+    let isWithdrawal: Bool
+    let title: String?
+    let explanation: String?
+    let severity: ReviewSeverity?
 }
 
 /// What one review of the branch said.
@@ -167,6 +179,9 @@ enum ReviewResults {
         let unanswered = thread.last.flatMap { last in
             last.role == .user && last.state != .delivered ? last.id : nil
         }
+        let proposals = view.detail.conversation.proposals.filter {
+            $0.state == .pending && $0.targetCommentId == comment.id
+        }
         return ReviewCardModel(
             id: comment.id,
             place: withPath ? "\(place.path), \(lines)" : lines,
@@ -180,6 +195,11 @@ enum ReviewResults {
                 ? comment.checks.last { $0.report == .fixed }?.reason : nil,
             note: note,
             replies: thread.map { ReviewReplyModel(id: $0.id, isUser: $0.role == .user, text: $0.text) },
-            unanswered: unanswered)
+            unanswered: unanswered,
+            proposals: proposals.map {
+                ReviewProposalModel(
+                    id: $0.id, isWithdrawal: $0.kind == .withdraw, title: $0.newTitle,
+                    explanation: $0.newRationale, severity: $0.newSeverity)
+            })
     }
 }

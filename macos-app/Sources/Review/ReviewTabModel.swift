@@ -43,6 +43,8 @@ final class ReviewTabModel: ObservableObject {
     @Published private(set) var leftoversAsked: [ReviewLeftoverWorktree]?
     /// The comments whose resolution is being saved.
     @Published private(set) var changing: Set<String> = []
+    /// The proposals being decided.
+    @Published private(set) var deciding: Set<String> = []
     /// The comments whose reply is being saved.
     @Published private(set) var posting: Set<String> = []
     /// The review whose prompt was just copied.
@@ -293,6 +295,29 @@ final class ReviewTabModel: ObservableObject {
         }
         await reload(force: true)
         return saved
+    }
+
+    /// Accepts or rejects a suggested change to a comment of the shown review. True once that
+    /// is saved.
+    @discardableResult
+    func decide(_ proposalID: String, accept: Bool) async -> Bool {
+        guard let reviewID = shownID, !deciding.contains(proposalID) else { return false }
+        deciding.insert(proposalID)
+        defer { deciding.remove(proposalID) }
+        failure = nil
+        let session = self.session
+        var decided = true
+        do {
+            try await Task.detached {
+                try session.resolveReviewProposal(
+                    reviewId: reviewID, proposalId: proposalID, accept: accept)
+            }.value
+        } catch {
+            decided = false
+            if shownID == reviewID { failure = error.displayMessage }
+        }
+        await reload(force: true)
+        return decided
     }
 
     /// The reply box of a comment. Always the same one, and not published, so that asking for

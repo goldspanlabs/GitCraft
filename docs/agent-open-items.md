@@ -11,7 +11,7 @@ Everything the agent pull requests and specs left open, kept in one place so it 
 | ID | Item | From | Checked |
 |---|---|---|---|
 | C1 | Creating a review confirms the head and base commits but not the merge base shown in the sheet. Deepening a shallow clone can change the diff and skip a newly needed size confirmation. Unresolved review thread. | #99 | yes |
-| C2 | A reply sent just as a run starts can be saved as queued. It shows in the thread and in *Copy as Prompt*, but the reviewer is not given a queued message when a later reply on the comment is asked about. | #98 | yes |
+| C2 | A reply saved as queued by the core (a run was on record) is shown in the thread but is not given to the reviewer if a later reply on the comment is asked about first. The app now queues its own replies, so this needs another GitCraft or a stranded run. | P9a | no |
 | C3 | At most 500 earlier comments can be reported on in one run. | #96 | yes |
 | C4 | A collapsed or same-commit comment's placement can fall back to an old place. | #96 | no |
 | C6 | A run missing from its record leaves its worktree to the leftover list. | #97 | no |
@@ -51,6 +51,12 @@ Everything the agent pull requests and specs left open, kept in one place so it 
 | U24 | Why a reply failed is forgotten when the app quits. | P9a | no |
 | U25 | A reply under way shows only on its card, so it is out of sight on another file. The quit question calls it a review. | P9a | no |
 | U26 | *Not answered* and **Ask again** can show for a frame after **Comment**, before the run is set. | P9a | no |
+| U27 | A decided proposal is not remembered on the card: a rejected one leaves no trace. | P9b | no |
+| U28 | Queued replies are lost at quit and become *Not answered*. | P9b | no |
+| U29 | Accept or Reject on a proposal collapses a resolved card the person had opened. | P9b | no |
+| U30 | The person resolving a comment and then accepting its withdrawal changes it to *Resolved by reviewer*. A pending proposal has no sign on a collapsed card. | P9b | no |
+| U31 | *Sent when the reviewer is free.* shows under every open card while a run goes, with nothing typed. | P9b | no |
+| U32 | A review run that could not be ended makes each queued reply fail in turn with the raw error, about a different run. | P9b | no |
 
 ## 3. Performance and cleanup
 
@@ -86,6 +92,7 @@ Everything the agent pull requests and specs left open, kept in one place so it 
 | T18 | A very large repository (worktree time and size), and a repository on an external volume | Such a setup |
 | T19 | In the running app: resolve, unresolve, *Copy as Prompt* and paste, click into a reply box and type, send, cancel, and ask again | A hand check |
 | T20 | git 2.39 to 2.44 with `safe.bareRepository=explicit`: review runs now read refs with Git run inside the shared `.git`, which those versions may refuse. Passing `--git-dir` would avoid it | An old git |
+| T21 | A real agent asked for a proposal: only stand-in agents have made them | Real agents |
 
 ## 5. Known limits
 
@@ -118,7 +125,6 @@ Accepted so far. Listed so they are not rediscovered as bugs.
 | Milestone | Left |
 |---|---|
 | P8 | Stacked files, *Viewed*, and the J, K, and R keys. Resolve and unresolve are built. |
-| P9b | The reviewer's proposals (saved since P9a, not shown), and queued replies. |
 | P9c | *Finish review* and Copy as Markdown. |
 | P9d | Open at line, standing instructions, retention, *Changes since last review*, keeping the worktree while a conversation is open. |
 | P10 | README note, `AGENTS.md` note on review state and worktrees, spec status. |

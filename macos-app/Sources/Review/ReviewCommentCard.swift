@@ -159,7 +159,7 @@ struct ReviewCommentCard: View {
     }
 
     @ViewBuilder private var buttons: some View {
-        if let reply, reply.aiEnabled, reply.answering == nil, let blocked = reply.blocked {
+        if let reply, reply.aiEnabled, let blocked = reply.blocked ?? (reply.isBusy ? "Sent when the reviewer is free." : nil) {
             Text(blocked)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
@@ -187,7 +187,7 @@ struct ReviewCommentCard: View {
             .background(Capsule().fill(colour.opacity(0.14)))
     }
 
-    private static func title(of severity: ReviewSeverity) -> String {
+    static func title(of severity: ReviewSeverity) -> String {
         switch severity {
         case .high: return "High"
         case .medium: return "Medium"

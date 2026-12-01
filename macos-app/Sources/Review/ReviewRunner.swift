@@ -88,8 +88,10 @@ final class ReviewRunner: ObservableObject {
     @Published private(set) var outcomeRuns: [Key: String] = [:]
     /// Why asking about each reply, by its message id, came to nothing here.
     @Published private(set) var replyFailures: [String: String] = [:]
-    /// The core's ids of the reply runs made here, whose records are not another GitCraft's.
-    @Published private(set) var replyRuns: Set<String> = []
+    /// The core's ids of the runs made here, whose records are not another GitCraft's.
+    @Published private(set) var ownRuns: Set<String> = []
+    /// The replies waiting for a run to end, by message id.
+    @Published private(set) var queued: Set<String> = []
     /// Sent when a run is over, however it ended.
     let ended = PassthroughSubject<Key, Never>()
 
@@ -115,10 +117,79 @@ final class ReviewRunner: ObservableObject {
         begin(nil, reviewID: reviewID, session: session, agents: agents)
     }
 
-    /// Asks the reviewer about a saved reply. False when the review already has a run.
+    enum ReplyStart: Equatable {
+        case started
+        /// The review has a run, so the reply waits for it to end.
+        case queued
+    }
+
+    /// Asks the reviewer about a saved reply, or lines it up behind the review's run.
     @discardableResult
-    func startReply(_ reply: Reply, reviewID: String, session: RepoSession, agents: AgentModel) -> Bool {
+    func startReply(
+        _ reply: Reply, reviewID: String, session: RepoSession, agents: AgentModel
+    ) -> ReplyStart {
+        let key = Key(repository: session.commonDir(), reviewID: reviewID)
+        if runs[key] != nil {
+            // One being asked about now is not asked about again.
+            if !isQueueingStopped, active[key]?.reply?.messageID != reply.messageID,
+               !(queue[key] ?? []).contains(where: { $0.reply.messageID == reply.messageID })
+            {
+                replyFailures[reply.messageID] = nil
+                queue[key, default: []].append(QueuedReply(reply: reply, session: session, agents: agents))
+                queued.insert(reply.messageID)
+            }
+            return .queued
+        }
         begin(reply, reviewID: reviewID, session: session, agents: agents)
+        return .started
+    }
+
+    private struct QueuedReply {
+        let reply: Reply
+        let session: RepoSession
+        let agents: AgentModel
+    }
+
+    /// Replies waiting for their review's run to end, oldest first.
+    private var queue: [Key: [QueuedReply]] = [:]
+    private var isShutDown = false
+    /// Set while the app finishes in the background before it quits, when nothing new may start.
+    private var isQueueingStopped = false
+
+    /// The app is about to quit once its runs are done: what waits is dropped, and nothing more
+    /// is queued until `resumeQueueing`.
+    func stopQueueing() {
+        isQueueingStopped = true
+        dropQueue()
+    }
+
+    /// The person came back, so replies are lined up again.
+    func resumeQueueing() {
+        isQueueingStopped = false
+    }
+
+    /// Starts the next waiting reply of `key`, if the app is not quitting.
+    private func startNext(_ key: Key) {
+        guard !isShutDown, !isQueueingStopped, var waiting = queue[key], !waiting.isEmpty else { return }
+        // Turned off meanwhile: nothing is to be asked of an agent.
+        guard waiting[0].agents.isEnabled else {
+            dropQueue(of: key)
+            return
+        }
+        let next = waiting.removeFirst()
+        queue[key] = waiting.isEmpty ? nil : waiting
+        queued.remove(next.reply.messageID)
+        begin(next.reply, reviewID: key.reviewID, session: next.session, agents: next.agents)
+    }
+
+    private func dropQueue(of key: Key? = nil) {
+        if let key {
+            queued.subtract((queue[key] ?? []).map(\.reply.messageID))
+            queue[key] = nil
+        } else {
+            queue = [:]
+            queued = []
+        }
     }
 
     @discardableResult
@@ -166,6 +237,8 @@ final class ReviewRunner: ObservableObject {
     func cancel(_ key: Key) {
         guard let run = runs[key], active[key]?.stage != .saving else { return }
         active[key]?.stage = .cancelling
+        // Stopping what is going on is not meant to start the next thing.
+        dropQueue(of: key)
         run.task?.cancel()
     }
 
@@ -176,6 +249,8 @@ final class ReviewRunner: ObservableObject {
     /// quitting. The copies of the code are left, marked to be removed when the repository is
     /// next opened, because removing one can take long.
     func shutdown() {
+        isShutDown = true
+        dropQueue()
         let underWay = runs
         for run in underWay.values {
             run.task?.cancel()
@@ -208,6 +283,7 @@ final class ReviewRunner: ObservableObject {
             runs[key] = nil
             active[key] = nil
             ended.send(key)
+            startNext(key)
         }
         do {
             let reviewID = key.reviewID
@@ -245,7 +321,7 @@ final class ReviewRunner: ObservableObject {
                 return try session.prepareReviewRun(reviewId: reviewID, options: options)
             }.value
             runs[key]?.preparedID = prepared.runId
-            if reply != nil { replyRuns.insert(prepared.runId) }
+            ownRuns.insert(prepared.runId)
             outcomeRuns[key] = prepared.runId
             // Cancel may have been pressed while the copy of the code was being made.
             if Task.isCancelled {

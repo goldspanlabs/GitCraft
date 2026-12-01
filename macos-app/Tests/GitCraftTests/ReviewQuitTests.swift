@@ -132,4 +132,68 @@ final class ReviewQuitTests: XCTestCase {
         XCTAssertEqual(ReviewQuit.cancelButton(1), "Quit and Cancel Review")
         XCTAssertEqual(ReviewQuit.cancelButton(3), "Quit and Cancel Reviews")
     }
+
+    /// A review with a reply running and another waiting behind it.
+    private func queuedBehindARun() async throws -> ReviewRunner.Key {
+        let review = try stand.createReview(in: session)
+        try stand.letTheAgentAnswer()
+        runner.start(reviewID: review.id, session: session, agents: try stand.agents())
+        let key = ReviewRunner.Key(repository: session.commonDir(), reviewID: review.id)
+        await runner.wait(for: key)
+        let comment = try XCTUnwrap(session.readReview(reviewId: review.id).comments.first)
+        let agents = try stand.agents(answer: ReviewAgentStandIn.reply)
+        func send(_ text: String) throws -> ReviewRunner.Reply {
+            let message = try session.addReviewMessage(
+                reviewId: review.id, commentId: comment.id, text: text)
+            return ReviewRunner.Reply(commentID: comment.id, messageID: message.id)
+        }
+        let first = try send("First")
+        let second = try send("Second")
+        try stand.holdTheAgent()
+        runner.startReply(first, reviewID: review.id, session: session, agents: agents)
+        try await stand.waitFor("the agent") { stand.agentStarted }
+        XCTAssertEqual(
+            runner.startReply(second, reviewID: review.id, session: session, agents: agents), .queued)
+        return key
+    }
+
+    private func replyRuns(_ key: ReviewRunner.Key) throws -> Int {
+        try session.readReview(reviewId: key.reviewID).runs.filter { $0.kind == .followUp }.count
+    }
+
+    /// Quitting drops what is waiting, so that nothing new starts in a hidden app.
+    func testFinishingInTheBackgroundDoesNotStartQueuedReplies() async throws {
+        let key = try await queuedBehindARun()
+        let quit = quit(.finishInBackground)
+
+        XCTAssertEqual(quit.reply(), .terminateCancel)
+        XCTAssertEqual(runner.queued, [])
+        try await finish(key)
+
+        XCTAssertEqual(terminated, 1)
+        XCTAssertEqual(try replyRuns(key), 1)
+    }
+
+    func testComingBackTurnsQueueingOnAgain() async throws {
+        let key = try await queuedBehindARun()
+        let quit = quit(.finishInBackground)
+        XCTAssertEqual(quit.reply(), .terminateCancel)
+        XCTAssertTrue(quit.personReturned())
+
+        let review = ReviewRunner.Key(repository: key.repository, reviewID: key.reviewID)
+        let comment = try XCTUnwrap(session.readReview(reviewId: review.reviewID).comments.first)
+        let message = try session.addReviewMessage(
+            reviewId: review.reviewID, commentId: comment.id, text: "Third")
+        XCTAssertEqual(
+            runner.startReply(
+                ReviewRunner.Reply(commentID: comment.id, messageID: message.id),
+                reviewID: review.reviewID, session: session,
+                agents: try stand.agents(answer: ReviewAgentStandIn.reply)),
+            .queued)
+        try await finish(key)
+        await runner.wait(for: key)
+
+        XCTAssertEqual(try replyRuns(key), 2)
+        XCTAssertEqual(terminated, 0)
+    }
 }

@@ -44,7 +44,7 @@ struct ReviewPaneView: View {
         guard view != nil || active != nil else { return nil }
         return ReviewRunStatus.of(
             runs: view?.detail.runs ?? [], active: active, outcome: runner.outcomes[key],
-            outcomeRun: runner.outcomeRuns[key], replyRuns: runner.replyRuns)
+            outcomeRun: runner.outcomeRuns[key], ownRuns: runner.ownRuns)
     }
 
     /// The run of the shown review under way here, a reply's included.
@@ -381,11 +381,21 @@ struct ReviewPaneView: View {
             agentName: adapter.map { agentDisplayName(adapter: $0) } ?? "The agent",
             aiEnabled: agents.isEnabled,
             blocked: ReviewReplyGate.reason(
-                commentID: card.id, status: runStatus, active: active, posting: reviews.posting,
-                agentProblem: agentProblem),
+                status: runStatus, agentProblem: agentProblem,
+                ownReplyPending: active?.reply?.commentID == card.id
+                    || (card.unanswered.map { runner.queued.contains($0) } ?? false)),
             isPosting: reviews.posting.contains(card.id),
             answering: active?.reply?.commentID == card.id ? active : nil,
             failure: card.unanswered.flatMap { runner.replyFailures[$0] },
+            isQueued: card.unanswered.map { runner.queued.contains($0) } ?? false,
+            isBusy: active != nil,
+            deciding: reviews.deciding,
+            onDecide: { id, accept in
+                Task {
+                    // A comment withdrawn or changed goes back to how its status starts.
+                    if await reviews.decide(id, accept: accept) { cardState.reset(card.id) }
+                }
+            },
             onPost: { Task { await tab.postReply(card.id, agents: agents) } },
             onAskAgain: {
                 guard let message = card.unanswered else { return }

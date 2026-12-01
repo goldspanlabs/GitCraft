@@ -239,8 +239,20 @@ final class ReviewRunnerTests: XCTestCase {
     }
 
     @discardableResult
-    private func reply(_ reply: ReviewRunner.Reply, to review: Review, _ agents: AgentModel) -> Bool {
+    private func reply(
+        _ reply: ReviewRunner.Reply, to review: Review, _ agents: AgentModel
+    ) -> ReviewRunner.ReplyStart {
         runner.startReply(reply, reviewID: review.id, session: session, agents: agents)
+    }
+
+    /// Waits until the review has no run, those started from the queue included.
+    private func drain(_ review: Review) async {
+        repeat { await runner.wait(for: key(review)) } while runner.active[key(review)] != nil
+    }
+
+    private func again(_ review: Review, _ comment: String, _ text: String) throws -> ReviewRunner.Reply {
+        let message = try session.addReviewMessage(reviewId: review.id, commentId: comment, text: text)
+        return ReviewRunner.Reply(commentID: comment, messageID: message.id)
     }
 
     private func messages(_ review: Review) throws -> [ReviewMessage] {
@@ -256,7 +268,7 @@ final class ReviewRunnerTests: XCTestCase {
         let outcome = runner.outcomes[key(review)]
         let outcomeRun = runner.outcomeRuns[key(review)]
 
-        XCTAssertTrue(reply(ask, to: review, try answering()))
+        XCTAssertEqual(reply(ask, to: review, try answering()), .started)
         await runner.wait(for: key(review))
 
         let thread = try messages(review)
@@ -269,7 +281,149 @@ final class ReviewRunnerTests: XCTestCase {
         XCTAssertEqual(runner.outcomeRuns[key(review)], outcomeRun)
         let followUp = try XCTUnwrap(runs(review).last)
         XCTAssertEqual(followUp.kind, .followUp)
-        XCTAssertTrue(runner.replyRuns.contains(followUp.id))
+        XCTAssertTrue(runner.ownRuns.contains(followUp.id))
+    }
+
+    func testAReplyDuringARunIsQueuedAndAskedAboutWhenItEnds() async throws {
+        let (review, first) = try await asked("First")
+        let second = try again(review, first.commentID, "Second")
+        try stand.holdTheAgent()
+        let agents = try answering()
+        XCTAssertEqual(reply(first, to: review, agents), .started)
+        try await stand.waitFor("the agent") { stand.agentStarted }
+
+        XCTAssertEqual(reply(second, to: review, agents), .queued)
+        XCTAssertEqual(runner.queued, [second.messageID])
+        try stand.letTheAgentAnswer()
+        await drain(review)
+
+        XCTAssertEqual(runner.queued, [])
+        // Both were written before either was answered.
+        XCTAssertEqual(
+            try messages(review).map(\.text), ["First", "Second", "Because.", "Because."])
+        XCTAssertEqual(try runs(review).filter { $0.kind == .followUp }.count, 2)
+        XCTAssertEqual(try messages(review).filter { $0.role == .user }.map(\.state), [.delivered, .delivered])
+    }
+
+    func testAReplyDuringAReviewRunIsQueued() async throws {
+        let (review, ask) = try await asked()
+        try stand.holdTheAgent()
+        start(review, try stand.agents())
+        try await stand.waitFor("the agent") { stand.agentStarted }
+
+        XCTAssertEqual(reply(ask, to: review, try answering()), .queued)
+        try stand.letTheAgentAnswer()
+        await drain(review)
+
+        XCTAssertEqual(try runs(review).map(\.kind), [.review, .review, .followUp])
+        XCTAssertEqual(try messages(review).last?.text, "Because.")
+    }
+
+    func testCancelDropsTheQueue() async throws {
+        let (review, first) = try await asked("First")
+        let second = try again(review, first.commentID, "Second")
+        try stand.holdTheAgent()
+        let agents = try answering()
+        reply(first, to: review, agents)
+        try await stand.waitFor("the agent") { stand.agentStarted }
+        reply(second, to: review, agents)
+
+        runner.cancel(key(review))
+        await drain(review)
+
+        XCTAssertEqual(runner.queued, [])
+        XCTAssertEqual(try messages(review).map(\.state), [.sent, .sent])
+        XCTAssertEqual(runner.replyFailures, [:])
+        XCTAssertEqual(try runs(review).filter { $0.kind == .followUp }.count, 1)
+    }
+
+    func testShutdownStartsNothingFromTheQueue() async throws {
+        let (review, first) = try await asked("First")
+        let second = try again(review, first.commentID, "Second")
+        try stand.holdTheAgent()
+        let agents = try answering()
+        reply(first, to: review, agents)
+        try await stand.waitFor("the agent") { stand.agentStarted }
+        reply(second, to: review, agents)
+
+        runner.shutdown()
+        await drain(review)
+
+        XCTAssertEqual(runner.queued, [])
+        XCTAssertNil(runner.active[key(review)])
+        XCTAssertEqual(try runs(review).filter { $0.kind == .followUp }.count, 1)
+    }
+
+    func testAFailingReplyDoesNotStopTheNextOne() async throws {
+        let (review, first) = try await asked("First")
+        let second = try again(review, first.commentID, "Second")
+        try stand.holdTheAgent()
+        reply(first, to: review, try stand.agents(before: "exit 1"))
+        try await stand.waitFor("the agent") { stand.agentStarted }
+        reply(second, to: review, try answering())
+
+        try stand.letTheAgentAnswer()
+        await drain(review)
+
+        XCTAssertNotNil(runner.replyFailures[first.messageID])
+        XCTAssertNil(runner.replyFailures[second.messageID])
+        XCTAssertEqual(try messages(review).last?.text, "Because.")
+        XCTAssertEqual(
+            try messages(review).filter { $0.role == .user }.map(\.state), [.sent, .delivered])
+        XCTAssertEqual(try runs(review).filter { $0.kind == .followUp }.count, 2)
+    }
+
+    func testQueuedRepliesDoNotStartOnceAIFeaturesAreOff() async throws {
+        let (review, first) = try await asked("First")
+        let second = try again(review, first.commentID, "Second")
+        try stand.holdTheAgent()
+        let agents = try answering()
+        reply(first, to: review, agents)
+        try await stand.waitFor("the agent") { stand.agentStarted }
+        reply(second, to: review, agents)
+
+        agents.update { $0.enabled = false }
+        try stand.letTheAgentAnswer()
+        await drain(review)
+
+        XCTAssertEqual(runner.queued, [])
+        XCTAssertEqual(try runs(review).filter { $0.kind == .followUp }.count, 1)
+        XCTAssertEqual(try messages(review).filter { $0.role == .agent }.count, 1)
+    }
+
+    func testAReviewRunHereIsOneOfOurRuns() async throws {
+        let review = try stand.createReview(in: session)
+        try stand.letTheAgentAnswer()
+
+        start(review, try stand.agents())
+        await runner.wait(for: key(review))
+
+        XCTAssertEqual(runner.ownRuns, Set(try runs(review).map(\.id)))
+    }
+
+    func testQueuedRepliesOfAnotherReviewAreUntouched() async throws {
+        let (one, firstOne) = try await asked("One")
+        let queuedOne = try again(one, firstOne.commentID, "One again")
+        let (two, firstTwo) = try await asked("Two")
+        let queuedTwo = try again(two, firstTwo.commentID, "Two again")
+        try stand.holdTheAgent()
+        let agents = try answering()
+        reply(firstOne, to: one, agents)
+        reply(firstTwo, to: two, agents)
+        try await stand.waitFor("both") {
+            runner.active[key(one)]?.stage == .running && runner.active[key(two)]?.stage == .running
+        }
+        reply(queuedOne, to: one, agents)
+        reply(queuedTwo, to: two, agents)
+
+        runner.cancel(key(one))
+        XCTAssertEqual(runner.queued, [queuedTwo.messageID])
+        try stand.letTheAgentAnswer()
+        await drain(one)
+        await drain(two)
+
+        XCTAssertEqual(try messages(two).last?.text, "Because.")
+        XCTAssertEqual(try messages(one).filter { $0.role == .agent }.count, 0)
     }
 
     func testAReplyUnderWaySaysWhichComment() async throws {
@@ -342,7 +496,9 @@ final class ReviewRunnerTests: XCTestCase {
         let agents = try answering()
         reply(ask, to: review, agents)
 
-        XCTAssertFalse(reply(ask, to: review, agents))
+        // Being asked about already, it is not asked about again.
+        XCTAssertEqual(reply(ask, to: review, agents), .queued)
+        XCTAssertEqual(runner.queued, [])
         start(review, agents)
         try stand.letTheAgentAnswer()
         await runner.wait(for: key(review))
@@ -569,7 +725,26 @@ final class ReviewRunnerTests: XCTestCase {
         XCTAssertNil(runner.active[key(review)])
     }
 
-    func testAReplyOvertakenByAnotherRunStaysUnanswered() async throws {
+    func testPostingDuringARunQueuesIt() async throws {
+        let (tab, review, comment) = try await tabWithAComment()
+        defer { tab.stopWatcher() }
+        try stand.holdTheAgent()
+        let agents = try answering()
+        start(review, agents)
+        try await stand.waitFor("the agent") { stand.agentStarted }
+        tab.reviewTab.draft(for: comment).text = "Why?"
+
+        await tab.postReply(comment, agents: agents)
+
+        XCTAssertEqual(runner.queued.count, 1)
+        XCTAssertEqual(tab.reviewTab.draft(for: comment).text, "")
+        try stand.letTheAgentAnswer()
+        await drain(review)
+        XCTAssertEqual(try messages(review).map(\.text), ["Why?", "Because."])
+        XCTAssertEqual(runner.queued, [])
+    }
+
+    func testAReplyQueuedBehindARunThatIsCancelledStaysUnanswered() async throws {
         let (tab, review, comment) = try await tabWithAComment()
         defer { tab.stopWatcher() }
         try stand.holdTheAgent()
@@ -581,9 +756,12 @@ final class ReviewRunnerTests: XCTestCase {
         await tab.postReply(comment, agents: agents)
 
         XCTAssertNil(runner.active[key(review)]?.reply)
-        XCTAssertEqual(try messages(review).map(\.text), ["Why?"])
+        XCTAssertEqual(runner.queued.count, 1)
         runner.cancel(key(review))
-        await runner.wait(for: key(review))
+        await drain(review)
+
+        XCTAssertEqual(runner.queued, [])
+        XCTAssertEqual(try messages(review).map(\.text), ["Why?"])
     }
 }
 

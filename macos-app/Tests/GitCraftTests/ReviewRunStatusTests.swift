@@ -111,6 +111,16 @@ final class ReviewRunStatusTests: XCTestCase {
             .problem("The agent changed files, so nothing it found was kept. HEAD moved. a.txt was changed."))
     }
 
+    /// A reply starts straight after a review run, before its record is read again.
+    func testAReviewRunThatEndedHereIsNotElsewhere() {
+        let mine = run(.running)
+
+        XCTAssertEqual(
+            ReviewRunStatus.of(runs: [mine], active: nil, outcome: nil, outcomeRun: nil, ownRuns: [mine.id]),
+            .reviewed)
+        XCTAssertEqual(status([mine]), .runningElsewhere)
+    }
+
     func testAReplyHereIsNotShownAsAReviewRun() {
         let replying = ReviewRunner.Active(
             stage: .running, startedAt: Date(), activity: [],
@@ -127,7 +137,7 @@ final class ReviewRunStatusTests: XCTestCase {
         // One that ran here, whose record is not read again yet or could not be ended.
         XCTAssertEqual(
             ReviewRunStatus.of(
-                runs: [run(.succeeded), theirs], active: nil, outcome: nil, replyRuns: [theirs.id]),
+                runs: [run(.succeeded), theirs], active: nil, outcome: nil, ownRuns: [theirs.id]),
             .reviewed)
     }
 }
