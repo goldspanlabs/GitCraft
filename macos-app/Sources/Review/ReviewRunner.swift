@@ -43,7 +43,21 @@ final class ReviewRunner: ObservableObject {
         case tampered([String])
     }
 
+    typealias Finisher = @Sendable (
+        _ session: RepoSession, _ reviewID: String, _ runID: String, _ snapshot: RunSnapshot
+    ) throws -> ReviewRunResult
+
     private static let activityLines = 20
+    /// How often saving what a run found is tried. The core keeps the run for another try.
+    private static let saveAttempts = 3
+
+    private let retryDelay: Duration
+    private let finisher: Finisher
+
+    init(retryDelay: Duration = .seconds(1), finish: Finisher? = nil) {
+        self.retryDelay = retryDelay
+        finisher = finish ?? { try $0.finishReviewRun(reviewId: $1, runId: $2, snapshot: $3) }
+    }
 
     @Published private(set) var active: [Key: Active] = [:]
     /// How the latest run of each review that ended here went.
@@ -176,18 +190,48 @@ final class ReviewRunner: ObservableObject {
                 return
             }
             active[key]?.stage = .saving
+            try await save(key, session: session, runID: prepared.runId, snapshot: snapshot)
+        } catch {
+            outcomes[key] = .failed(error.displayMessage)
+        }
+    }
+
+    /// Saves what the run found. What the agent found cost something, so a save that fails is
+    /// tried again before the run is given up.
+    private func save(_ key: Key, session: RepoSession, runID: String, snapshot: RunSnapshot) async throws {
+        let reviewID = key.reviewID
+        let finisher = self.finisher
+        var attempt = 1
+        while true {
             do {
                 let result = try await Task.detached {
-                    try session.finishReviewRun(reviewId: reviewID, runId: prepared.runId, snapshot: snapshot)
+                    try finisher(session, reviewID, runID, snapshot)
                 }.value
                 runs[key]?.preparedID = nil
                 outcomes[key] = Self.outcome(of: result)
+                return
             } catch {
+                // Shutting down may have discarded it meanwhile.
+                guard runs[key]?.preparedID != nil else { return }
+                if attempt < Self.saveAttempts {
+                    attempt += 1
+                    // In a task of its own: a cancelled task's sleep would end at once.
+                    let delay = retryDelay
+                    await Task.detached { try? await Task.sleep(for: delay) }.value
+                    continue
+                }
                 await discard(key, session: session)
+                // The findings may have been saved before the failure, and then they stand.
+                let saved = await Task.detached {
+                    (try? session.readReview(reviewId: reviewID))?.runs
+                        .contains { $0.id == runID && $0.state == .succeeded } == true
+                }.value
+                if saved {
+                    outcomes[key] = .saved
+                    return
+                }
                 throw error
             }
-        } catch {
-            outcomes[key] = .failed(error.displayMessage)
         }
     }
 

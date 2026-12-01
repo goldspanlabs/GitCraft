@@ -30,6 +30,15 @@ extension RepoTab {
         await reviewTab.show(id)
     }
 
+    /// The worktrees a person can see and act on: not the copies GitCraft makes for a review's
+    /// agent, which are removed when its run ends, or through the Review tab if left behind.
+    nonisolated static func withoutReviewCopies(
+        _ worktrees: [WorktreeInfo], commonDir: String
+    ) -> [WorktreeInfo] {
+        let copies = canonicalPath(for: commonDir) + "/gitcraft/worktrees/"
+        return worktrees.filter { !canonicalPath(for: $0.path).hasPrefix(copies) }
+    }
+
     /// Whether the bottom pane can be collapsed or maximized: where it has a tab bar to restore
     /// it from, which is a selected commit's, or any view once there is a review.
     var canResizeBottomPanel: Bool {

@@ -75,28 +75,9 @@ struct DiffTableView: NSViewRepresentable {
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let table = scrollView.documentView as? NSTableView else { return }
-        let changed: Bool
-        if let revision {
-            changed = context.coordinator.lastRevision != revision
-        } else {
-            // Fallback when no revision token is supplied (e.g. direct unit-test construction).
-            changed = context.coordinator.rows != rows
-        }
-
-        let coordinator = context.coordinator
-        coordinator.cardView = cardView
-        if changed {
-            coordinator.lastRevision = revision
-            coordinator.rows = rows
-            coordinator.setCards(cards)
-        }
-        coordinator.updateColumnWidth(scrollView: scrollView, table: table)
-
-        if changed {
-            table.reloadData()
-        } else if coordinator.cards != cards {
-            coordinator.updateCards(cards, scrollView: scrollView, table: table)
-        }
+        context.coordinator.cardView = cardView
+        context.coordinator.show(
+            rows: rows, revision: revision, cards: cards, scrollView: scrollView, table: table)
     }
 
     final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
@@ -127,6 +108,28 @@ struct DiffTableView: NSViewRepresentable {
         func setCards(_ cards: [DiffCard]) {
             self.cards = cards
             items = cards.isEmpty ? [] : DiffTableView.items(rows: rows.count, cards: cards)
+        }
+
+        /// Brings the table up to date with what is to be shown.
+        func show(
+            rows next: [DiffRow], revision: UUID?, cards nextCards: [DiffCard],
+            scrollView: NSScrollView, table: NSTableView
+        ) {
+            // Fallback when no revision token is supplied (e.g. direct unit-test construction).
+            let changed = revision.map { lastRevision != $0 } ?? (rows != next)
+            if changed {
+                lastRevision = revision
+                rows = next
+                setCards(nextCards)
+                // Before anything is asked of particular rows: the table may not have them yet.
+                table.reloadData()
+                updateColumnWidth(scrollView: scrollView, table: table)
+            } else {
+                updateColumnWidth(scrollView: scrollView, table: table)
+                if cards != nextCards {
+                    updateCards(nextCards, scrollView: scrollView, table: table)
+                }
+            }
         }
 
         /// Redraws what changed among the cards, leaving the diff where it is scrolled.

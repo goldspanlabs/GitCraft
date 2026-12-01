@@ -208,6 +208,50 @@ final class ReviewRunnerTests: XCTestCase {
         await runner.wait(for: key(review))
     }
 
+    private final class Saves: @unchecked Sendable {
+        private let lock = NSLock()
+        private var made = 0
+        func next() -> Int { lock.withLock { made += 1; return made } }
+        var count: Int { lock.withLock { made } }
+    }
+
+    private func runner(failingSaves failures: Int, _ saves: Saves) -> ReviewRunner {
+        ReviewRunner(retryDelay: .milliseconds(10)) { session, reviewID, runID, snapshot in
+            if saves.next() <= failures {
+                throw GitCraftError.Message(msg: "The disk is full.")
+            }
+            return try session.finishReviewRun(reviewId: reviewID, runId: runID, snapshot: snapshot)
+        }
+    }
+
+    func testASaveThatFailsOnceIsTriedAgain() async throws {
+        let saves = Saves()
+        runner = runner(failingSaves: 1, saves)
+        let review = try stand.createReview(in: session)
+        try stand.letTheAgentAnswer()
+
+        start(review, try stand.agents())
+        await runner.wait(for: key(review))
+
+        XCTAssertEqual(saves.count, 2)
+        XCTAssertEqual(runner.outcomes[key(review)], .saved)
+        XCTAssertEqual(try runs(review).map(\.state), [.succeeded])
+    }
+
+    func testASaveThatKeepsFailingGivesUpAndSaysWhy() async throws {
+        let saves = Saves()
+        runner = runner(failingSaves: 100, saves)
+        let review = try stand.createReview(in: session)
+        try stand.letTheAgentAnswer()
+
+        start(review, try stand.agents())
+        await runner.wait(for: key(review))
+
+        XCTAssertEqual(saves.count, 3)
+        XCTAssertEqual(runner.outcomes[key(review)], .failed("The disk is full."))
+        XCTAssertEqual(stand.worktrees(), [])
+    }
+
     func testAnEndedRunIsAnnounced() async throws {
         let review = try stand.createReview(in: session)
         var ended: [ReviewRunner.Key] = []

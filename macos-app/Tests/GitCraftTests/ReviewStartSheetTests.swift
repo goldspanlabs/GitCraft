@@ -130,6 +130,33 @@ final class ReviewStartSheetTests: XCTestCase {
         }
     }
 
+    /// The agent's copy of the code is GitCraft's own: nothing may switch to it, unlock it,
+    /// or remove it from under the agent.
+    func testAReviewsCopyIsNotListedAmongTheWorktrees() async throws {
+        let stand = try ReviewAgentStandIn()
+        defer { stand.remove() }
+        let runner = ReviewRunner()
+        defer { runner.shutdown() }
+        let tab = try RepoTab(url: stand.repo, reviewRunner: runner)
+        defer { tab.stopWatcher() }
+        let review = try stand.createReview(in: tab.session)
+        tab.startReviewRun(review.id, agents: try stand.agents())
+        try await stand.waitFor("the agent") { stand.agentStarted }
+        XCTAssertEqual(try tab.session.listWorktreeEntries().count, 2)
+
+        let opened = try RepoTab(url: stand.repo, reviewRunner: runner)
+        defer { opened.stopWatcher() }
+        tab.refreshWorktrees()
+        // The sweep fills in what the first listing leaves out, so its end can be seen.
+        try await stand.waitFor("the worktrees") { tab.worktrees.count == 1 }
+        try await Task.sleep(nanoseconds: 500_000_000)
+
+        XCTAssertEqual(tab.worktrees.map(\.isMain), [true])
+        XCTAssertEqual(opened.worktrees.map(\.isMain), [true])
+        try stand.letTheAgentAnswer()
+        await runner.wait(for: ReviewRunner.Key(repository: tab.commonDir, reviewID: review.id))
+    }
+
     func testClosingATabCancelsOnlyItsRuns() async throws {
         let stand = try ReviewAgentStandIn()
         defer { stand.remove() }

@@ -79,6 +79,27 @@ final class DiffCardRowTests: XCTestCase {
         XCTAssertEqual((0..<5).map { table.rect(ofRow: $0).height }, Array(repeating: 20, count: 5))
     }
 
+    /// The diff and the visible width can change in one update, before the table has the new
+    /// rows. Nothing may then be asked of rows it does not have yet.
+    func testNewRowsAndCardsArriveTogetherWithANewWidth() {
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 500, height: 200))
+        let table = NSTableView()
+        table.addTableColumn(NSTableColumn(identifier: NSUserInterfaceItemIdentifier("diff")))
+        let coordinator = DiffTableView.Coordinator(rows: rows(1))
+        table.dataSource = coordinator
+        table.delegate = coordinator
+        scroll.documentView = table
+        table.reloadData()
+        coordinator.cardView = { id in AnyView(Text(id).frame(height: 40)) }
+
+        coordinator.show(
+            rows: rows(30), revision: UUID(), cards: [DiffCard(id: "c", afterRow: 20, revision: 1)],
+            scrollView: scroll, table: table)
+
+        XCTAssertEqual(table.numberOfRows, 31)
+        XCTAssertEqual(table.rect(ofRow: 21).height, 40, accuracy: 1)
+    }
+
     func testACardTakesTheHeightOfItsViewAndFollowsItsRevision() {
         let lines = rows(3)
         let (host, _, table) = show(diff(lines, [DiffCard(id: "c", afterRow: 0, revision: 1)]))
