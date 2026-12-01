@@ -173,6 +173,21 @@ final class BottomPaneTests: XCTestCase {
         XCTAssertTrue(tab.reviewTab.isSelected)
     }
 
+    /// The sidebar's lists come after the branches, and one of them failing says nothing
+    /// about the reviews.
+    func testReviewsAreReadEvenWhenASidebarListFails() async throws {
+        // A stash whose object is missing, which Git cannot list.
+        try Data((String(repeating: "1", count: 40) + "\n").utf8).write(
+            to: repo.appendingPathComponent(".git/refs/stash"))
+        let reopened = try RepoTab(url: repo)
+        defer { reopened.stopWatcher() }
+
+        reopened.refresh()
+
+        try await waitFor("the failure") { reopened.errorMessage != nil }
+        try await waitFor("the review") { reopened.hasReviews }
+    }
+
     func testSwitchingCheckoutKeepsTheReviews() async throws {
         let linked = root.appendingPathComponent("linked", isDirectory: true)
         try git(["worktree", "add", "-q", "--detach", linked.path], in: repo)

@@ -871,18 +871,22 @@ final class RepoTab: ObservableObject, Identifiable {
                     loadWorkingDiffSelection()
                 }
 
-                let (branchList, tagList, stashList, remoteList) = try await (
-                    branchesTask,
+                let branchList = try await branchesTask
+                guard self.session === session else { return }
+                branches = branchList
+                refreshCompareBranches(branchList)
+                // As soon as the branches are known: the other lists say nothing about
+                // reviews, and one of them failing must not stop this.
+                let tips = Dictionary(
+                    branchList.map { ($0.fullRef, $0.targetOidHex) }, uniquingKeysWith: { first, _ in first })
+                Task { await reviewTab.reload(branchTips: tips) }
+
+                let (tagList, stashList, remoteList) = try await (
                     tagsTask,
                     stashesTask,
                     remotesTask
                 )
                 guard self.session === session else { return }
-                branches = branchList
-                refreshCompareBranches(branchList)
-                let tips = Dictionary(
-                    branchList.map { ($0.fullRef, $0.targetOidHex) }, uniquingKeysWith: { first, _ in first })
-                Task { await reviewTab.reload(branchTips: tips) }
                 // The core already returns tags newest-created first.
                 tags = tagList
                 stashes = stashList
@@ -892,6 +896,8 @@ final class RepoTab: ObservableObject, Identifiable {
                 guard self.session === session else { return }
                 // A failure after the history arrived leaves it showing as loaded.
                 if historyState == .loading { historyState = .failed }
+                // Whatever failed, the saved reviews can still be read.
+                Task { await reviewTab.reload() }
                 showError(error)
             }
         }

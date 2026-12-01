@@ -15,9 +15,8 @@ struct ReviewCardModel: Hashable, Identifiable {
     /// Why it is not under its line.
     let note: String?
 
-    var startsCollapsed: Bool {
-        resolvedBy != nil || severity == .low || severity == .info
-    }
+    /// As on GitHub: only a resolved comment is put away.
+    var startsCollapsed: Bool { resolvedBy != nil }
 }
 
 /// What one review of the branch said.

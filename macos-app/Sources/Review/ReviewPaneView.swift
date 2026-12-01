@@ -39,7 +39,8 @@ struct ReviewPaneView: View {
         let active = runner.active[key]
         guard view != nil || active != nil else { return nil }
         return ReviewRunStatus.of(
-            runs: view?.detail.runs ?? [], active: active, outcome: runner.outcomes[key])
+            runs: view?.detail.runs ?? [], active: active, outcome: runner.outcomes[key],
+            outcomeRun: runner.outcomeRuns[key])
     }
 
     /// The agent the shown review was set up with.

@@ -115,13 +115,12 @@ final class ReviewTabModel: ObservableObject {
         let listed = await Task.detached { try? session.listReviews() }.value
         // A list that cannot be read says nothing about which reviews there are.
         guard let listed else { return }
-        if listed != summaries { summaries = listed }
         // One that cannot be listed is looked for again at the next reload.
-        if let left = await Task.detached(operation: { try? session.abandonedReviewWorktrees() }).value,
-           left != leftovers
-        {
-            leftovers = left
-        }
+        let left = await Task.detached(operation: { try? session.abandonedReviewWorktrees() }).value
+        // Nothing is awaited from here until the shown review is chosen, so the list is never
+        // seen without it.
+        if listed != summaries { summaries = listed }
+        if let left, left != leftovers { leftovers = left }
         guard !listed.isEmpty else {
             generation += 1
             readFrom = nil

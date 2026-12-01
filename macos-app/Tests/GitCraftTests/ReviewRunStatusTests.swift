@@ -15,9 +15,10 @@ final class ReviewRunStatusTests: XCTestCase {
     private let active = ReviewRunner.Active(stage: .running, startedAt: Date(), activity: [])
 
     private func status(
-        _ runs: [ReviewRun], active: ReviewRunner.Active? = nil, outcome: ReviewRunner.Outcome? = nil
+        _ runs: [ReviewRun], active: ReviewRunner.Active? = nil, outcome: ReviewRunner.Outcome? = nil,
+        about: ReviewRun? = nil
     ) -> ReviewRunStatus {
-        ReviewRunStatus.of(runs: runs, active: active, outcome: outcome)
+        ReviewRunStatus.of(runs: runs, active: active, outcome: outcome, outcomeRun: about?.id)
     }
 
     func testAReviewThatNeverRan() {
@@ -39,7 +40,8 @@ final class ReviewRunStatusTests: XCTestCase {
 
     /// The record is read again a moment after the run ends here.
     func testARunJustSavedHereIsNotElsewhere() {
-        XCTAssertEqual(status([run(.running)], outcome: .saved), .reviewed)
+        let mine = run(.running)
+        XCTAssertEqual(status([mine], outcome: .saved, about: mine), .reviewed)
     }
 
     func testTheLatestReviewRunDecides() {
@@ -71,7 +73,8 @@ final class ReviewRunStatusTests: XCTestCase {
         XCTAssertEqual(status([], outcome: .cancelled), .cancelled(reviewed: false))
         XCTAssertEqual(status([run(.succeeded)], outcome: .cancelled), .cancelled(reviewed: true))
         // The record is read again a moment after the run ends here.
-        XCTAssertEqual(status([run(.running)], outcome: .cancelled), .cancelled(reviewed: false))
+        let mine = run(.running)
+        XCTAssertEqual(status([mine], outcome: .cancelled, about: mine), .cancelled(reviewed: false))
     }
 
     func testCancelCannotBePressedOnceItIsUnderWayOrTooLate() {
@@ -86,6 +89,17 @@ final class ReviewRunStatusTests: XCTestCase {
         XCTAssertFalse(running(.cancelling).canPress)
         // The agent has answered, and what it found is being saved.
         XCTAssertFalse(running(.saving).canPress)
+    }
+
+    /// How a run ended here says nothing about one another GitCraft has started since.
+    func testALaterRunElsewhereIsNotHiddenByAnEarlierOneHere() {
+        let mine = run(.succeeded)
+        let theirs = run(.running)
+        for outcome in [ReviewRunner.Outcome.saved, .cancelled, .failed("Broken."), .tampered([])] {
+            XCTAssertEqual(
+                status([mine, theirs], outcome: outcome, about: mine), .runningElsewhere, "\(outcome)")
+        }
+        XCTAssertEqual(status([theirs], outcome: .failed("It already has a run.")), .runningElsewhere)
     }
 
     func testWhatWentWrongHereIsShownEvenWithoutARecord() {

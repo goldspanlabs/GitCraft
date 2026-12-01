@@ -76,6 +76,8 @@ final class ReviewRunner: ObservableObject {
     @Published private(set) var active: [Key: Active] = [:]
     /// How the latest run of each review that ended here went.
     @Published private(set) var outcomes: [Key: Outcome] = [:]
+    /// The core's id of the run each outcome is about, if that run was recorded.
+    @Published private(set) var outcomeRuns: [Key: String] = [:]
     /// Sent when a run is over, however it ended.
     let ended = PassthroughSubject<Key, Never>()
 
@@ -96,6 +98,7 @@ final class ReviewRunner: ObservableObject {
         let key = Key(repository: session.commonDir(), reviewID: reviewID)
         guard runs[key] == nil else { return }
         outcomes[key] = nil
+        outcomeRuns[key] = stranded[key]?.runID
         active[key] = Active(stage: .preparing, startedAt: Date(), activity: [])
         runs[key] = Run(session: session, agents: agents)
         runs[key]?.task = Task { [weak self] in
@@ -181,6 +184,7 @@ final class ReviewRunner: ObservableObject {
                 try session.prepareReviewRun(reviewId: reviewID, options: options)
             }.value
             runs[key]?.preparedID = prepared.runId
+            outcomeRuns[key] = prepared.runId
             // Cancel may have been pressed while the copy of the code was being made.
             if Task.isCancelled {
                 await discard(key, session: session)

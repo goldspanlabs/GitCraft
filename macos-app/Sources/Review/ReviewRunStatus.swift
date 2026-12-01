@@ -12,10 +12,18 @@ enum ReviewRunStatus: Equatable {
 
     private static let tampered = "The agent changed files, so nothing it found was kept."
 
+    /// `outcomeRun` is the run `outcome` is about, if one was recorded.
     static func of(
-        runs: [ReviewRun], active: ReviewRunner.Active?, outcome: ReviewRunner.Outcome?
+        runs: [ReviewRun], active: ReviewRunner.Active?, outcome: ReviewRunner.Outcome?,
+        outcomeRun: String? = nil
     ) -> ReviewRunStatus {
         if let active { return .running(active) }
+        let latest = runs.last { $0.kind == .review }
+        // A run under way that is not the one that ended here belongs to another GitCraft,
+        // and is newer than anything that happened here.
+        if let latest, latest.state == .queued || latest.state == .running, latest.id != outcomeRun {
+            return .runningElsewhere
+        }
         let cancelled = ReviewRunStatus.cancelled(
             reviewed: runs.contains { $0.kind == .review && $0.state == .succeeded })
         // A start that failed leaves no record, so what happened here comes first.
@@ -25,7 +33,7 @@ enum ReviewRunStatus: Equatable {
         case .cancelled: return cancelled
         case .saved, nil: break
         }
-        guard let latest = runs.last(where: { $0.kind == .review }) else { return .neverRun }
+        guard let latest else { return .neverRun }
         switch latest.state {
         case .queued, .running:
             // One saved here is only waiting for its record to be read again.

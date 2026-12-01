@@ -158,13 +158,20 @@ final class ReviewResultsTests: XCTestCase {
         XCTAssertTrue(card.startsCollapsed)
     }
 
-    func testLowSeverityStartsCollapsed() {
+    /// As on GitHub: only a resolved comment is put away.
+    func testEveryUnresolvedCommentStartsOpenWhateverItsSeverity() {
         let view = view(
-            [comment("low", severity: .low), comment("info", severity: .info)],
-            [placed("low", row: 3), placed("info", row: 4)])
+            [
+                comment("low", severity: .low), comment("info", severity: .info),
+                comment("done", severity: .high, status: .resolved, resolvedBy: .agent),
+            ],
+            [placed("low", row: 3), placed("info", row: 4), placed("done", row: 4)])
 
-        XCTAssertEqual(
-            ReviewResults.cards(in: view, path: "a.txt").map(\.card.startsCollapsed), [true, true])
+        let collapsed = Dictionary(
+            uniqueKeysWithValues: ReviewResults.cards(in: view, path: "a.txt")
+                .map { ($0.card.id, $0.card.startsCollapsed) })
+
+        XCTAssertEqual(collapsed, ["low": false, "info": false, "done": true])
     }
 
     func testSummariesAreNewestFirstAndCountWhatChanged() {
@@ -196,22 +203,22 @@ final class ReviewResultsTests: XCTestCase {
 }
 
 final class ReviewCardStateTests: XCTestCase {
-    private func card(_ id: String, severity: ReviewSeverity = .high, title: String = "t") -> ReviewCardModel {
+    private func card(_ id: String, resolved: Bool = false, title: String = "t") -> ReviewCardModel {
         ReviewCardModel(
-            id: id, place: "line 1", severity: severity, title: title, body: "b", suggestion: nil,
-            isNew: false, resolvedBy: nil, resolvedReason: nil, note: nil)
+            id: id, place: "line 1", severity: .high, title: title, body: "b", suggestion: nil,
+            isNew: false, resolvedBy: resolved ? .agent : nil, resolvedReason: nil, note: nil)
     }
 
     func testACardStartsAsItsKindSaysAndStaysAsThePersonLeftIt() {
         var state = ReviewCardState()
         XCTAssertTrue(state.isOpen(card("high")))
-        XCTAssertFalse(state.isOpen(card("low", severity: .low)))
+        XCTAssertFalse(state.isOpen(card("done", resolved: true)))
 
         state.toggle(card("high"))
-        state.toggle(card("low", severity: .low))
+        state.toggle(card("done", resolved: true))
 
         XCTAssertFalse(state.isOpen(card("high", title: "read again")))
-        XCTAssertTrue(state.isOpen(card("low", severity: .low)))
+        XCTAssertTrue(state.isOpen(card("done", resolved: true)))
     }
 
     func testChoosingAFileGoesToItsFirstUnresolvedComment() {

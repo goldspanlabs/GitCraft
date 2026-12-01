@@ -220,6 +220,22 @@ final class ReviewTabModelTests: XCTestCase {
         XCTAssertEqual(model.selectedPath, "z.txt")
     }
 
+    func testTheListIsNeverSeenWithoutAShownReview() async throws {
+        try create(topic)
+        let model = tabModel()
+        var shownWhenListed: [Bool] = []
+        // A published list says so as it changes. What shows is looked at in the next step.
+        let watching = model.$summaries.dropFirst().sink { _ in
+            DispatchQueue.main.async { shownWhenListed.append(model.shownID != nil) }
+        }
+        defer { watching.cancel() }
+
+        await model.reload()
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        XCTAssertEqual(shownWhenListed, [true])
+    }
+
     func testNoReviewsMeansNoTab() async {
         let model = tabModel()
         model.isSelected = true

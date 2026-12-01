@@ -40,6 +40,7 @@ final class ReviewRunnerTests: XCTestCase {
         XCTAssertNil(runner.active[key(review)])
         let detail = try session.readReview(reviewId: review.id)
         XCTAssertEqual(detail.runs.map(\.state), [.succeeded])
+        XCTAssertEqual(runner.outcomeRuns[key(review)], detail.runs.first?.id)
         XCTAssertEqual(detail.runs.first?.summary, "One point.")
         XCTAssertEqual(detail.comments.map(\.title), ["Check this"])
         XCTAssertEqual(stand.worktrees(), [])
