@@ -415,7 +415,14 @@ impl RepoSession {
             let _ = self.remove_review_worktree(pending.tree);
             return Ok(result_of(run));
         }
-        match self.save_run(&store, &detail, run, &pending, snapshot) {
+        // An earlier attempt may have saved what the run found and failed before its record.
+        // That stands, whatever this attempt would have made of the run.
+        let outcome = match store.complete_saved_run(review_id, run_id) {
+            Ok(Some(saved)) => Ok(result_of(saved)),
+            Ok(None) => self.save_run(&store, &detail, run, &pending, snapshot),
+            Err(err) => Err(err),
+        };
+        match outcome {
             Ok(result) => {
                 // The result is saved. A worktree that cannot be removed now is listed as
                 // left over.

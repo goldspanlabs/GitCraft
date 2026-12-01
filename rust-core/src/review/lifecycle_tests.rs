@@ -980,3 +980,40 @@ fn a_review_that_cannot_be_opened_does_not_expose_a_live_worktree() {
     .unwrap();
     assert!(session.abandoned_review_worktrees().is_err());
 }
+
+#[test]
+fn retrying_a_finish_never_overwrites_a_saved_reply() {
+    let (repo, session, review, comment, message) = with_question();
+    let run = session
+        .prepare_follow_up_run(&review.id, &message, options())
+        .unwrap();
+    // A first attempt saved the reply and failed before the run's record.
+    let path = repo
+        .path()
+        .join(".git/gitcraft/reviews")
+        .join(&review.id)
+        .join("runs.json");
+    let before = fs::read(&path).unwrap();
+    let store = session.review_store();
+    let mut record = read(&session, &review).runs[1].clone();
+    record.state = RunOutcome::Succeeded;
+    let asked = read(&session, &review).comments[0].clone();
+    store
+        .apply_follow_up(
+            &review.id,
+            record,
+            parse_follow_up_result(&reply(&comment), &asked),
+            &message,
+        )
+        .unwrap();
+    fs::write(&path, before).unwrap();
+    // The retry would otherwise end the run another way.
+    fs::write(work_dir(&run).join("new.txt"), "x").unwrap();
+    let result = finish(&session, &review, &run, done(RunState::Cancelled, ""));
+    assert!(
+        matches!(result, ReviewRunResult::Saved { .. }),
+        "{result:?}"
+    );
+    assert_eq!(read(&session, &review).runs[1].state, RunOutcome::Succeeded);
+    assert!(!work_dir(&run).exists());
+}

@@ -1026,6 +1026,30 @@ impl ReviewStore {
         })
     }
 
+    /// Records an active run from the result or reply already saved for it, if there is one,
+    /// and returns it. Nothing changes when there is none.
+    pub fn complete_saved_run(
+        &self,
+        id: &str,
+        run_id: &str,
+    ) -> Result<Option<ReviewRun>, GitCraftError> {
+        self.mutate(id, |store, dir, _| {
+            let mut runs: Vec<ReviewRun> = store.read_list(dir, "runs.json")?;
+            let Some(run) = runs
+                .iter_mut()
+                .find(|r| r.id == run_id && r.state.is_active())
+            else {
+                return Ok(None);
+            };
+            let Some(saved) = store.saved_outcome(dir, run)? else {
+                return Ok(None);
+            };
+            *run = saved.clone();
+            store.write_list(dir, "runs.json", runs)?;
+            Ok(Some(saved))
+        })
+    }
+
     /// What an active run came to, if that was saved before its record could be. A file that
     /// cannot be read is an error: it must not be taken to hold nothing, or a run that
     /// succeeded would be ended for good as one that did not. For callers inside `mutate`.
