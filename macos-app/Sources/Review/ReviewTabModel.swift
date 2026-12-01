@@ -21,6 +21,11 @@ final class ReviewTabModel: ObservableObject {
 
     typealias Exporter = @Sendable (_ session: RepoSession, _ reviewID: String) throws -> String
 
+    /// Saves the person's decision on a review.
+    typealias Finisher = @Sendable (
+        _ session: RepoSession, _ reviewID: String, _ decision: ReviewDecision, _ summary: String
+    ) throws -> Void
+
     /// Saves a reply and returns its id.
     typealias Poster = @Sendable (
         _ session: RepoSession, _ reviewID: String, _ commentID: String, _ text: String
@@ -43,6 +48,12 @@ final class ReviewTabModel: ObservableObject {
     @Published private(set) var leftoversAsked: [ReviewLeftoverWorktree]?
     /// The comments whose resolution is being saved.
     @Published private(set) var changing: Set<String> = []
+    /// A decision is being saved.
+    @Published private(set) var isFinishing = false
+    /// Why the last decision could not be saved, for the sheet that asked.
+    @Published private(set) var finishFailure: String?
+    /// What was last copied, for the review in `copiedID`.
+    @Published private(set) var copiedKind: ReviewCopyKind?
     /// The proposals being decided.
     @Published private(set) var deciding: Set<String> = []
     /// The comments whose reply is being saved.
@@ -64,6 +75,9 @@ final class ReviewTabModel: ObservableObject {
     /// The writes under way, by comment, which a copy waits for.
     private var saves: [String: Task<Void, Error>] = [:]
     private let poster: Poster
+    private let finisher: Finisher
+    private let markdownExporter: Exporter
+    private var finishing: Task<Void, Error>?
     private var posts: [String: Task<String, Error>] = [:]
     /// What is typed under each comment, kept for as long as the tab is.
     private var drafts: [String: ReviewDraft] = [:]
@@ -92,6 +106,7 @@ final class ReviewTabModel: ObservableObject {
     init(
         session: RepoSession, defaults: UserDefaults = .standard, loader: Loader? = nil,
         saver: Saver? = nil, exporter: Exporter? = nil, poster: Poster? = nil,
+        finisher: Finisher? = nil, markdownExporter: Exporter? = nil,
         copy: @escaping @MainActor (String) -> Void = { Clipboard.copy($0) },
         copiedFor: Duration = .seconds(2)
     ) {
@@ -104,6 +119,12 @@ final class ReviewTabModel: ObservableObject {
         self.exporter = exporter ?? { try $0.exportReviewPrompt(reviewId: $1, commentIds: nil) }
         self.poster = poster ?? {
             try $0.addReviewMessage(reviewId: $1, commentId: $2, text: $3).id
+        }
+        self.finisher = finisher ?? {
+            _ = try $0.finishReview(reviewId: $1, decision: $2, summary: $3)
+        }
+        self.markdownExporter = markdownExporter ?? {
+            try $0.exportReviewMarkdown(reviewId: $1, commentIds: nil)
         }
         self.copy = copy
         self.copiedFor = copiedFor
@@ -358,12 +379,50 @@ final class ReviewTabModel: ObservableObject {
         return messageID
     }
 
+    func clearFinishFailure() {
+        finishFailure = nil
+    }
+
+    /// Saves a decision and summary for a review, the shown one unless the sheet that asked was
+    /// opened on another. True once that is saved.
+    @discardableResult
+    func finish(_ decision: ReviewDecision, summary: String, reviewID: String? = nil) async -> Bool {
+        guard let reviewID = reviewID ?? shownID, !isFinishing else { return false }
+        isFinishing = true
+        defer { isFinishing = false }
+        finishFailure = nil
+        let session = self.session
+        let finisher = self.finisher
+        let write = Task.detached { try finisher(session, reviewID, decision, summary) }
+        finishing = write
+        defer { finishing = nil }
+        var saved = true
+        do {
+            try await write.value
+        } catch {
+            saved = false
+            finishFailure = error.displayMessage
+        }
+        await reload(force: true)
+        return saved
+    }
+
     /// Puts the shown review's unresolved comments on the clipboard, as a prompt for a coding
     /// agent.
     func copyPrompt() async {
+        await copyExport(.prompt, using: exporter)
+    }
+
+    /// The same, as Markdown, with the decision and summary if the review is finished.
+    func copyMarkdown() async {
+        await copyExport(.markdown, using: markdownExporter)
+    }
+
+    private func copyExport(_ kind: ReviewCopyKind, using exporter: @escaping Exporter) async {
         guard let reviewID = shownID else { return }
         failure = nil
         copiedID = nil
+        copiedKind = nil
         // Numbered before anything is awaited: the latest press wins.
         copies += 1
         let this = copies
@@ -371,8 +430,9 @@ final class ReviewTabModel: ObservableObject {
         for save in Array(saves.values) { _ = await save.result }
         // Nor may a reply just sent be left behind.
         for post in Array(posts.values) { _ = await post.result }
+        // Nor a decision just made.
+        if let finishing { _ = await finishing.result }
         let session = self.session
-        let exporter = self.exporter
         do {
             let prompt = try await Task.detached { try exporter(session, reviewID) }.value
             guard copies == this else { return }
@@ -382,10 +442,14 @@ final class ReviewTabModel: ObservableObject {
             return
         }
         copiedID = reviewID
+        copiedKind = kind
         let wait = copiedFor
         Task {
             try? await Task.sleep(for: wait)
-            if copies == this { copiedID = nil }
+            if copies == this {
+                copiedID = nil
+                copiedKind = nil
+            }
         }
     }
 

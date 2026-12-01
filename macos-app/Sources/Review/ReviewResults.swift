@@ -42,6 +42,15 @@ struct ReviewProposalModel: Hashable, Identifiable {
     let severity: ReviewSeverity?
 }
 
+/// Which export a copy was.
+enum ReviewCopyKind { case prompt, markdown }
+
+/// What the person decided about the review, and said.
+struct ReviewDecisionModel: Equatable {
+    let decision: ReviewDecision
+    let summary: String
+}
+
 /// What one review of the branch said.
 struct ReviewSummaryModel: Equatable, Identifiable {
     /// The run's id.
@@ -57,6 +66,20 @@ enum ReviewResults {
     static let outsidePath = "\u{0}outside"
 
     static let nothingFound = "No findings. The reviewer found nothing to raise."
+
+    /// The person's decision on the latest successful review. A newer review makes an earlier
+    /// decision stop counting.
+    static func currentDecision(_ detail: ReviewDetail) -> ReviewDecisionModel? {
+        guard let latest = reviews(detail).last,
+              let last = detail.review.finished.last, last.runId == latest.id
+        else { return nil }
+        return ReviewDecisionModel(decision: last.decision, summary: last.summary)
+    }
+
+    /// Whether the review has something to finish: a successful review run.
+    static func canFinish(_ detail: ReviewDetail) -> Bool {
+        !reviews(detail).isEmpty
+    }
 
     /// What each successful review said, newest first.
     static func summaries(_ detail: ReviewDetail) -> [ReviewSummaryModel] {

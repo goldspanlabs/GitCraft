@@ -19,6 +19,16 @@ enum ReviewText {
         }
     }
 
+    /// What was decided, with the summary after it.
+    static func decisionLine(_ decided: ReviewDecisionModel) -> String {
+        let said = decided.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch decided.decision {
+        case .approve: return said.isEmpty ? "You approved this review" : "You approved this review: \(said)"
+        case .requestChanges: return said.isEmpty ? "You requested changes" : "You requested changes: \(said)"
+        case .comment: return said.isEmpty ? "You commented" : "You commented: \(said)"
+        }
+    }
+
     static func branchNote(_ state: ReviewBranchState) -> String? {
         switch state {
         case .current: return nil

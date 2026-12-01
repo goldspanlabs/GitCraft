@@ -57,6 +57,12 @@ Everything the agent pull requests and specs left open, kept in one place so it 
 | U30 | The person resolving a comment and then accepting its withdrawal changes it to *Resolved by reviewer*. A pending proposal has no sign on a collapsed card. | P9b | no |
 | U31 | *Sent when the reviewer is free.* shows under every open card while a run goes, with nothing typed. | P9b | no |
 | U32 | A review run that could not be ended makes each queued reply fail in turn with the raw error, about a different run. | P9b | no |
+| U33 | The header holds up to five buttons in a narrow window. | P9c | no |
+| U34 | Finishing a review adds a decision each time and never removes one: the history of decisions is kept, only the latest shows. | P9c | no |
+| U35 | The decision line and the status chip can say different things once the branch has new commits or a later run failed: the line still names the earlier decision. | P9c | no |
+| U36 | Finishing during a run is undone, without a word, when that run succeeds. | P9c | no |
+| U37 | Copy as Prompt shows, disabled, with *Every comment is resolved.* when a decision exists and there are no comments. | P9c | no |
+| U38 | The pane's Finish sheet flag and the model's `isFinishing` share a name; the decision picker has no spoken label; a long summary shows cut to three lines on the decision line. | P9c | no |
 
 ## 3. Performance and cleanup
 
@@ -93,6 +99,7 @@ Everything the agent pull requests and specs left open, kept in one place so it 
 | T19 | In the running app: resolve, unresolve, *Copy as Prompt* and paste, click into a reply box and type, send, cancel, and ask again | A hand check |
 | T20 | git 2.39 to 2.44 with `safe.bareRepository=explicit`: review runs now read refs with Git run inside the shared `.git`, which those versions may refuse. Passing `--git-dir` would avoid it | An old git |
 | T21 | A real agent asked for a proposal: only stand-in agents have made them | Real agents |
+| T22 | The Finish sheet, the decision line, and the header buttons seen in the running app: the off-screen drawing leaves out the summary and decision line | A hand check |
 
 ## 5. Known limits
 
@@ -125,7 +132,6 @@ Accepted so far. Listed so they are not rediscovered as bugs.
 | Milestone | Left |
 |---|---|
 | P8 | Stacked files, *Viewed*, and the J, K, and R keys. Resolve and unresolve are built. |
-| P9c | *Finish review* and Copy as Markdown. |
 | P9d | Open at line, standing instructions, retention, *Changes since last review*, keeping the worktree while a conversation is open. |
 | P10 | README note, `AGENTS.md` note on review state and worktrees, spec status. |
 | Later | A person's own comments, in the Changes tab. |

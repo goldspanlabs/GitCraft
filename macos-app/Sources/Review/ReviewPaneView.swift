@@ -23,6 +23,9 @@ struct ReviewPaneView: View {
     @State private var focus = ReviewDiffFocus(rows: [], entries: [], gaps: [])
     @State private var revealed = IndexSet()
     @State private var showsFullDiff = false
+    @State private var showsFinishSheet = false
+    /// The review the Finish sheet was opened on.
+    @State private var finishReviewID: String?
     /// Folders start open.
     @State private var collapsedFolderPaths: Set<String> = []
 
@@ -114,6 +117,20 @@ struct ReviewPaneView: View {
         .onChange(of: view, initial: true) { readView() }
         .onChange(of: reviews.selectedPath) { readView() }
         .onChange(of: reviews.shownID) { collapsedFolderPaths = [] }
+        .sheet(isPresented: $showsFinishSheet) {
+            ReviewFinishSheet(
+                initial: view.flatMap { ReviewResults.currentDecision($0.detail) },
+                isFinishing: reviews.isFinishing, failure: reviews.finishFailure,
+                onFinish: { decision, summary in
+                    Task {
+                        let saved = await reviews.finish(decision, summary: summary, reviewID: finishReviewID)
+                        if saved { showsFinishSheet = false }
+                    }
+                },
+                onCancel: { showsFinishSheet = false })
+        }
+        // The sheet is about the review it was opened on.
+        .onChange(of: reviews.shownID) { showsFinishSheet = false }
         .confirmationDialog(
             ReviewText.deleteTitle(branch: reviews.pendingDelete?.branch ?? ""),
             isPresented: Binding(
@@ -188,8 +205,14 @@ struct ReviewPaneView: View {
                     .background(Capsule().fill(Color.primary.opacity(0.1)))
             }
             Spacer()
-            if let view, !view.detail.comments.isEmpty {
+            if let view, !view.detail.comments.isEmpty || ReviewResults.currentDecision(view.detail) != nil {
                 copyButton(view)
+                copyMarkdownButton(view)
+            }
+            if let view, ReviewResults.canFinish(view.detail) {
+                Button("Finish Review…") { openFinishSheet() }
+                    .help("Say how the review went, with a few words")
+                    .accessibilityIdentifier("review-finish")
             }
             if let status = runStatus, let key = runKey {
                 ReviewRunButton(
@@ -211,9 +234,15 @@ struct ReviewPaneView: View {
         .paneHeaderBar()
     }
 
+    private func openFinishSheet() {
+        reviews.clearFinishFailure()
+        finishReviewID = reviews.shownID
+        showsFinishSheet = true
+    }
+
     private func copyButton(_ view: ReviewView) -> some View {
         let anyOpen = view.detail.comments.contains { $0.status == .open }
-        let copied = reviews.copiedID == view.detail.review.id
+        let copied = reviews.copiedID == view.detail.review.id && reviews.copiedKind == .prompt
         return Button(copied ? "Copied" : "Copy as Prompt") {
             Task { await reviews.copyPrompt() }
         }
@@ -222,6 +251,41 @@ struct ReviewPaneView: View {
             ? "Copies the unresolved comments as instructions for a coding agent"
             : "Every comment is resolved.")
         .accessibilityIdentifier("review-copy-prompt")
+    }
+
+    private func copyMarkdownButton(_ view: ReviewView) -> some View {
+        let anyOpen = view.detail.comments.contains { $0.status == .open }
+        let decided = ReviewResults.currentDecision(view.detail) != nil
+        let copied = reviews.copiedID == view.detail.review.id && reviews.copiedKind == .markdown
+        return Button(copied ? "Copied" : "Copy as Markdown") {
+            Task { await reviews.copyMarkdown() }
+        }
+        .disabled(!anyOpen && !decided)
+        .help(anyOpen || decided
+            ? "Copies the unresolved comments and your decision as Markdown"
+            : "Every comment is resolved.")
+        .accessibilityIdentifier("review-copy-markdown")
+    }
+
+    @ViewBuilder private func decisionLine(_ view: ReviewView) -> some View {
+        if let decided = ReviewResults.currentDecision(view.detail) {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.seal")
+                Text(ReviewText.decisionLine(decided))
+                    .lineLimit(3)
+                    .textSelection(.enabled)
+                Button("Edit…") { openFinishSheet() }
+                    .buttonStyle(.link)
+                    .accessibilityIdentifier("review-edit-decision")
+                Spacer(minLength: 0)
+            }
+            .font(.system(size: 12))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .accessibilityIdentifier("review-decision")
+            Divider()
+        }
     }
 
     private var switcher: some View {
@@ -275,6 +339,7 @@ struct ReviewPaneView: View {
             EmptyDiffView(message: why)
         case let .loaded(view):
             VStack(spacing: 0) {
+                decisionLine(view)
                 ReviewSummaryList(summaries: ReviewResults.summaries(view.detail))
                 files(view)
             }

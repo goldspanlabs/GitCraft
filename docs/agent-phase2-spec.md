@@ -615,7 +615,7 @@ Decided 2026-12-01. **Comments come only from the review agent.** The Review tab
 | P6 | No reviews list or closing the tab (see *The Review tab* above). The saved files and diff show read-only, and delete moves here from P9 |
 | P7 | Running a review, with its summary, read-only inline cards, and *Re-request review* (see *Who comments* above) |
 | P8 | Resolve and unresolve, and *Copy as prompt*. Cards are in the diff table since P7. Stacked files, *Viewed*, and keys come later |
-| P9 | Conversation is per comment only. Archive, reopen, and the reviews list are dropped. Copy as prompt gains comment threads (see *Finishing a review*). Built as P9a to P9d (see *Built in P9a*) |
+| P9 | Conversation is per comment only. Archive, reopen, and the reviews list are dropped. Copy as prompt gains comment threads (see *Finishing a review*). Built as P9a to P9d (see *Built in P9a*, *P9b*, and *P9c*) |
 
 ### Settled defaults
 
@@ -933,6 +933,13 @@ A comment can be replied to, and the reviewer answers in its thread.
 - A reply already being asked about is not queued again.
 
 **Not checked.** The reviewer's proposals were made only by stand-in agents; no real agent has been asked for one.
+
+### Built in P9c, and where it differs from the plan
+
+- **Finish Review…** in the header, once the review has a successful run, opens a sheet with an optional summary and *Comment*, *Approve*, or *Request changes*. It saves with the review, posts nothing, and works with AI off and during a run. Finishing again replaces it, and the sheet starts from the current one. A failure to save leaves the sheet open with the reason.
+- The status chip follows the decision, and a line under the run banner says what was decided, with **Edit…**. A newer successful review run ends the decision's effect.
+- **Copy as Markdown** sits beside **Copy as Prompt**, with the decision and summary. A copy waits for a decision being saved.
+- The sheet's field, the decision line, and the header's room in a narrow window were checked in tests and off-screen drawings only.
 
 ## 15a. Spike results
 

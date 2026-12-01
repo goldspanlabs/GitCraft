@@ -254,6 +254,53 @@ final class ReviewResultsTests: XCTestCase {
         XCTAssertEqual(summary.counts, "No findings. The reviewer found nothing to raise.")
     }
 
+    // MARK: - decisions
+
+    private func finished(_ run: String, _ decision: ReviewDecision, _ summary: String = "") -> FinishedReview {
+        FinishedReview(runId: run, decision: decision, summary: summary, finishedAtMs: 1)
+    }
+
+    func testTheLatestDecisionOfTheLatestReviewCounts() {
+        var detail = view([], [], runs: [run("r1"), run("r2")]).detail
+        XCTAssertNil(ReviewResults.currentDecision(detail))
+
+        detail.review.finished = [finished("r1", .approve)]
+        XCTAssertNil(ReviewResults.currentDecision(detail), "an earlier review's")
+
+        detail.review.finished = [finished("r1", .approve), finished("r2", .comment, "Later"), finished("r2", .requestChanges, "Latest")]
+        XCTAssertEqual(
+            ReviewResults.currentDecision(detail),
+            ReviewDecisionModel(decision: .requestChanges, summary: "Latest"))
+    }
+
+    func testAReviewCanBeFinishedOnceItHasSucceeded() {
+        XCTAssertFalse(ReviewResults.canFinish(view([], [], runs: []).detail))
+        XCTAssertFalse(ReviewResults.canFinish(view([], [], runs: [run("r1", state: .failed)]).detail))
+        XCTAssertFalse(ReviewResults.canFinish(view([], [], runs: [run("r1", kind: .followUp)]).detail))
+        XCTAssertTrue(ReviewResults.canFinish(view([], [], runs: [run("r1")]).detail))
+    }
+
+    func testTheSheetStartsFromTheCurrentDecision() {
+        let none = ReviewFinishSheet.start(from: nil)
+        XCTAssertEqual(none.decision, .comment)
+        XCTAssertEqual(none.summary, "")
+        let kept = ReviewFinishSheet.start(from: ReviewDecisionModel(decision: .approve, summary: "Fine."))
+        XCTAssertEqual(kept.decision, .approve)
+        XCTAssertEqual(kept.summary, "Fine.")
+    }
+
+    func testDecisionLinesSaySoWithTheSummary() {
+        XCTAssertEqual(
+            ReviewText.decisionLine(ReviewDecisionModel(decision: .approve, summary: "")),
+            "You approved this review")
+        XCTAssertEqual(
+            ReviewText.decisionLine(ReviewDecisionModel(decision: .requestChanges, summary: "Fix it.")),
+            "You requested changes: Fix it.")
+        XCTAssertEqual(
+            ReviewText.decisionLine(ReviewDecisionModel(decision: .comment, summary: "Look.")),
+            "You commented: Look.")
+    }
+
     // MARK: - threads
 
     private func said(
