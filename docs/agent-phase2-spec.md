@@ -801,7 +801,7 @@ The core now carries a run from start to finish. Nothing is in the UDL yet (P4b)
 - Findings are checked against the files saved in the snapshot, which can be more than the prompt had room for.
 - A run recorded as tampered lists the failed checks only in the result of the call that finished it. The record's error holds their descriptions.
 
-**Not checked.** The follow-up schema has not been run against the real Claude Code or Codex.
+**Real agents.** On macOS, one Quick follow-up each through Claude Code and Codex followed the follow-up schema, answered in the thread, and left the worktree clean (`real_claude_answers_a_follow_up`, `real_codex_answers_a_follow_up`).
 
 ## 15a. Spike results
 
