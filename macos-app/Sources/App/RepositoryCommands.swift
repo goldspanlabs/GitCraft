@@ -149,7 +149,7 @@ private struct ActiveTabRepositoryMenuItems: View {
         .disabled(tab.isBusy)
         // Never off while the tab is busy: a review leaves the checkout alone.
         Button("Review Branch…") {
-            if let reviewChoice { tab.presentReview(reviewChoice) }
+            if let reviewChoice { Task { await tab.presentReview(reviewChoice) } }
         }
         .keyboardShortcut("r", modifiers: [.command, .shift])
         .disabled(reviewChoice == nil)

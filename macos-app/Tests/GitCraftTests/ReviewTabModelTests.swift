@@ -1,0 +1,272 @@
+import XCTest
+@testable import GitCraft
+
+/// Holds one review's load back until it is released.
+private final class LoadGate: @unchecked Sendable {
+    let started = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+}
+
+@MainActor
+final class ReviewTabModelTests: XCTestCase {
+    private var root: URL!
+    private var repo: URL!
+    private var session: RepoSession!
+    private let suite = "review-tab-\(UUID().uuidString)"
+    private var defaults: UserDefaults!
+
+    private let main = ReviewRefChoice(name: "main", kind: .local)
+    private let topic = ReviewRefChoice(name: "topic", kind: .local)
+    private let other = ReviewRefChoice(name: "other", kind: .local)
+
+    override func setUpWithError() throws {
+        root = temporaryFolderURL("review-tab")
+        repo = try makeTestRepository(at: root.appendingPathComponent("repo", isDirectory: true))
+        for (branch, file) in [("topic", "b.txt"), ("other", "c.txt")] {
+            try git(["switch", "-c", branch, "main"], in: repo)
+            try "\(branch)\n".write(to: repo.appendingPathComponent(file), atomically: true, encoding: .utf8)
+            try git(["add", file], in: repo)
+            try git(["commit", "-m", branch], in: repo)
+        }
+        try git(["switch", "main"], in: repo)
+        session = try RepoSession(path: repo.path)
+        defaults = UserDefaults(suiteName: suite)
+    }
+
+    override func tearDownWithError() throws {
+        defaults.removePersistentDomain(forName: suite)
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    @discardableResult
+    private func create(_ branch: ReviewRefChoice) throws -> Review {
+        // Later than the last one, so that which is newest is never a tie.
+        Thread.sleep(forTimeInterval: 0.01)
+        return try session.createReview(
+            branch: branch, base: main,
+            settings: ReviewSettings(
+                agent: ReviewAgent(
+                    adapter: "claude_code", profileId: nil, model: nil, effort: nil, depth: .standard),
+                focus: ReviewFocusToggles(security: false, tests: false, api: false, scope: false),
+                contextText: ""))
+    }
+
+    private func tabModel(loader: ReviewTabModel.Loader? = nil) -> ReviewTabModel {
+        ReviewTabModel(session: session, defaults: defaults, loader: loader)
+    }
+
+    private func gated(_ id: String, _ gate: LoadGate) -> ReviewTabModel.Loader {
+        { session, asked in
+            if asked == id {
+                gate.started.signal()
+                gate.release.wait()
+            }
+            return try session.reviewView(reviewId: asked)
+        }
+    }
+
+    private func loadedID(_ model: ReviewTabModel) -> String? {
+        guard case let .loaded(view) = model.content else { return nil }
+        return view.detail.review.id
+    }
+
+    func testNoReviewsMeansNoTab() async {
+        let model = tabModel()
+        model.isSelected = true
+
+        await model.reload()
+
+        XCTAssertFalse(model.hasReviews)
+        XCTAssertNil(model.shownID)
+        XCTAssertEqual(model.content, .none)
+        XCTAssertFalse(model.isSelected)
+    }
+
+    func testTheNewestShowsUntilOneIsChosenAndTheChoiceIsRemembered() async throws {
+        let first = try create(topic)
+        let second = try create(other)
+        let model = tabModel()
+        await model.reload()
+        XCTAssertEqual(model.shownID, second.id)
+
+        await model.show(first.id)
+        await model.reload()
+        XCTAssertEqual(model.shownID, first.id)
+
+        let again = tabModel()
+        await again.reload()
+        XCTAssertEqual(again.shownID, first.id)
+    }
+
+    func testTheDiffIsReadOnlyWhileTheTabIsSelected() async throws {
+        let review = try create(topic)
+        let model = tabModel()
+        await model.reload()
+        XCTAssertTrue(model.hasReviews)
+        XCTAssertEqual(model.content, .none)
+
+        model.isSelected = true
+        await model.load()
+
+        XCTAssertEqual(loadedID(model), review.id)
+        XCTAssertEqual(model.selectedPath, "b.txt")
+    }
+
+    func testALateLoadOfAnotherReviewIsDropped() async throws {
+        let first = try create(topic)
+        let second = try create(other)
+        let gate = LoadGate()
+        let model = tabModel(loader: gated(first.id, gate))
+        await model.reload()
+        model.isSelected = true
+
+        let slow = Task { await model.show(first.id) }
+        await Task.detached { gate.started.wait() }.value
+        await model.show(second.id)
+        gate.release.signal()
+        await slow.value
+
+        XCTAssertEqual(model.shownID, second.id)
+        XCTAssertEqual(loadedID(model), second.id)
+        XCTAssertEqual(model.selectedPath, "c.txt")
+    }
+
+    func testALateLoadFromAnOldCheckoutIsDropped() async throws {
+        let review = try create(topic)
+        let gate = LoadGate()
+        let model = tabModel(loader: gated(review.id, gate))
+        await model.reload()
+        model.isSelected = true
+
+        let slow = Task { await model.load() }
+        await Task.detached { gate.started.wait() }.value
+        model.attach(try RepoSession(path: repo.path))
+        gate.release.signal()
+        await slow.value
+
+        XCTAssertNil(loadedID(model))
+    }
+
+    func testDeletingTheShownReviewShowsAnotherAndTheLastRemovesTheTab() async throws {
+        let first = try create(topic)
+        let second = try create(other)
+        let model = tabModel()
+        await model.reload()
+        model.isSelected = true
+        await model.load()
+
+        await model.delete(second.id)
+
+        XCTAssertEqual(model.shownID, first.id)
+        XCTAssertEqual(loadedID(model), first.id)
+
+        await model.delete(first.id)
+
+        XCTAssertFalse(model.hasReviews)
+        XCTAssertFalse(model.isSelected)
+        XCTAssertEqual(model.content, .none)
+        XCTAssertNil(model.failure)
+    }
+
+    func testTheQuestionToDeleteKeepsNamingTheReviewItWasAskedAbout() async throws {
+        let first = try create(topic)
+        let second = try create(other)
+        let model = tabModel()
+        await model.reload()
+
+        model.askToDelete()
+        XCTAssertEqual(model.pendingDelete?.id, second.id)
+        // Deleted elsewhere while the question is open, so another review now shows.
+        try session.deleteReview(reviewId: second.id)
+        await model.reload()
+
+        XCTAssertEqual(model.shownID, first.id)
+        XCTAssertEqual(model.pendingDelete?.id, second.id)
+        XCTAssertEqual(model.pendingDelete?.branch, "other")
+    }
+
+    func testADeleteThatFailsSaysWhy() async throws {
+        try create(topic)
+        let model = tabModel()
+        await model.reload()
+
+        await model.delete("not-a-review")
+
+        XCTAssertNotNil(model.failure)
+        XCTAssertTrue(model.hasReviews)
+    }
+
+    func testAReviewDeletedElsewhereIsLetGoOnReload() async throws {
+        let first = try create(topic)
+        let second = try create(other)
+        let model = tabModel()
+        await model.reload()
+        model.isSelected = true
+        await model.load()
+
+        try session.deleteReview(reviewId: second.id)
+        await model.reload()
+        XCTAssertEqual(loadedID(model), first.id)
+
+        try session.deleteReview(reviewId: first.id)
+        await model.reload()
+        XCTAssertFalse(model.hasReviews)
+        XCTAssertFalse(model.isSelected)
+    }
+
+    func testADamagedReviewSaysWhyAndCanBeDeleted() async throws {
+        let review = try create(topic)
+        let file = URL(fileURLWithPath: session.commonDir())
+            .appendingPathComponent("gitcraft/reviews/\(review.id)/review.json")
+        try Data("{".utf8).write(to: file)
+        let model = tabModel()
+        model.isSelected = true
+
+        await model.reload()
+
+        XCTAssertEqual(model.shownID, review.id)
+        guard case let .unreadable(why) = model.content else { return XCTFail("unreadable") }
+        XCTAssertTrue(why.hasPrefix("This review can't be read"), why)
+
+        await model.delete(review.id)
+        XCTAssertFalse(model.hasReviews)
+    }
+
+    func testABranchFindsOnlyItsOwnKindOfReviewAndTheNewest() async throws {
+        try create(topic)
+        let newer = try create(topic)
+        try git(["update-ref", "refs/remotes/origin/other", "other"], in: repo)
+        let remote = try create(ReviewRefChoice(name: "origin/other", kind: .remote))
+        let model = tabModel()
+
+        let found = await model.reviewID(for: topic)
+        let foundRemote = await model.reviewID(for: ReviewRefChoice(name: "origin/other", kind: .remote))
+        let localOfRemote = await model.reviewID(for: other)
+        let wrongKind = await model.reviewID(for: ReviewRefChoice(name: "topic", kind: .remote))
+
+        XCTAssertEqual(found, newer.id)
+        XCTAssertEqual(foundRemote, remote.id)
+        XCTAssertNil(localOfRemote)
+        XCTAssertNil(wrongKind)
+    }
+
+    func testTheSelectedFileIsKeptWhileItExists() async throws {
+        try git(["switch", "topic"], in: repo)
+        try "z\n".write(to: repo.appendingPathComponent("z.txt"), atomically: true, encoding: .utf8)
+        try git(["add", "z.txt"], in: repo)
+        try git(["commit", "-m", "z"], in: repo)
+        try git(["switch", "main"], in: repo)
+        try create(topic)
+        let model = tabModel()
+        model.isSelected = true
+        await model.reload()
+        model.selectedPath = "z.txt"
+
+        await model.reload()
+        XCTAssertEqual(model.selectedPath, "z.txt")
+
+        model.selectedPath = "gone.txt"
+        await model.reload()
+        XCTAssertEqual(model.selectedPath, "b.txt")
+    }
+}

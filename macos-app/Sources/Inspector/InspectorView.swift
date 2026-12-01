@@ -29,8 +29,62 @@ struct ExpandedDescriptionSheet: View {
 
 struct InspectorView: View {
     @ObservedObject var tab: RepoTab
+    @ObservedObject private var reviews: ReviewTabModel
+    @AppStorage(BottomPanelDefaults.collapsedKey) private var isCollapsed = false
+    @AppStorage(BottomPanelDefaults.maximizedKey) private var isMaximized = false
+
+    init(tab: RepoTab) {
+        self.tab = tab
+        _reviews = ObservedObject(wrappedValue: tab.reviewTab)
+    }
+
+    private var isSingleCommit: Bool {
+        !tab.compareState.isActive && tab.selectedCommits.isEmpty && tab.selectedCommit != nil
+    }
+
+    private var tabs: [BottomPaneTab] {
+        BottomPaneTab.tabs(singleCommit: isSingleCommit, hasReviews: reviews.hasReviews)
+    }
+
+    private var selection: Binding<BottomPaneTab> {
+        Binding(
+            get: {
+                if reviews.isSelected { return .review }
+                return isSingleCommit ? tab.commitPane : .changes
+            },
+            set: { chosen in
+                if chosen == .review {
+                    reviews.beginNavigation()
+                    reviews.isSelected = true
+                } else {
+                    reviews.leave()
+                    if isSingleCommit { tab.commitPane = chosen }
+                }
+            })
+    }
 
     var body: some View {
+        VStack(spacing: 0) {
+            if !tabs.isEmpty {
+                BottomPaneBar(tabs: tabs, selection: selection)
+                Divider()
+            }
+            if reviews.isSelected && reviews.hasReviews {
+                ReviewPaneView(tab: tab)
+            } else {
+                selectionView
+            }
+        }
+        .onChange(of: reviews.hasReviews) {
+            // Without the bar there is nothing to reopen or restore the pane with.
+            if tabs.isEmpty {
+                isCollapsed = false
+                isMaximized = false
+            }
+        }
+    }
+
+    @ViewBuilder private var selectionView: some View {
         if tab.compareState.isActive {
             CompareInspectorView(tab: tab)
         } else if !tab.selectedCommits.isEmpty {
@@ -56,8 +110,6 @@ private struct WorkingChangesInspectorView: View {
         tab.canCommit(autoStage: autoStageOnCommit)
     }
 
-    // This view has no tab strip or maximize button, so a collapsed or maximized panel would
-    // have no way to reopen or restore.
     @AppStorage(BottomPanelDefaults.collapsedKey) private var isCollapsed = false
     @AppStorage(BottomPanelDefaults.maximizedKey) private var isMaximized = false
 
@@ -304,6 +356,8 @@ private struct WorkingChangesInspectorView: View {
             collapsedUnstagedFolders = []
         }
         .onAppear {
+            // With no review there is no tab bar here to reopen or restore the pane with.
+            guard !tab.hasReviews else { return }
             if isCollapsed { isCollapsed = false }
             if isMaximized { isMaximized = false }
         }

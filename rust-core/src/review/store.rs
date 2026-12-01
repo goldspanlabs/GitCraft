@@ -547,6 +547,7 @@ impl ReviewStore {
                 Ok(r) if r.id == name => ReviewSummary {
                     id: r.id,
                     branch: r.branch,
+                    branch_kind: r.branch_kind,
                     base_ref: r.base_ref,
                     state: r.state,
                     last_reviewed_at_ms: r.last_reviewed_at_ms,
@@ -575,6 +576,7 @@ impl ReviewStore {
                     ReviewSummary {
                         id: name,
                         branch: String::new(),
+                        branch_kind: ReviewBranchKind::Local,
                         base_ref: String::new(),
                         state: ReviewState::Active,
                         last_reviewed_at_ms: None,

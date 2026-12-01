@@ -29,33 +29,84 @@ final class ReviewStartSheetTests: XCTestCase {
         return model
     }
 
-    func testPresentingAReviewOpensTheSheetOnlyWithAIOn() throws {
-        let tab = try RepoTab(url: repo)
-        defer { tab.stopWatcher() }
+    private let suite = "review-open-\(UUID().uuidString)"
+    private lazy var defaults = UserDefaults(suiteName: suite)!
 
-        tab.presentReview(topic, agents: agents(enabled: false))
-        XCTAssertNil(tab.activeSheet)
-
-        tab.presentReview(topic, agents: agents(enabled: true))
-        XCTAssertEqual(tab.activeSheet?.id, "review-local-topic")
-    }
-
-    func testACreatedReviewIsAnnouncedOnlyForTheSameCheckout() throws {
-        let tab = try RepoTab(url: repo)
-        defer { tab.stopWatcher() }
-        let review = try tab.session.createReview(
-            branch: topic, base: ReviewRefChoice(name: "main", kind: .local),
+    private func create(_ branch: ReviewRefChoice, in tab: RepoTab) throws -> Review {
+        try tab.session.createReview(
+            branch: branch, base: ReviewRefChoice(name: "main", kind: .local),
             settings: ReviewSettings(
                 agent: ReviewAgent(
                     adapter: "claude_code", profileId: nil, model: nil, effort: nil, depth: .standard),
                 focus: ReviewFocusToggles(security: false, tests: false, api: false, scope: false),
                 contextText: ""))
+    }
 
-        tab.reviewCreated(review, from: try RepoSession(path: repo.path))
+    private func assertOpened(
+        _ review: Review, in tab: RepoTab, file: StaticString = #filePath, line: UInt = #line
+    ) {
+        XCTAssertNil(tab.activeSheet, file: file, line: line)
+        XCTAssertTrue(tab.reviewTab.isSelected, file: file, line: line)
+        XCTAssertEqual(tab.reviewTab.shownID, review.id, file: file, line: line)
+        XCTAssertTrue(defaults.bool(forKey: BottomPanelDefaults.maximizedKey), file: file, line: line)
+        XCTAssertFalse(defaults.bool(forKey: BottomPanelDefaults.collapsedKey), file: file, line: line)
+    }
+
+    func testABranchWithNoReviewOpensTheSheet() async throws {
+        let tab = try RepoTab(url: repo)
+        defer { tab.stopWatcher() }
+
+        await tab.presentReview(topic, agents: agents(enabled: true), defaults: defaults)
+
+        XCTAssertEqual(tab.activeSheet?.id, "review-local-topic")
+        XCTAssertFalse(tab.reviewTab.isSelected)
+    }
+
+    func testABranchWithAReviewOpensItInsteadOfTheSheet() async throws {
+        let tab = try RepoTab(url: repo)
+        defer { tab.stopWatcher(); defaults.removePersistentDomain(forName: suite) }
+        let review = try create(topic, in: tab)
+        defaults.set(true, forKey: BottomPanelDefaults.collapsedKey)
+
+        await tab.presentReview(topic, agents: agents(enabled: true), defaults: defaults)
+
+        assertOpened(review, in: tab)
+    }
+
+    func testALocalBranchDoesNotOpenItsRemotesReview() async throws {
+        try git(["update-ref", "refs/remotes/origin/topic", "topic"], in: repo)
+        let tab = try RepoTab(url: repo)
+        defer { tab.stopWatcher() }
+        _ = try create(ReviewRefChoice(name: "origin/topic", kind: .remote), in: tab)
+
+        await tab.presentReview(topic, agents: agents(enabled: true), defaults: defaults)
+
+        XCTAssertEqual(tab.activeSheet?.id, "review-local-topic")
+    }
+
+    func testWithAIOffNothingOpens() async throws {
+        let tab = try RepoTab(url: repo)
+        defer { tab.stopWatcher() }
+        _ = try create(topic, in: tab)
+
+        await tab.presentReview(topic, agents: agents(enabled: false), defaults: defaults)
+
+        XCTAssertNil(tab.activeSheet)
+        XCTAssertFalse(tab.reviewTab.isSelected)
+    }
+
+    func testACreatedReviewOpensEvenAfterSwitchingCheckout() async throws {
+        let linked = root.appendingPathComponent("linked", isDirectory: true)
+        try git(["worktree", "add", "-q", "--detach", linked.path], in: repo)
+        let tab = try RepoTab(url: repo)
+        defer { tab.stopWatcher(); defaults.removePersistentDomain(forName: suite) }
+        let review = try create(topic, in: tab)
+        tab.switchCheckout(to: linked.path)
+
+        await tab.reviewCreated(review, defaults: defaults)
+
+        assertOpened(review, in: tab)
         XCTAssertTrue(tab.toasts.isEmpty)
-
-        tab.reviewCreated(review, from: tab.session)
-        XCTAssertEqual(tab.toasts.map(\.message), ["Saved a review of 'topic'."])
     }
 
     func testBaseSearchIgnoresCaseAndKeepsTheOrder() {

@@ -1,0 +1,63 @@
+/// The words and rows the Review tab shows.
+enum ReviewText {
+    static func problem(_ problem: ReviewProblem) -> String {
+        switch problem {
+        case .newerVersion:
+            return "This review can't be read. A newer version of GitCraft made it."
+        case let .damaged(reason):
+            return "This review can't be read: \(reason)"
+        }
+    }
+
+    static func phase(_ phase: ReviewPhase) -> String {
+        switch phase {
+        case .needsReview: return "Needs review"
+        case .reviewing: return "Reviewing"
+        case .toTriage: return "Comments open"
+        case .changesRequested: return "Changes requested"
+        case .ready: return "Approved"
+        }
+    }
+
+    static func branchNote(_ state: ReviewBranchState) -> String? {
+        switch state {
+        case .current: return nil
+        case .moved: return "This branch has new commits since this diff was saved."
+        case .missing: return "This branch no longer exists."
+        }
+    }
+
+    static func stats(_ files: [ReviewViewFile]) -> String {
+        let added = files.reduce(0) { $0 + Int($1.additions) }
+        let deleted = files.reduce(0) { $0 + Int($1.deletions) }
+        return "\(files.count) file\(files.count == 1 ? "" : "s") · +\(added) −\(deleted)"
+    }
+
+    /// The rows to draw, without the header lines other diffs leave out too.
+    static func rows(_ rows: [ReviewDiffRow]) -> [DiffRow] {
+        RepoTab.displayRows(rows.map {
+            DiffRow(kind: $0.kind, text: $0.text, oldLine: $0.oldLine, newLine: $0.newLine, spans: $0.spans)
+        })
+    }
+
+    /// What stands in place of a diff with no rows.
+    static func emptyDiff(_ file: ReviewViewFile?) -> String {
+        guard let file else { return "Select a file." }
+        guard !file.stored else { return "No diff content for this file." }
+        guard let reason = file.notStoredReason else { return "Changes not shown." }
+        return "Changes not shown: \(reason)"
+    }
+
+    /// A branch or tag's name without its `refs/` prefix.
+    static func shortRef(_ ref: String) -> String {
+        for prefix in ["refs/heads/", "refs/remotes/", "refs/tags/"] where ref.hasPrefix(prefix) {
+            return String(ref.dropFirst(prefix.count))
+        }
+        return ref
+    }
+
+    /// A review that cannot be read has no branch to name.
+    static func deleteTitle(branch: String) -> String {
+        branch.isEmpty ? "Delete this review?" : "Delete the review of '\(branch)'?"
+    }
+}

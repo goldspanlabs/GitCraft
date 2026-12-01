@@ -534,6 +534,8 @@ impl ReviewDetail {
 pub struct ReviewSummary {
     pub id: String,
     pub branch: String,
+    /// `Local` for a review that cannot be opened.
+    pub branch_kind: ReviewBranchKind,
     pub base_ref: String,
     pub state: ReviewState,
     pub last_reviewed_at_ms: Option<u64>,

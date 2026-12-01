@@ -590,6 +590,16 @@ Decided 2026-11-30. This replaces section 12 *The start sheet*.
 - The notice about what the agent can read is shown before the first review.
 - Holding Option to skip the sheet moves to P7.
 
+### The Review tab
+
+Decided 2026-12-01. A review works like a pull request. This replaces section 12 *The Review tab* and *Past reviews* where they differ.
+
+- **One review per branch.** *Review '<branch>'…* opens it, or the start sheet if there is none. There is no reviews list, search, filter, or archiving, and the sheet notes no existing review.
+- **The tab is permanent.** It shows exactly while the repository has a saved review, with AI features on or off. It has no close button.
+- With a review, every bottom-pane view shares one tab bar. Choosing something in the graph shows that, and *Review* stays in the bar.
+- When several branches have reviews, the branch name in the header switches between them. The one shown is remembered per repository.
+- **⋯ ▸ Delete Review** is the only way to remove one, and to choose another base. It asks first.
+
 ### Milestone changes
 
 | Milestone | Change |
@@ -597,8 +607,9 @@ Decided 2026-11-30. This replaces section 12 *The start sheet*.
 | Before P4 | Extend the model, store, prompt, result schema, parser, and exports built in P1 and P2. Re-check the schema against both agents |
 | P4 | The interface also covers re-reviews, decisions, *Viewed*, counts, and search |
 | P5 | The start sheet shows base and effort only (see *The start sheet* above). Option-click moves to P7 |
+| P6 | No reviews list or closing the tab (see *The Review tab* above). The saved files and diff show read-only, and delete moves here from P9 |
 | P8 | The diff table gains rows of varying height for cards. Start with a spike: measuring card height, resizing, horizontal scrolling, and the other callers of the table |
-| P9 | Conversation is per comment only. Re-request review and the review summaries are added |
+| P9 | Conversation is per comment only. Re-request review and the review summaries are added. Archive, reopen, and the reviews list are dropped |
 
 ### Settled defaults
 
@@ -651,7 +662,7 @@ Small pull requests, each leaving the project building and the tests passing. Ea
 | P3 | Worktree and run plumbing | `worktree_run.rs`, `RunRequest.work_dir`, the runner change, the task kinds, `tasks/review.rs`, adapter review commands and `supports`. Uses the P0 results. **Done** (see "Built in P3" below). | Rust tests incl. the tamper cases and end-to-end runs with a stand-in agent. |
 | P4 | UDL and bindings | The interface in section 11, as changed by section 12a. `make bindings`. **Done** (see "Built in P4a" and "Built in P4b" below). | `cargo build`, Rust tests, bindings generated. `make test-swift` on a Mac. |
 | P5 | Entry points and sheet | `ReviewStartSheet`, `plan_review`, graph, sidebar, and menu entries, ⇧⌘R, preferences, privacy notice. Creates a review and writes the snapshot, no run yet. **Done** (see "Built in P5" below). | Swift unit tests, manual check on a Mac. |
-| P6 | Review tab shell | `CommitPaneTab.review`, the tab, switcher, the reviews list, header, empty and error states, close and show, per-repository flag, maximize behaviour (D13). | Swift tests and UI tests. |
+| P6 | Review tab | The tab, one tab bar for the bottom pane, one review per branch, switching, the saved files and diff, delete. **Done** (see "Built in P6" below). | Swift unit tests, manual check on a Mac. |
 | P7 | Run lifecycle | `RepoTab+Review`, start and poll, activity display, cancel, failed and tampered banners, the post-run call, leftover worktree prompt. | Manual run with a real agent, UI tests with the stand-in. |
 | P8 | Diff and triage | Marker gutter in `DiffTableView`, file list, comment list and cards, accept, dismiss, edit, add, J and K, undo, a regression test for the other diff callers. | Swift tests, UI tests, manual check. |
 | P9 | Conversation and endings | Conversation view, queued messages, follow-up turns by replay, proposals, standing instructions, Copy as Markdown and Copy as prompt, open at location, archive, reopen, delete, retention setting. | Rust and Swift tests, UI tests, manual run. |
@@ -849,6 +860,19 @@ A review can be created from the graph menu, the sidebar's branch menus, and **R
 - A sign-in state that cannot be told blocks creating a review, unlike commit message generation.
 - The preview call and the Context, focus, and profile fields stay in the core, unused by the app.
 - The app saves a review only for the commits the sheet showed (`create_confirmed_review`). If the branch or base has moved, nothing is saved and the sheet shows the new changes.
+
+### Built in P6, and where it differs from the plan
+
+A saved review shows in the bottom pane's **Review** tab with its base, file count, status, files, and saved diff. Nothing runs yet, and no comments show.
+
+- The tab and delete are as section 12a describes them.
+- The diff is the one saved when the review was created. A note says when the branch has new commits or is gone. P7's re-request brings it up to date.
+- Several reviews of one branch, which P5 allowed, open as the most recently updated.
+- A review of a deleted branch is reachable through the header's switcher while another review exists, or as the only one.
+- Each repository refresh reads the review list again, and the shown diff while the tab is selected. Reading a view highlights every file, so if refreshing a large review is slow, load rows by file.
+- Remembered bases and the shown review are kept under the repository's common Git directory.
+- The core's review list says whether a review is of a local or remote branch.
+- The core's search, archive, and reopen calls stay, unused by the app.
 
 ## 15a. Spike results
 

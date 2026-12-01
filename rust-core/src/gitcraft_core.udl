@@ -577,7 +577,7 @@ interface ReviewProblem {
   Damaged(string reason);
 };
 dictionary ReviewSummary {
-  string id; string branch; string base_ref; ReviewState state; u64? last_reviewed_at_ms;
+  string id; string branch; ReviewBranchKind branch_kind; string base_ref; ReviewState state; u64? last_reviewed_at_ms;
   u64 updated_at_ms; string agent_adapter; u64 size_bytes;
   u32 open_comments; u32 resolved_comments; ReviewProblem? problem;
 };

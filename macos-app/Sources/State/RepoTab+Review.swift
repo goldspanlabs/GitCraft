@@ -1,12 +1,39 @@
 import Foundation
 
-// Starting a review of a branch.
+// Opening a branch's review, or starting it.
 extension RepoTab {
-    /// Opens the sheet that starts a review of `branch`. Nothing happens with AI features off.
-    func presentReview(_ branch: ReviewRefChoice, agents: AgentModel? = nil) {
+    /// Opens the review of `branch`, or the sheet that starts one if it has none. Nothing
+    /// happens with AI features off.
+    func presentReview(
+        _ branch: ReviewRefChoice, agents: AgentModel? = nil, defaults: UserDefaults = .standard
+    ) async {
         // Resolved here: a default argument can't read the main-actor `shared`.
         guard (agents ?? .shared).isEnabled else { return }
-        activeSheet = .startReview(branch: branch)
+        let asked = reviewTab.beginNavigation()
+        let found = await reviewTab.reviewID(for: branch)
+        guard asked == reviewTab.navigation else { return }
+        if let id = found {
+            await openReview(id, defaults: defaults)
+        } else {
+            activeSheet = .startReview(branch: branch)
+        }
+    }
+
+    /// Shows a saved review in the bottom pane, filling the window.
+    func openReview(_ id: String, defaults: UserDefaults = .standard) async {
+        let asked = reviewTab.beginNavigation()
+        await reviewTab.reload()
+        guard asked == reviewTab.navigation, reviewTab.hasReviews else { return }
+        defaults.set(false, forKey: BottomPanelDefaults.collapsedKey)
+        defaults.set(true, forKey: BottomPanelDefaults.maximizedKey)
+        reviewTab.isSelected = true
+        await reviewTab.show(id)
+    }
+
+    /// Whether the bottom pane can be collapsed or maximized: where it has a tab bar to restore
+    /// it from, which is a selected commit's, or any view once there is a review.
+    var canResizeBottomPanel: Bool {
+        selectedCommit != nil || hasReviews
     }
 
     /// The sidebar's entry for `branch`. Nil with AI features off.
@@ -14,18 +41,12 @@ extension RepoTab {
         ReviewTargets.menuEntry(
             [ReviewTargets.choice(for: branch)].compactMap { $0 },
             enabled: (agents ?? .shared).isEnabled,
-            present: { [weak self] in self?.presentReview($0, agents: agents) })
+            present: { [weak self] choice in
+                Task { await self?.presentReview(choice, agents: agents) }
+            })
     }
 
-    /// Says that a review was saved, unless the tab shows another checkout by now (`session`
-    /// is the one it was created with).
-    func reviewCreated(_ review: Review, from session: RepoSession) {
-        guard self.session === session else { return }
-        showToast("Saved a review of '\(review.branch)'.", isSuccess: true)
-    }
-
-    /// The folder that all of the repository's worktrees share, for what is remembered about it.
-    var mainCheckoutPath: String {
-        worktrees.first(where: \.isMain)?.path ?? repoPath
+    func reviewCreated(_ review: Review, defaults: UserDefaults = .standard) async {
+        await openReview(review.id, defaults: defaults)
     }
 }

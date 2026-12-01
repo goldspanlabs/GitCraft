@@ -25,7 +25,6 @@ final class ReviewStartModel: ObservableObject {
     @Published private(set) var isCreating = false
     /// What the core said when reading the repository or creating the review failed.
     @Published private(set) var failure: String?
-    @Published private var existingBases: [String] = []
 
     private let session: RepoSession
     private let agents: AgentModel
@@ -57,20 +56,13 @@ final class ReviewStartModel: ObservableObject {
         isLoading = true
         failure = nil
         do {
-            let (candidates, suggested, reviews) = try await Task.detached {
+            let (candidates, suggested) = try await Task.detached {
                 (
                     try session.reviewBaseCandidates(branch: branch),
-                    try session.defaultReviewBase(branch: branch),
-                    // Only used for a note, so a list that cannot be read stops nothing.
-                    (try? session.listReviews()) ?? []
+                    try session.defaultReviewBase(branch: branch)
                 )
             }.value
             self.candidates = candidates
-            var seen = Set<String>()
-            existingBases = reviews
-                .filter { $0.branch == branch.name && $0.state == .active }
-                .map { Self.shortName($0.baseRef) }
-                .filter { seen.insert($0).inserted }
             // From here the bases can be chosen, and a slow plan for the first one must not
             // hold back another.
             isLoading = false
@@ -161,12 +153,8 @@ final class ReviewStartModel: ObservableObject {
     }
 
     var notes: [String] {
-        var notes: [String] = []
-        if let plan, plan.problem == nil, plan.sizeLevel != .normal {
-            notes.append("This is a large diff, so the review may take longer and miss things.")
-        }
-        notes += existingBases.map { "This branch already has a review against \($0)." }
-        return notes
+        guard let plan, plan.problem == nil, plan.sizeLevel != .normal else { return [] }
+        return ["This is a large diff, so the review may take longer and miss things."]
     }
 
     var needsSizeConfirmation: Bool { plan?.sizeLevel == .veryLarge }
@@ -241,13 +229,5 @@ final class ReviewStartModel: ObservableObject {
         case .claudeCode: return "claude_code"
         case .codex: return "codex"
         }
-    }
-
-    /// A branch or tag's name without its `refs/` prefix.
-    nonisolated static func shortName(_ ref: String) -> String {
-        for prefix in ["refs/heads/", "refs/remotes/", "refs/tags/"] where ref.hasPrefix(prefix) {
-            return String(ref.dropFirst(prefix.count))
-        }
-        return ref
     }
 }

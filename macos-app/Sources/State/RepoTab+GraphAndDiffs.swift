@@ -222,7 +222,15 @@ extension RepoTab {
         }
     }
 
+    /// Shows a commit the person asked for from outside the graph.
     func scrollToCommit(oidHex: String) {
+        reviewTab.leave()
+        showCommit(oidHex: oidHex)
+    }
+
+    /// Selects a commit and scrolls to it, paging in history if need be. It leaves the Review
+    /// tab alone, for reloads that restore a selection.
+    func showCommit(oidHex: String) {
         revealTask?.cancel()
         revealTask = nil
         if let commit = commits.first(where: { $0.oidHex == oidHex }) {
@@ -355,10 +363,15 @@ extension RepoTab {
         errorMessage = "That commit isn't in the current commit list."
         // Go through the same path as the sidebar's Working Changes so the table
         // highlight moves with the detail pane.
-        scrollToWorkingChanges()
+        showWorkingChanges()
     }
 
     func scrollToWorkingChanges() {
+        reviewTab.leave()
+        showWorkingChanges()
+    }
+
+    private func showWorkingChanges() {
         revealTask?.cancel()
         revealTask = nil
         scrollRequest = ScrollRequest(oidHex: nil)
@@ -372,6 +385,11 @@ extension RepoTab {
         revealTask?.cancel()
         revealTask = nil
         pendingSelectionOid = nil
+        // Choosing something else shows it. The table reporting the same selection again, as
+        // after a reload, leaves the pane alone.
+        if commit?.oidHex != selectedCommit?.oidHex || !selectedCommits.isEmpty {
+            reviewTab.leave()
+        }
         selectCommit(commit)
     }
 

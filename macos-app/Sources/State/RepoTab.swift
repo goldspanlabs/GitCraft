@@ -1,3 +1,4 @@
+import Combine
 import AppKit
 import SwiftUI
 
@@ -155,6 +156,13 @@ final class RepoTab: ObservableObject, Identifiable {
     let commitDraft = CommitDraft()
     /// Progress of an agent-written commit message. Only the composer's controls watch it.
     let commitMessageGeneration = CommitMessageGeneration()
+    /// Which saved review the Review tab shows, and its diff.
+    let reviewTab: ReviewTabModel
+    /// Mirrors `reviewTab.hasReviews`, for the views that only need to know there is a tab.
+    @Published private(set) var hasReviews = false
+    private var reviewsObserver: AnyCancellable?
+    /// Which of a single commit's two views the bottom pane shows.
+    @Published var commitPane = BottomPaneTab.changes
     /// Whether the draft has no summary to commit, the one thing about the message that the
     /// rest of the tab's views depend on.
     @Published private(set) var isCommitSummaryBlank = true
@@ -247,7 +255,7 @@ final class RepoTab: ObservableObject, Identifiable {
     /// The repository's shared Git directory, read when the tab opened. Every checkout of the
     /// repository has the same one, so it still identifies the repository after a linked
     /// worktree has been deleted or pruned.
-    private let commonDir: String
+    let commonDir: String
     /// Set while a switch away from a checkout whose folder disappeared is being prepared.
     private var recoveringMissingCheckout = false
     private var recoveryTask: Task<Void, Never>?
@@ -297,6 +305,11 @@ final class RepoTab: ObservableObject, Identifiable {
         // Git lists the primary checkout first, so a tab opened on a linked worktree still
         // names the repository after its main folder.
         self.repoPath = listed.first?.path ?? canonical
+        self.reviewTab = ReviewTabModel(session: session)
+        reviewsObserver = reviewTab.$summaries
+            .map { !$0.isEmpty }
+            .removeDuplicates()
+            .sink { [weak self] in self?.hasReviews = $0 }
     }
 
     /// Adds a note below any already showing. The same text again moves that note to the
@@ -655,6 +668,7 @@ final class RepoTab: ObservableObject, Identifiable {
         // A draft being written was for the old checkout, and would block this one.
         cancelCommitMessageGeneration()
         session = next
+        reviewTab.attach(next)
         activeCheckoutPath = canonical
         // Steps name a commit and branch, not a checkout, so they mustn't follow the tab to
         // another worktree that happens to be at the same place.
@@ -797,6 +811,7 @@ final class RepoTab: ObservableObject, Identifiable {
 
         refreshWorktrees()
         refreshCompare()
+        Task { await reviewTab.reload() }
 
         Task {
             defer {
