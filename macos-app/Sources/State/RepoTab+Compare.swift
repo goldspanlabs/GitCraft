@@ -74,6 +74,7 @@ extension RepoTab {
     }
 
     func startCompare(_ request: CompareRequest) {
+        reviewTab.isSelected = false
         closeCompare()
         compareRequest = request
         refreshCompare()

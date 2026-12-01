@@ -372,6 +372,11 @@ extension RepoTab {
         revealTask?.cancel()
         revealTask = nil
         pendingSelectionOid = nil
+        // Choosing something else shows it. The table reporting the same selection again, as
+        // after a reload, leaves the pane alone.
+        if commit?.oidHex != selectedCommit?.oidHex || !selectedCommits.isEmpty {
+            reviewTab.isSelected = false
+        }
         selectCommit(commit)
     }
 

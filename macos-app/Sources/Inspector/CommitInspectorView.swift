@@ -1,91 +1,8 @@
 import SwiftUI
 
-private enum CommitPaneTab: String, CaseIterable, Identifiable {
-    case commit = "Commit"
-    case changes = "Changes"
-    var id: String { rawValue }
-}
-
-/// Slim strip along the top of the bottom pane: the Commit / Changes tabs (when there are
-/// any) on the left and the maximize toggle flush right. The panel collapses by dragging its
-/// divider down; when collapsed this strip is all that remains visible.
-private struct BottomPaneBar: View {
-    var selection: Binding<CommitPaneTab>?
-    @AppStorage(BottomPanelDefaults.collapsedKey) private var isCollapsed = false
-    @AppStorage(BottomPanelDefaults.maximizedKey) private var isMaximized = false
-
-    var body: some View {
-        HStack(spacing: 4) {
-            if let selection {
-                ForEach(CommitPaneTab.allCases) { item in
-                    Button {
-                        selection.wrappedValue = item
-                        // Picking a tab while collapsed reopens the panel at its last height.
-                        if isCollapsed {
-                            withAnimation(BottomPanelDefaults.animation) { isCollapsed = false }
-                        }
-                    } label: {
-                        Text(item.rawValue)
-                            .font(.system(size: 12, weight: selection.wrappedValue == item ? .semibold : .regular))
-                            .foregroundStyle(selection.wrappedValue == item ? Color.primary : Color.secondary)
-                            .padding(.horizontal, 12)
-                            .frame(height: 22)
-                            .background(
-                                RoundedRectangle(cornerRadius: 5)
-                                    .fill(selection.wrappedValue == item ? Color.primary.opacity(0.12) : Color.clear)
-                            )
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            Spacer()
-            Button {
-                withAnimation(BottomPanelDefaults.animation) {
-                    // From the collapsed strip this only reopens the panel at its last height;
-                    // a second click maximizes.
-                    if isCollapsed {
-                        isCollapsed = false
-                    } else {
-                        isMaximized.toggle()
-                    }
-                }
-            } label: {
-                PhosphorIcon(glyph: .maximize, size: 16)
-                    .foregroundStyle(isMaximized ? Color.accentColor : Color.primary.opacity(0.8))
-                    .padding(.horizontal, 6)
-                    .frame(height: 22)
-                    .background(
-                        RoundedRectangle(cornerRadius: 5)
-                            .fill(isMaximized ? Color.primary.opacity(0.12) : Color.clear)
-                    )
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help(
-                isCollapsed ? "Show the bottom panel"
-                    : isMaximized ? "Restore the bottom panel size" : "Maximize the bottom panel"
-            )
-        }
-        .padding(.horizontal, 8)
-        .frame(height: 30)
-        .background(Color(nsColor: .controlBackgroundColor))
-        // Collapsing is a divider drag, which VoiceOver and keyboard users can't do, so expose
-        // the same toggle as a labeled action on the bar.
-        .accessibilityElement(children: .contain)
-        .accessibilityAction(named: isCollapsed ? "Show Panel" : "Collapse Panel") {
-            withAnimation(BottomPanelDefaults.animation) {
-                if isMaximized { isMaximized = false }
-                isCollapsed.toggle()
-            }
-        }
-    }
-}
-
 struct CommitInspectorView: View {
     @ObservedObject var tab: RepoTab
     let commit: CommitRow
-    @State private var pane: CommitPaneTab = .changes
     /// Shared by both tabs' file lists. Folders start expanded for every commit.
     @State private var collapsedFolderPaths: Set<String> = []
     @AppStorage(BottomPanelDefaults.maximizedKey) private var isMaximized = false
@@ -103,7 +20,7 @@ struct CommitInspectorView: View {
     /// the commit list, so the keys always drive whatever the person is looking at.
     private func updateKeyboardFocus() {
         if isMaximized {
-            if pane == .changes { fileListFocused = true }
+            if tab.commitPane == .changes { fileListFocused = true }
         } else {
             fileListFocused = false
             NotificationCenter.default.post(name: .focusCommitTable, object: nil)
@@ -127,26 +44,24 @@ struct CommitInspectorView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            BottomPaneBar(selection: $pane)
-            Divider()
-            if pane == .changes {
+            if tab.commitPane == .changes {
                 header
                 Divider()
             }
-            switch pane {
+            switch tab.commitPane {
             case .commit:
                 CommitMessagePane(tab: tab, commit: commit, collapsedFolderPaths: $collapsedFolderPaths) { path in
                     tab.selectCommitFile(path)
-                    pane = .changes
+                    tab.commitPane = .changes
                 }
-            case .changes:
+            case .changes, .review:
                 changesPane
             }
         }
         .onAppear {
             // An inspector created while the panel is already maximized (a new selection, or
             // a relaunch) never sees `isMaximized` change, so claim focus here too.
-            if isMaximized && pane == .changes {
+            if isMaximized && tab.commitPane == .changes {
                 DispatchQueue.main.async { fileListFocused = true }
             }
         }
@@ -160,8 +75,8 @@ struct CommitInspectorView: View {
                 NotificationCenter.default.post(name: .focusCommitTable, object: nil)
             }
         }
-        .onChange(of: pane) {
-            if isMaximized && pane == .changes { fileListFocused = true }
+        .onChange(of: tab.commitPane) {
+            if isMaximized && tab.commitPane == .changes { fileListFocused = true }
         }
     }
 

@@ -67,12 +67,12 @@ struct RepoDetailView: View {
             }
 
             // Main Split: Commit Graph (top) + Diff/Staging Inspector (bottom)
-            // The working-changes inspector has no tab strip to reopen a collapsed pane from, so
-            // only a selected commit's inspector can be collapsed by dragging.
+            // Dragging may collapse the pane only where there is a tab strip to reopen it from.
             PersistentVSplit(
                 minTop: 200,
                 minBottom: 312,
-                canCollapse: tab.selectedCommit != nil && !tab.compareState.isActive,
+                canCollapse: tab.hasReviews
+                    || (tab.selectedCommit != nil && !tab.compareState.isActive),
                 isExpandedToMax: $isBottomExpandedToMax
             ) {
                 ZStack(alignment: .bottom) {
@@ -140,6 +140,7 @@ struct RepoDetailView: View {
                         onClickWorkingChanges: {
                             // The table reports the new selection only after this, so switch the
                             // inspector here: otherwise the pane grows while still showing the commit.
+                            tab.reviewTab.isSelected = false
                             tab.selectCommitFromTable(nil)
                             isBottomCollapsed = false
                             isBottomMaximized = false

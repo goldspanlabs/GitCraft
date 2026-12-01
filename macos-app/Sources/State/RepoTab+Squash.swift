@@ -23,6 +23,7 @@ extension RepoTab {
         let isSameSelection = rows.map(\.oidHex) == selectedCommits.map(\.oidHex)
         selectedCommits = rows
         guard !isSameSelection else { return }
+        reviewTab.isSelected = false
         selectedCommit = nil
         commitDetail = nil
         loadedDetailOid = nil
