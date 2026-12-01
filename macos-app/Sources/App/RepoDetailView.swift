@@ -158,7 +158,7 @@ struct RepoDetailView: View {
                         onGitDrop: { tab.receiveGitDrop($0, target: $1, option: $2) },
                         onEndGitDrag: { tab.showGitDragHint(nil) },
                         reviewEnabled: { AgentModel.shared.isEnabled },
-                        onReviewBranch: { tab.presentReview($0) }
+                        onReviewBranch: { branch in Task { await tab.presentReview(branch) } }
                     )
 
                     if let hint = tab.gitDragHint {

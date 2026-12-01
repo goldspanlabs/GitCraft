@@ -3,7 +3,6 @@ import SwiftUI
 /// Starts a review of one branch: what to compare it against, and how much effort to spend.
 struct ReviewStartSheet: View {
     private let tab: RepoTab
-    private let session: RepoSession
     @StateObject private var model: ReviewStartModel
     @ObservedObject private var agents: AgentModel
     @Environment(\.dismiss) private var dismiss
@@ -14,10 +13,9 @@ struct ReviewStartSheet: View {
     init(tab: RepoTab, branch: ReviewRefChoice, agents: AgentModel? = nil) {
         let agents = agents ?? .shared
         self.tab = tab
-        self.session = tab.session
         _agents = ObservedObject(wrappedValue: agents)
         _model = StateObject(wrappedValue: ReviewStartModel(
-            session: tab.session, repository: tab.mainCheckoutPath, branch: branch, agents: agents))
+            session: tab.session, repository: tab.commonDir, branch: branch, agents: agents))
     }
 
     var body: some View {
@@ -136,8 +134,8 @@ struct ReviewStartSheet: View {
     private func create() {
         Task {
             guard let review = await model.create() else { return }
-            tab.reviewCreated(review, from: session)
             dismiss()
+            await tab.reviewCreated(review)
         }
     }
 }

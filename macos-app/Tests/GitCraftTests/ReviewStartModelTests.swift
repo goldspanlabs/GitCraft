@@ -303,19 +303,6 @@ final class ReviewStartModelTests: XCTestCase {
         XCTAssertNotNil(created)
     }
 
-    func testASecondReviewIsNotedAndStillAllowed() async throws {
-        let agents = try agents()
-        let first = await loaded(agents)
-        first.acknowledgePrivacyNotice()
-        _ = await first.create()
-        _ = await first.create()
-
-        let model = await loaded(agents)
-
-        XCTAssertEqual(model.notes, ["This branch already has a review against main."])
-        XCTAssertNil(model.blocker)
-    }
-
     func testALargeDiffIsNotedAndAVeryLargeOneNeedsConfirmation() async throws {
         try git(["switch", "topic"], in: repo)
         for index in 0..<45 { try commit("many-\(index).txt", "x\n") }

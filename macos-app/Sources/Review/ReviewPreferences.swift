@@ -4,7 +4,7 @@ import Foundation
 struct ReviewPreferences {
     static let basesKey = "reviewBases"
 
-    /// The folder of the repository's main checkout, which all its worktrees share.
+    /// The repository's common Git directory, which all its worktrees share.
     let repository: String
     var defaults: UserDefaults = .standard
 

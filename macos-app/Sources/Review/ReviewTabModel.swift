@@ -31,8 +31,13 @@ final class ReviewTabModel: ObservableObject {
     private var session: RepoSession
     private let defaults: UserDefaults
     private let loader: Loader
-    /// Bumped by every read, so that a late one changes nothing.
+    /// Bumped by every change to what shows, so that a late read of a diff changes nothing.
     private var generation = 0
+    /// Lists are numbered as they are asked for, and none replaces a later one. One that a
+    /// newer request has overtaken still counts if it arrives first, so that whoever awaited
+    /// it sees the reviews.
+    private var listsAsked = 0
+    private var listApplied = 0
 
     init(session: RepoSession, defaults: UserDefaults = .standard, loader: Loader? = nil) {
         self.session = session
@@ -54,14 +59,16 @@ final class ReviewTabModel: ObservableObject {
 
     /// Reads which reviews there are, and the shown one while the tab is selected.
     func reload() async {
-        generation += 1
-        let asked = generation
+        listsAsked += 1
+        let asked = listsAsked
         let session = self.session
         let listed = await Task.detached { try? session.listReviews() }.value
         // A list that cannot be read says nothing about which reviews there are.
-        guard asked == generation, let listed else { return }
+        guard asked > listApplied, let listed else { return }
+        listApplied = asked
         summaries = listed
         guard !listed.isEmpty else {
+            generation += 1
             shownID = nil
             selectedPath = nil
             content = .none
@@ -73,6 +80,7 @@ final class ReviewTabModel: ObservableObject {
             listed.contains { $0.id == id }
         } ?? listed[0].id
         if next != shownID {
+            generation += 1
             shownID = next
             selectedPath = nil
             content = .none

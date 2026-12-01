@@ -255,7 +255,7 @@ final class RepoTab: ObservableObject, Identifiable {
     /// The repository's shared Git directory, read when the tab opened. Every checkout of the
     /// repository has the same one, so it still identifies the repository after a linked
     /// worktree has been deleted or pruned.
-    private let commonDir: String
+    let commonDir: String
     /// Set while a switch away from a checkout whose folder disappeared is being prepared.
     private var recoveringMissingCheckout = false
     private var recoveryTask: Task<Void, Never>?
