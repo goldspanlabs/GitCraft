@@ -816,6 +816,9 @@ Every review call is now declared in `gitcraft_core.udl`, under the names used t
 - A file listed without its changes can be marked viewed, and the mark lasts until another commit is shown.
 - A file listed without its changes says why (`not_stored_reason`), as the preview does. A snapshot saved before reasons were recorded has none.
 - `abandoned_review_worktrees` returns each worktree's run id, folder, last change, and the review and branch it was made for when a run on record says. It does not measure size.
+- A review with a run in progress, in this or another GitCraft, cannot be deleted.
+- A review read through the app needs review again once its branch has new commits.
+- Before any successful review, exports name and place comments on the first snapshot, as the view does.
 - `review_changes_since_last` gives the diff from the last reviewed commit to the branch, or one of four reasons it cannot.
 - A new comment's title is the first line of its text, cut to 120 characters.
 - A follow-up is refused for a message already delivered.

@@ -1,11 +1,12 @@
-use std::path::PathBuf;
+use std::{fs, os::unix::io::AsRawFd, path::PathBuf};
 
 use super::*;
 use crate::{
     agents::RunState,
     review::{
-        test_support::*, Review, ReviewCommentOrigin, ReviewCommentPatch, ReviewCommentStatus,
-        ReviewDecision, ReviewMessageState, ReviewSeverity, ReviewState, ReviewViewedFile,
+        lifecycle::new_run, test_support::*, Review, ReviewCommentOrigin, ReviewCommentPatch,
+        ReviewCommentStatus, ReviewDecision, ReviewMessageState, ReviewPhase, ReviewRunKind,
+        ReviewSeverity, ReviewState, ReviewViewedFile,
     },
 };
 
@@ -235,4 +236,86 @@ fn a_left_over_worktree_no_run_knows_has_no_review() {
     let left = session.abandoned_review_worktrees().unwrap();
     assert_eq!(left[0].run_id, "left-over");
     assert_eq!((&left[0].review_id, &left[0].branch), (&None, &None));
+}
+
+#[test]
+fn a_review_with_a_run_in_progress_cannot_be_deleted() {
+    let (repo, session, review) = reviewed_fixture();
+    // Another GitCraft's run.
+    let other = "f".repeat(32);
+    let owners = repo.path().join(".git/gitcraft/owners");
+    fs::create_dir_all(&owners).unwrap();
+    let held = fs::File::create(owners.join(&other)).unwrap();
+    // SAFETY: the descriptor is open for as long as `held` is.
+    assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let run = session
+        .review_store()
+        .record_run(
+            &review.id,
+            new_run(
+                ReviewRunKind::Review,
+                (&review.head_oid, &review.base_oid, &review.merge_base_oid),
+                other,
+            ),
+        )
+        .unwrap();
+    session
+        .create_review_worktree(&run.id, &review.head_oid)
+        .unwrap();
+    assert!(session.delete_review(&review.id).is_err());
+    assert_eq!(session.list_reviews().unwrap().len(), 1);
+    // A newer GitCraft's records may differ, but its running run still counts.
+    let folder = repo.path().join(".git/gitcraft/reviews").join(&review.id);
+    let runs = fs::read_to_string(folder.join("runs.json")).unwrap();
+    let newer = runs.replacen("\"schema_version\": 1", "\"schema_version\": 99", 1);
+    let newer = newer.replacen("\"schema_version\":1", "\"schema_version\":99", 1);
+    assert_ne!(newer, runs);
+    fs::write(folder.join("runs.json"), newer).unwrap();
+    assert!(session.delete_review(&review.id).is_err());
+    release(held);
+    session.delete_review(&review.id).unwrap();
+}
+
+#[test]
+fn a_review_whose_records_are_damaged_can_still_be_deleted() {
+    let (repo, session, review) = reviewed_fixture();
+    let folder = repo.path().join(".git/gitcraft/reviews").join(&review.id);
+    fs::write(folder.join("runs.json"), "not json").unwrap();
+    session.delete_review(&review.id).unwrap();
+}
+
+#[test]
+fn exports_name_the_diff_shown_after_a_first_review_fails() {
+    let (repo, session, review) = reviewed_fixture();
+    move_topic(repo.path());
+    let run = session.prepare_review_run(&review.id, options()).unwrap();
+    finish(&session, &review, &run, done(RunState::Cancelled, ""));
+    session
+        .add_review_comment(&review.id, new_comment("Mine"))
+        .unwrap();
+    let shown = &review.head_oid[..7];
+    for export in [
+        session.export_review_markdown(&review.id, None).unwrap(),
+        session.export_review_prompt(&review.id, None).unwrap(),
+    ] {
+        assert!(export.contains(shown), "{export}");
+        assert!(!export.contains("outdated"), "{export}");
+    }
+}
+
+#[test]
+fn a_branch_with_new_commits_needs_review_again() {
+    let (repo, session, review, _) = reviewed();
+    session
+        .finish_review(&review.id, ReviewDecision::Approve, String::new())
+        .unwrap();
+    let phase = || session.read_review(&review.id).unwrap().phase;
+    assert_eq!(phase(), ReviewPhase::Ready);
+    move_topic(repo.path());
+    assert_eq!(phase(), ReviewPhase::NeedsReview);
+    let view = session.review_view(&review.id).unwrap();
+    assert_eq!(view.detail.phase, ReviewPhase::NeedsReview);
+    // With the branch gone there is nothing newer to review.
+    git(repo.path(), &["branch", "-qD", "topic"]);
+    assert_eq!(phase(), ReviewPhase::Ready);
 }

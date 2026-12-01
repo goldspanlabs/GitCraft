@@ -718,12 +718,48 @@ impl ReviewStore {
     pub fn delete_review(&self, id: &str) -> Result<(), GitCraftError> {
         let dir = self.review_dir(id)?;
         let _guard = self.lock()?;
+        self.remove_review(id, &dir)
+    }
+
+    /// `delete_review`, refused while a run whose owner is alive is in progress. Its record is
+    /// what says its worktree is in use. The check and the removal share the lock, so a run
+    /// cannot start between them.
+    pub fn delete_idle_review(
+        &self,
+        id: &str,
+        alive: &dyn Fn(&str) -> bool,
+    ) -> Result<(), GitCraftError> {
+        let dir = self.review_dir(id)?;
+        let _guard = self.lock()?;
+        match fs::read(dir.join("runs.json")) {
+            // Read loosely, so that a newer GitCraft's running run is seen. Records too
+            // damaged to read say nothing, and must not keep a review from being removed.
+            Ok(bytes) => {
+                let runs: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+                let busy = runs["items"].as_array().into_iter().flatten().any(|run| {
+                    matches!(run["state"].as_str(), Some("queued" | "running"))
+                        && run["owner"].as_str().is_some_and(alive)
+                });
+                if busy {
+                    return Err(GitCraftError::message(
+                        "This review has a run in progress. Cancel it first.",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(GitCraftError::from_display(err)),
+        }
+        self.remove_review(id, &dir)
+    }
+
+    /// For callers that hold the lock.
+    fn remove_review(&self, id: &str, dir: &Path) -> Result<(), GitCraftError> {
         if !dir.exists() {
             return Err(GitCraftError::message("This review no longer exists."));
         }
         // Renamed first, so a crash while deleting never leaves a review that half opens.
         let doomed = self.reviews_dir().join(format!(".deleting-{id}"));
-        fs::rename(&dir, &doomed).map_err(GitCraftError::from_display)?;
+        fs::rename(dir, &doomed).map_err(GitCraftError::from_display)?;
         let _ = fs::remove_dir_all(&doomed);
         Ok(())
     }

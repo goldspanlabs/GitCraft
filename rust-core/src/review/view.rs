@@ -90,15 +90,14 @@ pub fn files_of(
 ) -> Result<Vec<ReviewViewFile>, GitCraftError> {
     // Each file is parsed by itself, so that the diff view's row limit applies to each and a
     // long file does not hide the ones after it.
-    let sections = split_sections(patch);
-    let by_path: HashMap<String, &str> = sections
-        .iter()
-        .filter_map(|section| {
-            let path = section.lines().next().and_then(path_from_diff_line)?;
-            Some((path, section.as_str()))
-        })
-        .collect();
-    let section_of = |path: &str| by_path.get(path).copied();
+    // A file can have two sections, as when it becomes a link: one removes it and one adds it.
+    let mut by_path: HashMap<String, String> = HashMap::new();
+    for section in split_sections(patch) {
+        if let Some(path) = section.lines().next().and_then(path_from_diff_line) {
+            by_path.entry(path).or_default().push_str(&section);
+        }
+    }
+    let section_of = |path: &str| by_path.get(path).map(String::as_str);
     let inputs: Vec<FocusInput<'_>> = header
         .files
         .iter()

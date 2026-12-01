@@ -514,10 +514,18 @@ pub struct ReviewDetail {
 }
 
 impl ReviewDetail {
-    /// The commit the comments were last reviewed at. `review.head_oid` moves as soon as a
-    /// run starts, and stays there if it fails, so it says less than this.
+    /// The commit whose diff is shown: that of the latest successful review, or of the first
+    /// snapshot before there is one. `review.head_oid` moves as soon as a run starts, and
+    /// stays there if it fails, so it says less than this.
     pub fn reviewed_head(&self) -> &str {
-        latest_review(&self.runs).map_or(&self.review.head_oid, |run| &run.head_oid)
+        match latest_review(&self.runs) {
+            Some(run) => &run.head_oid,
+            None => self
+                .review
+                .snapshots
+                .first()
+                .map_or(&self.review.head_oid, |s| &s.head_oid),
+        }
     }
 }
 

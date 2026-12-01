@@ -303,3 +303,35 @@ fn each_file_without_its_changes_says_why() {
         Some("marked as generated") | None
     ));
 }
+
+#[test]
+fn a_file_that_became_a_link_shows_both_halves_of_the_change() {
+    let (repo, session) = fixture();
+    commit_on_topic(repo.path(), "swap.txt", "was a file\n");
+    git(repo.path(), &["branch", "-q", "old-base", "topic"]);
+    git(repo.path(), &["switch", "-q", "topic"]);
+    fs::remove_file(repo.path().join("swap.txt")).unwrap();
+    std::os::unix::fs::symlink("a.txt", repo.path().join("swap.txt")).unwrap();
+    git(repo.path(), &["add", "-A", "swap.txt"]);
+    git(repo.path(), &["commit", "-qm", "link"]);
+    git(repo.path(), &["switch", "-q", "main"]);
+    let review = session
+        .create_review(topic(), local("old-base"), settings())
+        .unwrap();
+    let view = session.review_view(&review.id).unwrap();
+    let swap = file(&view, "swap.txt");
+    let texts: Vec<&str> = swap.rows.iter().map(|r| r.text.as_str()).collect();
+    assert!(
+        texts.contains(&"-was a file") && texts.contains(&"+a.txt"),
+        "{texts:?}"
+    );
+    let (header, patch) = session
+        .review_store()
+        .read_snapshot(&review.id, &view.merge_base_oid, &view.head_oid)
+        .unwrap();
+    assert_eq!(header.files[0].patch_bytes, patch.len() as u64);
+    // The mark covers the deleted half too.
+    let changed = patch.replace("-was a file", "-was another");
+    let again = files_of(&header, &changed).unwrap();
+    assert_ne!(again[0].diff_hash, swap.diff_hash);
+}

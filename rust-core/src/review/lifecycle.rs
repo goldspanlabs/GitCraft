@@ -9,7 +9,7 @@ use std::{
 
 use super::{
     context::{ContextRequest, ReviewPlan, ReviewPlanProblem, ReviewRefChoice, ReviewRefKind},
-    latest_review, owner,
+    derive_phase, latest_review, owner,
     parse::{parse_follow_up_result, parse_review_result, raw_excerpt, ReviewedFiles},
     prompt::{build_follow_up_prompt, build_review_prompt},
     store::now_ms,
@@ -169,16 +169,25 @@ impl RepoSession {
     }
 
     /// GitCraft's own folder in the repository.
-    fn review_root(&self) -> PathBuf {
+    pub(super) fn review_root(&self) -> PathBuf {
         PathBuf::from(self.common_dir()).join("gitcraft")
     }
 
     /// Reads a review, first failing any run that was left behind by a GitCraft that quit.
+    /// Its phase takes into account where the branch is now.
     pub fn open_review(&self, id: &str) -> Result<ReviewDetail, GitCraftError> {
         let store = self.review_store();
         let root = self.review_root();
         store.fail_abandoned_runs(id, &|owner| owner::is_alive(&root, owner))?;
-        store.read_review(id)
+        let mut detail = store.read_review(id)?;
+        // A branch that has moved since the review needs another. One that is gone, or whose
+        // base cannot be told, leaves the phase as the records have it.
+        let now = context_request(&detail).and_then(|request| self.resolve_choice(&request.branch));
+        if let Ok(head) = now {
+            detail.phase =
+                derive_phase(&detail.review, &detail.runs, &detail.comments, Some(&head));
+        }
+        Ok(detail)
     }
 
     /// Makes a review of `branch` against `base` and keeps the diff as it is now. No agent

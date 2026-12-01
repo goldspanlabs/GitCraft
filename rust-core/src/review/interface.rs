@@ -4,6 +4,7 @@
 use super::{
     context::{ContextRequest, ReviewContextPreview, ReviewRefChoice},
     markdown::{review_as_markdown, review_as_prompt, Selection},
+    owner,
     store::now_ms,
     view::shown_diff,
     FinishedReview, ReviewComment, ReviewCommentOrigin, ReviewCommentPatch, ReviewCommentStatus,
@@ -195,8 +196,11 @@ impl RepoSession {
         self.review_store().set_review_state(review_id, state)
     }
 
+    /// Removes a review. One with a run in progress, here or in another GitCraft, is refused.
     pub fn delete_review(&self, review_id: &str) -> Result<(), GitCraftError> {
-        self.review_store().delete_review(review_id)
+        let root = self.review_root();
+        self.review_store()
+            .delete_idle_review(review_id, &|id| owner::is_alive(&root, id))
     }
 
     pub fn edit_review_comment(

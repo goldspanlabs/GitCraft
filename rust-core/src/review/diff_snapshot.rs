@@ -85,14 +85,13 @@ impl RepoSession {
         }
 
         // Indexed by path once, since a diff can have many thousands of files.
-        let sections = split_sections(&patch);
-        let kept: HashMap<String, usize> = sections
-            .iter()
-            .filter_map(|section| {
-                let path = section.lines().next().and_then(path_from_diff_line)?;
-                Some((path, section.len()))
-            })
-            .collect();
+        // A file can have two sections, as when it becomes a link.
+        let mut kept: HashMap<String, usize> = HashMap::new();
+        for section in split_sections(&patch) {
+            if let Some(path) = section.lines().next().and_then(path_from_diff_line) {
+                *kept.entry(path).or_default() += section.len();
+            }
+        }
         let mut files: Vec<SnapshotFile> = changed
             .iter()
             .map(|file| {
