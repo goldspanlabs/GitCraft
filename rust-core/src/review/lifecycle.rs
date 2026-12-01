@@ -8,14 +8,15 @@ use std::{
 };
 
 use super::{
-    context::{ContextRequest, PlanProblem, RefChoice, RefKind, ReviewPlan},
+    context::{ContextRequest, ReviewPlan, ReviewPlanProblem, ReviewRefChoice, ReviewRefKind},
     latest_review, owner,
     parse::{parse_follow_up_result, parse_review_result, raw_excerpt, ReviewedFiles},
     prompt::{build_follow_up_prompt, build_review_prompt},
     store::now_ms,
-    worktree_run::{ReviewWorktree, TamperFailure},
-    BranchKind, Comment, Message, MessageRole, MessageState, NewReview, Review, ReviewDetail,
-    ReviewRun, ReviewSettings, ReviewStore, RunKind, RunOutcome,
+    worktree_run::{ReviewTamperFailure, ReviewWorktree},
+    NewReview, Review, ReviewBranchKind, ReviewComment, ReviewDetail, ReviewMessage,
+    ReviewMessageRole, ReviewMessageState, ReviewRun, ReviewRunKind, ReviewRunOutcome,
+    ReviewSettings, ReviewStore,
 };
 use crate::{
     agents::{
@@ -45,14 +46,14 @@ pub enum ReviewRunResult {
     /// that failed are listed when the run is first finished.
     Tampered {
         run: ReviewRun,
-        failures: Vec<TamperFailure>,
+        failures: Vec<ReviewTamperFailure>,
     },
 }
 
 fn result_of(run: ReviewRun) -> ReviewRunResult {
     match run.state {
-        RunOutcome::Succeeded => ReviewRunResult::Saved { run },
-        RunOutcome::Tampered => ReviewRunResult::Tampered {
+        ReviewRunOutcome::Succeeded => ReviewRunResult::Saved { run },
+        ReviewRunOutcome::Tampered => ReviewRunResult::Tampered {
             run,
             failures: Vec::new(),
         },
@@ -65,7 +66,7 @@ struct Pending {
     review_id: String,
     tree: ReviewWorktree,
     /// The comments the agent was asked about, as they were sent to it.
-    sent: Vec<Comment>,
+    sent: Vec<ReviewComment>,
     /// The files its findings may name.
     files: ReviewedFiles,
     context_given: bool,
@@ -88,7 +89,7 @@ fn pending_runs() -> MutexGuard<'static, PendingRuns> {
 
 /// A running run's record, before the store gives it an id. `commits` are the head, base, and
 /// merge base.
-fn new_run(kind: RunKind, commits: (&str, &str, &str), owner: String) -> ReviewRun {
+fn new_run(kind: ReviewRunKind, commits: (&str, &str, &str), owner: String) -> ReviewRun {
     ReviewRun {
         id: String::new(),
         review_id: String::new(),
@@ -97,7 +98,7 @@ fn new_run(kind: RunKind, commits: (&str, &str, &str), owner: String) -> ReviewR
         head_oid: commits.0.to_owned(),
         base_oid: commits.1.to_owned(),
         merge_base_oid: commits.2.to_owned(),
-        state: RunOutcome::Running,
+        state: ReviewRunOutcome::Running,
         started_at_ms: Some(now_ms()),
         finished_at_ms: None,
         model_used: None,
@@ -116,14 +117,14 @@ fn new_run(kind: RunKind, commits: (&str, &str, &str), owner: String) -> ReviewR
 /// The branch and base of a review, as the context builder takes them.
 fn context_request(detail: &ReviewDetail) -> Result<ContextRequest, GitCraftError> {
     let review = &detail.review;
-    let base = RefChoice::from_full(&review.base_ref)
+    let base = ReviewRefChoice::from_full(&review.base_ref)
         .ok_or_else(|| GitCraftError::message("The review's base is not a branch or a tag."))?;
     Ok(ContextRequest {
-        branch: RefChoice {
+        branch: ReviewRefChoice {
             name: review.branch.clone(),
             kind: match review.branch_kind {
-                BranchKind::Local => RefKind::Local,
-                BranchKind::Remote => RefKind::Remote,
+                ReviewBranchKind::Local => ReviewRefKind::Local,
+                ReviewBranchKind::Remote => ReviewRefKind::Remote,
             },
         },
         base,
@@ -136,9 +137,9 @@ fn context_request(detail: &ReviewDetail) -> Result<ContextRequest, GitCraftErro
 /// Why a review cannot be made of this plan, if it cannot.
 fn refuse_empty(plan: &ReviewPlan) -> Result<(), GitCraftError> {
     let why = match plan.problem {
-        Some(PlanProblem::UnrelatedHistory) => "The branch and the base share no history.",
-        Some(PlanProblem::NoCommits) => "The branch has no commits beyond the base.",
-        Some(PlanProblem::NoChanges) => "The branch's commits make no change to the base.",
+        Some(ReviewPlanProblem::UnrelatedHistory) => "The branch and the base share no history.",
+        Some(ReviewPlanProblem::NoCommits) => "The branch has no commits beyond the base.",
+        Some(ReviewPlanProblem::NoChanges) => "The branch's commits make no change to the base.",
         None => return Ok(()),
     };
     Err(GitCraftError::message(why))
@@ -167,16 +168,16 @@ impl RepoSession {
     /// runs.
     pub fn create_review(
         &self,
-        branch: RefChoice,
-        base: RefChoice,
+        branch: ReviewRefChoice,
+        base: ReviewRefChoice,
         settings: ReviewSettings,
     ) -> Result<Review, GitCraftError> {
         let plan = self.plan_review(&branch, &base)?;
         refuse_empty(&plan)?;
         let snapshot = self.review_snapshot(&plan)?;
         let branch_kind = match branch.kind {
-            super::context::RefKind::Remote => BranchKind::Remote,
-            _ => BranchKind::Local,
+            super::context::ReviewRefKind::Remote => ReviewBranchKind::Remote,
+            _ => ReviewBranchKind::Local,
         };
         self.review_store().create_review(
             NewReview {
@@ -215,7 +216,7 @@ impl RepoSession {
         let run = store.record_run(
             review_id,
             new_run(
-                RunKind::Review,
+                ReviewRunKind::Review,
                 (&plan.head_oid, &plan.base_oid, &plan.merge_base_oid),
                 owner::current(&self.review_root())?,
             ),
@@ -272,7 +273,7 @@ impl RepoSession {
             .conversation
             .messages
             .iter()
-            .find(|m| m.id == message_id && m.role == MessageRole::User)
+            .find(|m| m.id == message_id && m.role == ReviewMessageRole::User)
             .cloned()
             .ok_or_else(gone)?;
         let comment = message
@@ -289,18 +290,18 @@ impl RepoSession {
         let plan = self.plan_commits(&reviewed.head_oid, &reviewed.base_oid)?;
         refuse_empty(&plan)?;
         // The thread up to now. Messages still waiting have turns of their own.
-        let thread: Vec<Message> = detail
+        let thread: Vec<ReviewMessage> = detail
             .conversation
             .messages
             .iter()
-            .filter(|m| m.id != message_id && m.state != MessageState::Queued)
+            .filter(|m| m.id != message_id && m.state != ReviewMessageState::Queued)
             .cloned()
             .collect();
 
         let run = self.review_store().record_run(
             review_id,
             new_run(
-                RunKind::FollowUp,
+                ReviewRunKind::FollowUp,
                 (&plan.head_oid, &plan.base_oid, &plan.merge_base_oid),
                 owner::current(&self.review_root())?,
             ),
@@ -349,7 +350,7 @@ impl RepoSession {
                 let _ = self.review_store().update_run(
                     review_id,
                     ReviewRun {
-                        state: RunOutcome::Failed,
+                        state: ReviewRunOutcome::Failed,
                         finished_at_ms: Some(now_ms()),
                         error: Some(err.to_string()),
                         ..run
@@ -455,7 +456,7 @@ impl RepoSession {
             finished_at_ms: Some(now_ms()),
             ..run
         };
-        let end = |state: RunOutcome, error: Option<String>, raw_output: Option<String>| {
+        let end = |state: ReviewRunOutcome, error: Option<String>, raw_output: Option<String>| {
             let ended = ReviewRun {
                 state,
                 error,
@@ -467,7 +468,7 @@ impl RepoSession {
         };
         if !verdict.is_clean() {
             let details: Vec<&str> = verdict.failures.iter().map(|f| f.detail.as_str()).collect();
-            let ended = end(RunOutcome::Tampered, Some(details.join(" ")), None)?;
+            let ended = end(ReviewRunOutcome::Tampered, Some(details.join(" ")), None)?;
             return Ok(ReviewRunResult::Tampered {
                 run: ended,
                 failures: verdict.failures,
@@ -479,26 +480,26 @@ impl RepoSession {
             })
         };
         match snapshot.state {
-            RunState::Cancelled => return failed(RunOutcome::Cancelled, snapshot.error),
-            RunState::TimedOut => return failed(RunOutcome::TimedOut, snapshot.error),
-            RunState::Failed => return failed(RunOutcome::Failed, snapshot.error),
+            RunState::Cancelled => return failed(ReviewRunOutcome::Cancelled, snapshot.error),
+            RunState::TimedOut => return failed(ReviewRunOutcome::TimedOut, snapshot.error),
+            RunState::Failed => return failed(ReviewRunOutcome::Failed, snapshot.error),
             RunState::Succeeded | RunState::Queued | RunState::Running => {}
         }
         let unreadable = |text: Option<String>| {
             let error = "The agent's answer could not be read.".to_owned();
             let raw = text.as_deref().map(raw_excerpt);
             Ok(ReviewRunResult::Failed {
-                run: end(RunOutcome::Failed, Some(error), raw)?,
+                run: end(ReviewRunOutcome::Failed, Some(error), raw)?,
             })
         };
         let Some(text) = snapshot.result_text else {
             return unreadable(None);
         };
         if let Some(message_id) = &pending.message_id {
-            let still_there = |c: &&Comment| detail.comments.iter().any(|now| now.id == c.id);
+            let still_there = |c: &&ReviewComment| detail.comments.iter().any(|now| now.id == c.id);
             let Some(comment) = pending.sent.first().filter(still_there) else {
                 return failed(
-                    RunOutcome::Failed,
+                    ReviewRunOutcome::Failed,
                     Some("The comment this reply was about no longer exists.".into()),
                 );
             };
@@ -507,7 +508,7 @@ impl RepoSession {
                 return unreadable(Some(text));
             }
             let succeeded = ReviewRun {
-                state: RunOutcome::Succeeded,
+                state: ReviewRunOutcome::Succeeded,
                 ..run.clone()
             };
             let ended = store.apply_follow_up(review_id, succeeded, parsed, message_id)?;
@@ -521,7 +522,7 @@ impl RepoSession {
             return unreadable(parsed.unparsed_text);
         }
         let succeeded = ReviewRun {
-            state: RunOutcome::Succeeded,
+            state: ReviewRunOutcome::Succeeded,
             ..run.clone()
         };
         let sent: Vec<String> = pending.sent.iter().map(|c| c.id.clone()).collect();
@@ -620,7 +621,7 @@ impl RepoSession {
 }
 
 /// The comments of `ids`, in that order.
-fn sent_comments(comments: &[Comment], ids: &[String]) -> Vec<Comment> {
+fn sent_comments(comments: &[ReviewComment], ids: &[String]) -> Vec<ReviewComment> {
     ids.iter()
         .filter_map(|id| comments.iter().find(|c| &c.id == id).cloned())
         .collect()

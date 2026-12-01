@@ -17,7 +17,7 @@ fn settings() -> ReviewSettings {
             effort: None,
             depth: ReviewDepth::Standard,
         },
-        focus: FocusToggles::default(),
+        focus: ReviewFocusToggles::default(),
         context_text: "Ticket: make login faster".into(),
     }
 }
@@ -25,7 +25,7 @@ fn settings() -> ReviewSettings {
 fn new_review() -> NewReview {
     NewReview {
         branch: "feature-x".into(),
-        branch_kind: BranchKind::Local,
+        branch_kind: ReviewBranchKind::Local,
         base_ref: "main".into(),
         base_oid: BASE.into(),
         merge_base_oid: MERGE_BASE.into(),
@@ -66,7 +66,7 @@ fn make(store: &ReviewStore) -> Review {
         .unwrap()
 }
 
-fn run(kind: RunKind, state: RunOutcome, head: &str) -> ReviewRun {
+fn run(kind: ReviewRunKind, state: ReviewRunOutcome, head: &str) -> ReviewRun {
     ReviewRun {
         id: String::new(),
         review_id: String::new(),
@@ -91,8 +91,8 @@ fn run(kind: RunKind, state: RunOutcome, head: &str) -> ReviewRun {
     }
 }
 
-fn comment(origin: CommentOrigin, run_id: Option<&str>) -> Comment {
-    Comment {
+fn comment(origin: ReviewCommentOrigin, run_id: Option<&str>) -> ReviewComment {
+    ReviewComment {
         id: String::new(),
         review_id: String::new(),
         run_id: run_id.map(str::to_owned),
@@ -101,13 +101,13 @@ fn comment(origin: CommentOrigin, run_id: Option<&str>) -> Comment {
         path: "src/auth.rs".into(),
         line_start: 10,
         line_end: 12,
-        severity: Severity::High,
+        severity: ReviewSeverity::High,
         category: "security".into(),
         title: "Token compared with ==".into(),
         rationale: "Use a constant-time comparison.".into(),
         suggested_patch: None,
         confidence: Some(0.8),
-        status: CommentStatus::Open,
+        status: ReviewCommentStatus::Open,
         resolved_by: None,
         reopened_at_ms: None,
         checks: vec![],
@@ -116,15 +116,15 @@ fn comment(origin: CommentOrigin, run_id: Option<&str>) -> Comment {
     }
 }
 
-fn message(text: &str) -> Message {
-    Message {
+fn message(text: &str) -> ReviewMessage {
+    ReviewMessage {
         id: String::new(),
         review_id: String::new(),
-        role: MessageRole::User,
-        kind: MessageKind::Text,
+        role: ReviewMessageRole::User,
+        kind: ReviewMessageKind::Text,
         text: text.into(),
         pointer: None,
-        state: MessageState::Sent,
+        state: ReviewMessageState::Sent,
         run_id: None,
         created_at_ms: 0,
     }
@@ -184,7 +184,7 @@ fn a_review_can_be_created_read_and_listed() {
     assert_eq!(review.state, ReviewState::Active);
     assert_eq!(
         review.snapshots,
-        vec![SnapshotKey {
+        vec![ReviewSnapshotKey {
             merge_base_oid: MERGE_BASE.to_owned(),
             head_oid: HEAD.to_owned()
         }]
@@ -273,7 +273,7 @@ fn settings_changes_never_touch_the_branch_or_base() {
     let after = store.read_review(&review.id).unwrap().review;
     assert_eq!(after.settings.agent.adapter, "codex");
     assert_eq!(after.branch, "feature-x");
-    assert_eq!(after.branch_kind, BranchKind::Local);
+    assert_eq!(after.branch_kind, ReviewBranchKind::Local);
     assert_eq!(after.base_ref, "main");
 }
 
@@ -284,10 +284,10 @@ fn a_later_run_records_the_moved_base_and_keeps_the_base_ref() {
     let first = store
         .record_run(
             &review.id,
-            run(RunKind::Review, RunOutcome::Succeeded, HEAD),
+            run(ReviewRunKind::Review, ReviewRunOutcome::Succeeded, HEAD),
         )
         .unwrap();
-    let mut second = run(RunKind::Review, RunOutcome::Running, NEW_HEAD);
+    let mut second = run(ReviewRunKind::Review, ReviewRunOutcome::Running, NEW_HEAD);
     second.base_oid = NEW_HEAD.into();
     let second = store.record_run(&review.id, second).unwrap();
 
@@ -466,7 +466,7 @@ fn writers_in_the_same_repository_do_not_lose_each_others_comments() {
     let run = store
         .record_run(
             &review.id,
-            run(RunKind::Review, RunOutcome::Succeeded, HEAD),
+            run(ReviewRunKind::Review, ReviewRunOutcome::Succeeded, HEAD),
         )
         .unwrap();
     let store = Arc::new(store);
@@ -477,7 +477,7 @@ fn writers_in_the_same_repository_do_not_lose_each_others_comments() {
             std::thread::spawn(move || {
                 for _ in 0..10 {
                     store
-                        .add_comment(&id, comment(CommentOrigin::Agent, Some(&run_id)))
+                        .add_comment(&id, comment(ReviewCommentOrigin::Agent, Some(&run_id)))
                         .unwrap();
                 }
             })
@@ -501,18 +501,24 @@ fn only_one_run_per_review_may_be_active() {
     let (_dir, store) = store();
     let review = make(&store);
     let first = store
-        .record_run(&review.id, run(RunKind::Review, RunOutcome::Running, HEAD))
+        .record_run(
+            &review.id,
+            run(ReviewRunKind::Review, ReviewRunOutcome::Running, HEAD),
+        )
         .unwrap();
     assert_eq!(
         store.read_review(&review.id).unwrap().phase,
         ReviewPhase::Reviewing
     );
     assert!(store
-        .record_run(&review.id, run(RunKind::FollowUp, RunOutcome::Queued, HEAD))
+        .record_run(
+            &review.id,
+            run(ReviewRunKind::FollowUp, ReviewRunOutcome::Queued, HEAD)
+        )
         .is_err());
 
     let mut done = first.clone();
-    done.state = RunOutcome::Succeeded;
+    done.state = ReviewRunOutcome::Succeeded;
     done.finished_at_ms = Some(42);
     let done = store
         .apply_review_result(&review.id, done, parsed(vec![], 0), &[])
@@ -526,12 +532,15 @@ fn only_one_run_per_review_may_be_active() {
         Some(42)
     );
     assert!(store
-        .record_run(&review.id, run(RunKind::FollowUp, RunOutcome::Queued, HEAD))
+        .record_run(
+            &review.id,
+            run(ReviewRunKind::FollowUp, ReviewRunOutcome::Queued, HEAD)
+        )
         .is_ok());
 
     // A finished run cannot be brought back to life.
     let mut revived = done;
-    revived.state = RunOutcome::Running;
+    revived.state = ReviewRunOutcome::Running;
     assert!(store.update_run(&review.id, revived).is_err());
 }
 
@@ -542,7 +551,7 @@ fn a_run_with_a_bad_commit_id_is_refused() {
     assert!(store
         .record_run(
             &review.id,
-            run(RunKind::Review, RunOutcome::Running, "HEAD")
+            run(ReviewRunKind::Review, ReviewRunOutcome::Running, "HEAD")
         )
         .is_err());
 }
@@ -558,7 +567,7 @@ fn a_new_snapshot_for_a_later_head_is_kept_next_to_the_first() {
         .add_snapshot(&review.id, snapshot_for(NEW_HEAD))
         .unwrap();
     let after = store.read_review(&review.id).unwrap().review;
-    let key = |head: &str| SnapshotKey {
+    let key = |head: &str| ReviewSnapshotKey {
         merge_base_oid: MERGE_BASE.to_owned(),
         head_oid: head.to_owned(),
     };
@@ -616,12 +625,12 @@ fn a_file_that_was_replaced_before_the_lock_was_taken_is_not_moved_aside() {
     // one there. The good one must stay.
     fs::write(&path, b"{ valid json now, replaced }").unwrap_or_default();
     fs::write(&path, br#"{"schema_version":1,"items":[]}"#).unwrap();
-    store.quarantine::<ListFile<Comment>>(&path, false);
+    store.quarantine::<ListFile<ReviewComment>>(&path, false);
     assert!(path.exists(), "a good file was moved aside");
 
     // A file that is still damaged is moved, and kept.
     fs::write(&path, b"{ not json").unwrap();
-    store.quarantine::<ListFile<Comment>>(&path, false);
+    store.quarantine::<ListFile<ReviewComment>>(&path, false);
     assert!(!path.exists());
     let kept = fs::read_dir(path.parent().unwrap())
         .unwrap()
@@ -668,7 +677,7 @@ fn quarantining_without_the_lock_waits_for_a_writer_and_does_not_deadlock_one_th
 fn a_finished_run_cannot_be_changed_even_to_the_same_outcome() {
     let (_dir, store) = store();
     let review = make(&store);
-    let mut done = run(RunKind::Review, RunOutcome::Succeeded, HEAD);
+    let mut done = run(ReviewRunKind::Review, ReviewRunOutcome::Succeeded, HEAD);
     done.finished_at_ms = Some(10);
     done.summary = Some("original".into());
     let done = store.record_run(&review.id, done).unwrap();
@@ -680,9 +689,9 @@ fn a_finished_run_cannot_be_changed_even_to_the_same_outcome() {
     for change in [
         |r: &mut ReviewRun| r.summary = Some("rewritten".into()),
         |r: &mut ReviewRun| r.head_oid = NEW_HEAD.into(),
-        |r: &mut ReviewRun| r.kind = RunKind::FollowUp,
+        |r: &mut ReviewRun| r.kind = ReviewRunKind::FollowUp,
         |r: &mut ReviewRun| r.finished_at_ms = Some(99),
-        |r: &mut ReviewRun| r.state = RunOutcome::Failed,
+        |r: &mut ReviewRun| r.state = ReviewRunOutcome::Failed,
     ] {
         let mut changed = done.clone();
         change(&mut changed);
@@ -695,17 +704,22 @@ fn a_finished_run_cannot_be_changed_even_to_the_same_outcome() {
 
 // ----- accepting a proposal can be retried after a crash -----
 
-fn proposal(run_id: &str, kind: ProposalKind, target: Option<&str>, title: &str) -> Proposal {
-    Proposal {
+fn proposal(
+    run_id: &str,
+    kind: ReviewProposalKind,
+    target: Option<&str>,
+    title: &str,
+) -> ReviewProposal {
+    ReviewProposal {
         id: String::new(),
         review_id: String::new(),
         run_id: run_id.into(),
         kind,
         target_comment_id: target.map(str::to_owned),
-        new_title: (kind == ProposalKind::Revise).then(|| title.to_owned()),
+        new_title: (kind == ReviewProposalKind::Revise).then(|| title.to_owned()),
         new_rationale: None,
         new_severity: None,
-        state: ProposalState::Pending,
+        state: ReviewProposalState::Pending,
     }
 }
 
@@ -728,7 +742,7 @@ fn a_revision_is_not_applied_again_over_a_later_change() {
             &review.id,
             proposal(
                 &run.id,
-                ProposalKind::Revise,
+                ReviewProposalKind::Revise,
                 Some(&comment.id),
                 "Reviewer's title",
             ),
@@ -745,7 +759,7 @@ fn a_revision_is_not_applied_again_over_a_later_change() {
             &review.id,
             proposal(
                 &run.id,
-                ProposalKind::Revise,
+                ReviewProposalKind::Revise,
                 Some(&comment.id),
                 "Later title",
             ),
@@ -759,7 +773,7 @@ fn a_revision_is_not_applied_again_over_a_later_change() {
     assert_eq!(detail.comments[0].title, "Later title");
     assert_eq!(
         detail.conversation.proposals[0].state,
-        ProposalState::Accepted
+        ReviewProposalState::Accepted
     );
 }
 
@@ -770,7 +784,7 @@ fn the_record_of_applied_proposals_survives_other_comment_changes() {
     let withdraw = store
         .append_proposal(
             &review.id,
-            proposal(&run.id, ProposalKind::Withdraw, Some(&comment.id), ""),
+            proposal(&run.id, ReviewProposalKind::Withdraw, Some(&comment.id), ""),
         )
         .unwrap();
     store
@@ -779,7 +793,7 @@ fn the_record_of_applied_proposals_survives_other_comment_changes() {
     // Ordinary writes to the same file must keep the record.
     store.add_comment(&review.id, comment_for(&run.id)).unwrap();
     store
-        .set_comment_status(&review.id, &comment.id, CommentStatus::Open)
+        .set_comment_status(&review.id, &comment.id, ReviewCommentStatus::Open)
         .unwrap();
     lose_last_conversation_line(&dir, &review.id);
     // Still marked as applied: rejecting is refused, and accepting does not withdraw it again.
@@ -793,27 +807,30 @@ fn the_record_of_applied_proposals_survives_other_comment_changes() {
     let kept = detail.comments.iter().find(|c| c.id == comment.id).unwrap();
     assert_eq!(
         kept.status,
-        CommentStatus::Open,
+        ReviewCommentStatus::Open,
         "not withdrawn a second time"
     );
 }
 
-fn comment_for(run_id: &str) -> Comment {
-    comment(CommentOrigin::Agent, Some(run_id))
+fn comment_for(run_id: &str) -> ReviewComment {
+    comment(ReviewCommentOrigin::Agent, Some(run_id))
 }
 
 // ----- comments and triage -----
 
-fn review_with_agent_comment(store: &ReviewStore) -> (Review, ReviewRun, Comment) {
+fn review_with_agent_comment(store: &ReviewStore) -> (Review, ReviewRun, ReviewComment) {
     let review = make(store);
     let run = store
         .record_run(
             &review.id,
-            run(RunKind::Review, RunOutcome::Succeeded, HEAD),
+            run(ReviewRunKind::Review, ReviewRunOutcome::Succeeded, HEAD),
         )
         .unwrap();
     let comment = store
-        .add_comment(&review.id, comment(CommentOrigin::Agent, Some(&run.id)))
+        .add_comment(
+            &review.id,
+            comment(ReviewCommentOrigin::Agent, Some(&run.id)),
+        )
         .unwrap();
     (review, run, comment)
 }
@@ -835,7 +852,7 @@ fn the_store_assigns_ids_and_times_to_comments() {
 fn comments_that_point_outside_the_repository_or_make_no_sense_are_refused() {
     let (_dir, store) = store();
     let (review, run, _) = review_with_agent_comment(&store);
-    type Change = Box<dyn Fn(&mut Comment)>;
+    type Change = Box<dyn Fn(&mut ReviewComment)>;
     let cases: Vec<Change> = vec![
         Box::new(|c| c.path = "../x".into()),
         Box::new(|c| c.path = "/etc/passwd".into()),
@@ -854,15 +871,18 @@ fn comments_that_point_outside_the_repository_or_make_no_sense_are_refused() {
         Box::new(|c| c.run_id = Some("e".repeat(32))),
     ];
     for (i, change) in cases.iter().enumerate() {
-        let mut c = comment(CommentOrigin::Agent, Some(&run.id));
+        let mut c = comment(ReviewCommentOrigin::Agent, Some(&run.id));
         change(&mut c);
         assert!(store.add_comment(&review.id, c).is_err(), "case {i}");
     }
     // A comment you wrote must not claim a run, and a whole-file comment is fine.
     assert!(store
-        .add_comment(&review.id, comment(CommentOrigin::Human, Some(&run.id)))
+        .add_comment(
+            &review.id,
+            comment(ReviewCommentOrigin::Human, Some(&run.id))
+        )
         .is_err());
-    let mut file_level = comment(CommentOrigin::Human, None);
+    let mut file_level = comment(ReviewCommentOrigin::Human, None);
     file_level.line_start = 0;
     file_level.line_end = 0;
     assert!(store.add_comment(&review.id, file_level).is_ok());
@@ -873,7 +893,7 @@ fn a_comment_that_does_not_exist_cannot_be_resolved() {
     let (_dir, store) = store();
     let review = make(&store);
     assert!(store
-        .set_comment_status(&review.id, &"f".repeat(32), CommentStatus::Resolved)
+        .set_comment_status(&review.id, &"f".repeat(32), ReviewCommentStatus::Resolved)
         .is_err());
 }
 
@@ -882,7 +902,7 @@ fn only_a_comment_you_wrote_can_be_removed() {
     let (_dir, store) = store();
     let (review, _run, agent) = review_with_agent_comment(&store);
     let mine = store
-        .add_comment(&review.id, comment(CommentOrigin::Human, None))
+        .add_comment(&review.id, comment(ReviewCommentOrigin::Human, None))
         .unwrap();
     assert!(store.delete_human_comment(&review.id, &agent.id).is_err());
     store.delete_human_comment(&review.id, &mine.id).unwrap();
@@ -948,7 +968,7 @@ fn messages_are_kept_in_order_and_a_queued_one_can_be_delivered() {
     let review = make(&store);
     let on = thread(&store, &review.id);
     let mut queued = message_on(&on, "Check the migration");
-    queued.state = MessageState::Queued;
+    queued.state = ReviewMessageState::Queued;
     let queued = store.append_message(&review.id, queued).unwrap();
     store
         .append_message(&review.id, message_on(&on, "And the cache"))
@@ -970,8 +990,11 @@ fn messages_are_kept_in_order_and_a_queued_one_can_be_delivered() {
         .map(|m| m.text.as_str())
         .collect();
     assert_eq!(texts, vec!["Check the migration", "And the cache"]);
-    assert_eq!(conversation.messages[0].state, MessageState::Delivered);
-    assert_eq!(conversation.messages[1].state, MessageState::Sent);
+    assert_eq!(
+        conversation.messages[0].state,
+        ReviewMessageState::Delivered
+    );
+    assert_eq!(conversation.messages[1].state, ReviewMessageState::Sent);
     assert_eq!(conversation.dropped_lines, 0);
 }
 
@@ -1010,20 +1033,20 @@ fn a_proposal_changes_a_comment_only_when_the_user_accepts_it() {
     let proposal = store
         .append_proposal(
             &review.id,
-            Proposal {
+            ReviewProposal {
                 id: String::new(),
                 review_id: String::new(),
                 run_id: run.id.clone(),
-                kind: ProposalKind::Revise,
+                kind: ReviewProposalKind::Revise,
                 target_comment_id: Some(comment.id.clone()),
                 new_title: Some("Revised title".into()),
                 new_rationale: None,
-                new_severity: Some(Severity::Low),
-                state: ProposalState::Accepted, // ignored: the store always starts it pending
+                new_severity: Some(ReviewSeverity::Low),
+                state: ReviewProposalState::Accepted, // ignored: the store always starts it pending
             },
         )
         .unwrap();
-    assert_eq!(proposal.state, ProposalState::Pending);
+    assert_eq!(proposal.state, ReviewProposalState::Pending);
     let before = store.read_review(&review.id).unwrap();
     assert_eq!(
         before.comments[0].title, comment.title,
@@ -1036,11 +1059,11 @@ fn a_proposal_changes_a_comment_only_when_the_user_accepts_it() {
         .unwrap();
     let after = store.read_review(&review.id).unwrap();
     assert_eq!(after.comments[0].title, "Revised title");
-    assert_eq!(after.comments[0].severity, Severity::Low);
+    assert_eq!(after.comments[0].severity, ReviewSeverity::Low);
     assert_eq!(after.comments[0].rationale, comment.rationale);
     assert_eq!(
         after.conversation.proposals[0].state,
-        ProposalState::Accepted
+        ReviewProposalState::Accepted
     );
     assert!(store
         .resolve_proposal(&review.id, &proposal.id, true)
@@ -1054,16 +1077,16 @@ fn a_rejected_proposal_changes_nothing() {
     let proposal = store
         .append_proposal(
             &review.id,
-            Proposal {
+            ReviewProposal {
                 id: String::new(),
                 review_id: String::new(),
                 run_id: run.id,
-                kind: ProposalKind::Withdraw,
+                kind: ReviewProposalKind::Withdraw,
                 target_comment_id: Some(comment.id.clone()),
                 new_title: None,
                 new_rationale: None,
                 new_severity: None,
-                state: ProposalState::Pending,
+                state: ReviewProposalState::Pending,
             },
         )
         .unwrap();
@@ -1071,10 +1094,10 @@ fn a_rejected_proposal_changes_nothing() {
         .resolve_proposal(&review.id, &proposal.id, false)
         .unwrap();
     let after = store.read_review(&review.id).unwrap();
-    assert_eq!(after.comments[0].status, CommentStatus::Open);
+    assert_eq!(after.comments[0].status, ReviewCommentStatus::Open);
     assert_eq!(
         after.conversation.proposals[0].state,
-        ProposalState::Rejected
+        ReviewProposalState::Rejected
     );
 }
 
@@ -1085,7 +1108,7 @@ fn accepting_a_withdrawal_resolves_the_comment_for_the_reviewer() {
     let withdraw = store
         .append_proposal(
             &review.id,
-            proposal(&run.id, ProposalKind::Withdraw, Some(&comment.id), ""),
+            proposal(&run.id, ReviewProposalKind::Withdraw, Some(&comment.id), ""),
         )
         .unwrap();
     store
@@ -1094,7 +1117,7 @@ fn accepting_a_withdrawal_resolves_the_comment_for_the_reviewer() {
     let old = &store.read_review(&review.id).unwrap().comments[0];
     assert_eq!(
         (old.status, old.resolved_by),
-        (CommentStatus::Resolved, Some(Resolver::Agent))
+        (ReviewCommentStatus::Resolved, Some(ReviewResolver::Agent))
     );
 }
 
@@ -1103,20 +1126,20 @@ fn the_reviewer_cannot_change_a_comment_the_user_wrote() {
     let (_dir, store) = store();
     let (review, run, _) = review_with_agent_comment(&store);
     let mine = store
-        .add_comment(&review.id, comment(CommentOrigin::Human, None))
+        .add_comment(&review.id, comment(ReviewCommentOrigin::Human, None))
         .unwrap();
     let result = store.append_proposal(
         &review.id,
-        Proposal {
+        ReviewProposal {
             id: String::new(),
             review_id: String::new(),
             run_id: run.id,
-            kind: ProposalKind::Revise,
+            kind: ReviewProposalKind::Revise,
             target_comment_id: Some(mine.id),
             new_title: Some("x".into()),
             new_rationale: None,
             new_severity: None,
-            state: ProposalState::Pending,
+            state: ReviewProposalState::Pending,
         },
     );
     assert!(result.is_err());
@@ -1132,10 +1155,10 @@ fn the_reviewer_cannot_change_a_comment_the_user_wrote() {
 fn a_proposal_that_names_no_target_or_no_content_is_refused() {
     let (_dir, store) = store();
     let (review, run, _) = review_with_agent_comment(&store);
-    for kind in [ProposalKind::Revise, ProposalKind::Withdraw] {
+    for kind in [ReviewProposalKind::Revise, ReviewProposalKind::Withdraw] {
         let result = store.append_proposal(
             &review.id,
-            Proposal {
+            ReviewProposal {
                 id: String::new(),
                 review_id: String::new(),
                 run_id: run.id.clone(),
@@ -1144,7 +1167,7 @@ fn a_proposal_that_names_no_target_or_no_content_is_refused() {
                 new_title: None,
                 new_rationale: None,
                 new_severity: None,
-                state: ProposalState::Pending,
+                state: ReviewProposalState::Pending,
             },
         );
         assert!(result.is_err(), "{kind:?}");
@@ -1217,7 +1240,7 @@ fn child_process_writer() {
     let store = ReviewStore::open(Path::new(git_dir));
     for _ in 0..15 {
         store
-            .add_comment(id, comment(CommentOrigin::Agent, Some(run_id)))
+            .add_comment(id, comment(ReviewCommentOrigin::Agent, Some(run_id)))
             .unwrap();
     }
 }
@@ -1229,7 +1252,7 @@ fn separate_processes_do_not_lose_each_others_comments() {
     let run = store
         .record_run(
             &review.id,
-            run(RunKind::Review, RunOutcome::Succeeded, HEAD),
+            run(ReviewRunKind::Review, ReviewRunOutcome::Succeeded, HEAD),
         )
         .unwrap();
     let spec = format!("{}|{}|{}", dir.path().display(), review.id, run.id);
@@ -1287,7 +1310,7 @@ fn a_file_of_the_wrong_shape_is_set_aside_so_the_review_can_be_used_again() {
         assert!(store.read_review(&review.id).is_ok(), "{file}");
     }
     store
-        .add_comment(&review.id, comment(CommentOrigin::Human, None))
+        .add_comment(&review.id, comment(ReviewCommentOrigin::Human, None))
         .unwrap();
 }
 
@@ -1372,7 +1395,7 @@ fn a_run_saved_before_the_review_file_still_moves_the_review_to_its_head() {
     let first = store
         .record_run(
             &review.id,
-            run(RunKind::Review, RunOutcome::Succeeded, HEAD),
+            run(ReviewRunKind::Review, ReviewRunOutcome::Succeeded, HEAD),
         )
         .unwrap();
     assert_eq!(
@@ -1387,7 +1410,7 @@ fn a_run_saved_before_the_review_file_still_moves_the_review_to_its_head() {
     let second = store
         .record_run(
             &review.id,
-            run(RunKind::Review, RunOutcome::Failed, NEW_HEAD),
+            run(ReviewRunKind::Review, ReviewRunOutcome::Failed, NEW_HEAD),
         )
         .unwrap();
     fs::write(&review_file, before).unwrap();
@@ -1416,13 +1439,17 @@ fn a_follow_up_run_does_not_move_the_review() {
     store
         .record_run(
             &review.id,
-            run(RunKind::Review, RunOutcome::Succeeded, HEAD),
+            run(ReviewRunKind::Review, ReviewRunOutcome::Succeeded, HEAD),
         )
         .unwrap();
     store
         .record_run(
             &review.id,
-            run(RunKind::FollowUp, RunOutcome::Succeeded, NEW_HEAD),
+            run(
+                ReviewRunKind::FollowUp,
+                ReviewRunOutcome::Succeeded,
+                NEW_HEAD,
+            ),
         )
         .unwrap();
     assert_eq!(store.read_review(&review.id).unwrap().review.head_oid, HEAD);
@@ -1491,7 +1518,7 @@ fn a_conversation_from_before_there_was_a_header_still_reads_and_can_be_added_to
     let review = make(&store);
     let on = thread(&store, &review.id);
     // The file an earlier build wrote: entries only, no header line.
-    let entry = ConversationEntry::Message(Message {
+    let entry = ConversationEntry::Message(ReviewMessage {
         id: "d".repeat(32),
         review_id: review.id.clone(),
         ..message("an old message")
@@ -1526,7 +1553,7 @@ fn a_first_message_that_mentions_the_header_key_is_an_ordinary_message() {
     let review = make(&store);
     let on = thread(&store, &review.id);
     // A conversation from before there was a header, whose first message is about the key.
-    let first = ConversationEntry::Message(Message {
+    let first = ConversationEntry::Message(ReviewMessage {
         id: "e".repeat(32),
         review_id: review.id.clone(),
         ..message("Why does the file say conversation_schema_version at the top?")
@@ -1559,7 +1586,7 @@ fn a_first_message_that_mentions_the_header_key_is_an_ordinary_message() {
     );
 
     // Nor is a message that mentions the key with a number after it.
-    let tricky = ConversationEntry::Message(Message {
+    let tricky = ConversationEntry::Message(ReviewMessage {
         id: "f".repeat(32),
         review_id: review.id.clone(),
         ..message(&format!(
@@ -1593,20 +1620,23 @@ fn resolving_and_reopening_records_who_and_when() {
     let (_d, store) = store();
     let review = make(&store);
     let c = store
-        .add_comment(&review.id, comment(CommentOrigin::Human, None))
+        .add_comment(&review.id, comment(ReviewCommentOrigin::Human, None))
         .unwrap();
     let done = store
-        .set_comment_status(&review.id, &c.id, CommentStatus::Resolved)
+        .set_comment_status(&review.id, &c.id, ReviewCommentStatus::Resolved)
         .unwrap();
     assert_eq!(
         (done.status, done.resolved_by),
-        (CommentStatus::Resolved, Some(Resolver::User))
+        (ReviewCommentStatus::Resolved, Some(ReviewResolver::User))
     );
     assert_eq!(done.reopened_at_ms, None);
     let open = store
-        .set_comment_status(&review.id, &c.id, CommentStatus::Open)
+        .set_comment_status(&review.id, &c.id, ReviewCommentStatus::Open)
         .unwrap();
-    assert_eq!((open.status, open.resolved_by), (CommentStatus::Open, None));
+    assert_eq!(
+        (open.status, open.resolved_by),
+        (ReviewCommentStatus::Open, None)
+    );
     assert!(open.reopened_at_ms.is_some());
 }
 
@@ -1614,7 +1644,7 @@ fn resolving_and_reopening_records_who_and_when() {
 fn only_your_own_comment_can_be_edited() {
     let (_d, store) = store();
     let (review, _run, theirs) = review_with_agent_comment(&store);
-    let patch = CommentPatch {
+    let patch = ReviewCommentPatch {
         title: Some("New".into()),
         ..Default::default()
     };
@@ -1622,7 +1652,7 @@ fn only_your_own_comment_can_be_edited() {
         .update_comment(&review.id, &theirs.id, patch.clone())
         .is_err());
     let mine = store
-        .add_comment(&review.id, comment(CommentOrigin::Human, None))
+        .add_comment(&review.id, comment(ReviewCommentOrigin::Human, None))
         .unwrap();
     assert_eq!(
         store
@@ -1639,7 +1669,7 @@ fn a_message_belongs_to_a_comment_thread() {
     let review = make(&store);
     assert!(store.append_message(&review.id, message("hello")).is_err());
     let c = store
-        .add_comment(&review.id, comment(CommentOrigin::Human, None))
+        .add_comment(&review.id, comment(ReviewCommentOrigin::Human, None))
         .unwrap();
     assert!(store
         .append_message(&review.id, message_on(&"0".repeat(32), "hello"))
@@ -1652,14 +1682,14 @@ fn a_message_belongs_to_a_comment_thread() {
 /// A comment of the user's to hang messages on.
 fn thread(store: &ReviewStore, review_id: &str) -> String {
     store
-        .add_comment(review_id, comment(CommentOrigin::Human, None))
+        .add_comment(review_id, comment(ReviewCommentOrigin::Human, None))
         .unwrap()
         .id
 }
 
-fn message_on(comment_id: &str, text: &str) -> Message {
+fn message_on(comment_id: &str, text: &str) -> ReviewMessage {
     let mut message = message(text);
-    message.pointer = Some(Pointer {
+    message.pointer = Some(ReviewPointer {
         comment_id: Some(comment_id.to_owned()),
         path: None,
         line_start: None,
@@ -1676,13 +1706,13 @@ fn started(store: &ReviewStore, review: &Review) -> ReviewRun {
     store
         .record_run(
             &review.id,
-            run(RunKind::Review, RunOutcome::Running, NEW_HEAD),
+            run(ReviewRunKind::Review, ReviewRunOutcome::Running, NEW_HEAD),
         )
         .unwrap()
 }
 
 fn finished(mut run: ReviewRun) -> ReviewRun {
-    run.state = RunOutcome::Succeeded;
+    run.state = ReviewRunOutcome::Succeeded;
     run.finished_at_ms = Some(2);
     run
 }
@@ -1698,7 +1728,7 @@ fn parsed(checks: Vec<ParsedCheck>, findings: u32) -> ParsedReview {
                 path: "a.rs".into(),
                 line_start: n + 1,
                 line_end: n + 1,
-                severity: Severity::Low,
+                severity: ReviewSeverity::Low,
                 category: "c".into(),
                 title: format!("Finding {n}"),
                 rationale: String::new(),
@@ -1712,7 +1742,7 @@ fn parsed(checks: Vec<ParsedCheck>, findings: u32) -> ParsedReview {
     }
 }
 
-fn check(id: &str, report: Report) -> ParsedCheck {
+fn check(id: &str, report: ReviewReport) -> ParsedCheck {
     ParsedCheck {
         comment_id: id.into(),
         report,
@@ -1721,9 +1751,9 @@ fn check(id: &str, report: Report) -> ParsedCheck {
     }
 }
 
-fn mine(store: &ReviewStore, review: &Review) -> Comment {
+fn mine(store: &ReviewStore, review: &Review) -> ReviewComment {
     store
-        .add_comment(&review.id, comment(CommentOrigin::Human, None))
+        .add_comment(&review.id, comment(ReviewCommentOrigin::Human, None))
         .unwrap()
 }
 
@@ -1736,7 +1766,10 @@ fn fixed_resolves_and_the_counts_match() {
     let run = started(&store, &review);
     let late = mine(&store, &review);
     let result = parsed(
-        vec![check(&a.id, Report::Fixed), check(&b.id, Report::Unknown)],
+        vec![
+            check(&a.id, ReviewReport::Fixed),
+            check(&b.id, ReviewReport::Unknown),
+        ],
         2,
     );
     let ids = [a.id.clone(), b.id.clone()];
@@ -1755,11 +1788,11 @@ fn fixed_resolves_and_the_counts_match() {
     assert_eq!(done.dropped_items, 3);
     let detail = store.read_review(&review.id).unwrap();
     let get = |id: &str| detail.comments.iter().find(|c| c.id == id).unwrap();
-    assert_eq!(get(&a.id).resolved_by, Some(Resolver::Agent));
+    assert_eq!(get(&a.id).resolved_by, Some(ReviewResolver::Agent));
     assert_eq!(get(&a.id).checks[0].reason, "why");
     assert_eq!(get(&a.id).checks[0].head_oid, NEW_HEAD);
-    assert_eq!(get(&b.id).status, CommentStatus::Open);
-    assert!(get(&late.id).checks.is_empty() && get(&late.id).status == CommentStatus::Open);
+    assert_eq!(get(&b.id).status, ReviewCommentStatus::Open);
+    assert!(get(&late.id).checks.is_empty() && get(&late.id).status == ReviewCommentStatus::Open);
     assert_eq!(detail.review.last_reviewed_at_ms, Some(2));
     // Applying again changes nothing.
     let again = store
@@ -1778,14 +1811,14 @@ fn a_comment_reopened_during_the_run_stays_open() {
     let review = make(&store);
     let c = mine(&store, &review);
     let run = started(&store, &review); // started_at_ms: Some(1)
-    for status in [CommentStatus::Resolved, CommentStatus::Open] {
+    for status in [ReviewCommentStatus::Resolved, ReviewCommentStatus::Open] {
         store.set_comment_status(&review.id, &c.id, status).unwrap();
     }
     let done = store
         .apply_review_result(
             &review.id,
             finished(run),
-            parsed(vec![check(&c.id, Report::Fixed)], 0),
+            parsed(vec![check(&c.id, ReviewReport::Fixed)], 0),
             std::slice::from_ref(&c.id),
         )
         .unwrap();
@@ -1806,13 +1839,13 @@ fn a_comment_the_user_resolved_during_the_run_keeps_the_user_as_resolver() {
     let c = mine(&store, &review);
     let run = started(&store, &review);
     store
-        .set_comment_status(&review.id, &c.id, CommentStatus::Resolved)
+        .set_comment_status(&review.id, &c.id, ReviewCommentStatus::Resolved)
         .unwrap();
     let done = store
         .apply_review_result(
             &review.id,
             finished(run),
-            parsed(vec![check(&c.id, Report::Fixed)], 0),
+            parsed(vec![check(&c.id, ReviewReport::Fixed)], 0),
             std::slice::from_ref(&c.id),
         )
         .unwrap();
@@ -1826,7 +1859,7 @@ fn a_comment_the_user_resolved_during_the_run_keeps_the_user_as_resolver() {
     );
     assert_eq!(
         store.read_review(&review.id).unwrap().comments[0].resolved_by,
-        Some(Resolver::User)
+        Some(ReviewResolver::User)
     );
 }
 
@@ -1846,9 +1879,9 @@ fn apply_and_stop(
 }
 
 fn with_intent(mut result: ParsedReview) -> ParsedReview {
-    result.intent = Some(Intent {
+    result.intent = Some(ReviewIntent {
         text: "Cache tokens".into(),
-        source: IntentSource::Inferred,
+        source: ReviewIntentSource::Inferred,
     });
     result
 }
@@ -1859,12 +1892,12 @@ fn an_interrupted_apply_is_whole_when_it_is_next_read() {
     let review = make(&store);
     let c = mine(&store, &review);
     let run = started(&store, &review);
-    let result = with_intent(parsed(vec![check(&c.id, Report::Fixed)], 2));
+    let result = with_intent(parsed(vec![check(&c.id, ReviewReport::Fixed)], 2));
     let ids = [c.id.clone()];
     apply_and_stop(&store, &review, &run, &result, &ids);
 
     let detail = store.read_review(&review.id).unwrap();
-    assert_eq!(detail.runs[0].state, RunOutcome::Succeeded);
+    assert_eq!(detail.runs[0].state, ReviewRunOutcome::Succeeded);
     let counts = Some(ReviewCounts {
         fixed: 1,
         still_open: 0,
@@ -1878,7 +1911,7 @@ fn an_interrupted_apply_is_whole_when_it_is_next_read() {
     // The user changes a comment before the result is applied again. The counts are the ones
     // of the review, not of the comments as they are now.
     store
-        .set_comment_status(&review.id, &c.id, CommentStatus::Open)
+        .set_comment_status(&review.id, &c.id, ReviewCommentStatus::Open)
         .unwrap();
     let done = store
         .apply_review_result(&review.id, finished(run), result.clone(), &ids)
@@ -1887,7 +1920,7 @@ fn an_interrupted_apply_is_whole_when_it_is_next_read() {
     let detail = store.read_review(&review.id).unwrap();
     assert_eq!(detail.comments.len(), 3);
     assert_eq!(detail.comments[0].checks.len(), 1);
-    assert_eq!(detail.comments[0].status, CommentStatus::Open);
+    assert_eq!(detail.comments[0].status, ReviewCommentStatus::Open);
     assert_eq!(detail.review.intent, result.intent);
     assert_eq!(
         store.list_reviews().unwrap()[0].last_reviewed_at_ms,
@@ -1903,7 +1936,7 @@ fn an_interrupted_apply_lets_the_next_run_start() {
     apply_and_stop(&store, &review, &run, &parsed(vec![], 1), &[]);
     started(&store, &review);
     let detail = store.read_review(&review.id).unwrap();
-    assert_eq!(detail.runs[0].state, RunOutcome::Succeeded);
+    assert_eq!(detail.runs[0].state, ReviewRunOutcome::Succeeded);
 }
 
 #[test]
@@ -1944,9 +1977,9 @@ fn recovering_a_run_never_replaces_a_later_intent() {
             &[],
         )
         .unwrap();
-    let later = Some(Intent {
+    let later = Some(ReviewIntent {
         text: "Set afterwards".into(),
-        source: IntentSource::User,
+        source: ReviewIntentSource::User,
     });
     store.set_intent(&review.id, later.clone()).unwrap();
     assert_eq!(store.read_review(&review.id).unwrap().review.intent, later);
@@ -1961,7 +1994,7 @@ fn only_an_active_review_run_that_succeeded_can_be_applied() {
         .apply_review_result(&review.id, run.clone(), parsed(vec![], 0), &[])
         .is_err());
     let mut failed = run.clone();
-    failed.state = RunOutcome::Failed;
+    failed.state = ReviewRunOutcome::Failed;
     store.update_run(&review.id, failed).unwrap();
     assert!(store
         .apply_review_result(&review.id, finished(run), parsed(vec![], 1), &[])
@@ -1976,10 +2009,10 @@ fn a_follow_up_run_cannot_be_applied_as_a_review() {
     let mut run = store
         .record_run(
             &review.id,
-            run(RunKind::FollowUp, RunOutcome::Running, HEAD),
+            run(ReviewRunKind::FollowUp, ReviewRunOutcome::Running, HEAD),
         )
         .unwrap();
-    run.kind = RunKind::Review;
+    run.kind = ReviewRunKind::Review;
     assert!(store
         .apply_review_result(&review.id, finished(run), parsed(vec![], 1), &[])
         .is_err());
@@ -1993,12 +2026,12 @@ fn the_decision_sets_the_phase_until_the_next_review() {
     let (_d, store) = store();
     let review = make(&store);
     assert!(store
-        .finish_review(&review.id, Decision::Approve, "")
+        .finish_review(&review.id, ReviewDecision::Approve, "")
         .is_err());
     store
         .record_run(
             &review.id,
-            run(RunKind::Review, RunOutcome::Succeeded, HEAD),
+            run(ReviewRunKind::Review, ReviewRunOutcome::Succeeded, HEAD),
         )
         .unwrap();
     mine(&store, &review);
@@ -2006,17 +2039,17 @@ fn the_decision_sets_the_phase_until_the_next_review() {
     let finish =
         |decision, summary: &str| store.finish_review(&review.id, decision, summary).unwrap();
     assert_eq!(phase(), ReviewPhase::ToTriage);
-    finish(Decision::Approve, "ok"); // open comments are allowed
+    finish(ReviewDecision::Approve, "ok"); // open comments are allowed
     assert_eq!(phase(), ReviewPhase::Ready);
-    finish(Decision::RequestChanges, "");
+    finish(ReviewDecision::RequestChanges, "");
     assert_eq!(phase(), ReviewPhase::ChangesRequested);
-    finish(Decision::Comment, "");
+    finish(ReviewDecision::Comment, "");
     assert_eq!(phase(), ReviewPhase::ToTriage);
-    finish(Decision::Approve, "");
+    finish(ReviewDecision::Approve, "");
     store
         .record_run(
             &review.id,
-            run(RunKind::Review, RunOutcome::Succeeded, NEW_HEAD),
+            run(ReviewRunKind::Review, ReviewRunOutcome::Succeeded, NEW_HEAD),
         )
         .unwrap();
     assert_eq!(phase(), ReviewPhase::ToTriage);
@@ -2032,7 +2065,7 @@ fn the_decision_sets_the_phase_until_the_next_review() {
 fn viewed_is_saved_and_removed() {
     let (_d, store) = store();
     let review = make(&store);
-    let file = ViewedFile {
+    let file = ReviewViewedFile {
         path: "a.rs".into(),
         diff_hash: "00ff".into(),
     };
@@ -2040,7 +2073,7 @@ fn viewed_is_saved_and_removed() {
     store.set_viewed(&review.id, file.clone(), true).unwrap();
     assert_eq!(viewed(), std::slice::from_ref(&file));
     // Marking it again after it changed replaces the old mark.
-    let changed = ViewedFile {
+    let changed = ReviewViewedFile {
         diff_hash: "11aa".into(),
         ..file.clone()
     };
@@ -2048,7 +2081,7 @@ fn viewed_is_saved_and_removed() {
     assert_eq!(viewed(), [changed]);
     store.set_viewed(&review.id, file, false).unwrap();
     assert!(viewed().is_empty());
-    let outside = ViewedFile {
+    let outside = ReviewViewedFile {
         path: "../a".into(),
         diff_hash: "00".into(),
     };
@@ -2062,7 +2095,7 @@ fn the_list_counts_comments_and_search_finds_them() {
     let c = mine(&store, &review);
     mine(&store, &review);
     store
-        .set_comment_status(&review.id, &c.id, CommentStatus::Resolved)
+        .set_comment_status(&review.id, &c.id, ReviewCommentStatus::Resolved)
         .unwrap();
     store
         .append_message(&review.id, message_on(&c.id, "About the pagination"))
@@ -2096,7 +2129,7 @@ fn only_applying_a_result_can_mark_a_review_run_succeeded() {
     assert!(store.update_run(&review.id, finished(run.clone())).is_err());
     assert_eq!(
         store.read_review(&review.id).unwrap().runs[0].state,
-        RunOutcome::Running
+        ReviewRunOutcome::Running
     );
     store
         .apply_review_result(&review.id, finished(run), parsed(vec![], 0), &[])
@@ -2111,7 +2144,7 @@ const QUIT: &str = "GitCraft quit while this review was running.";
 fn only_a_run_whose_owner_is_gone_is_failed() {
     let (_d, store) = store();
     let review = make(&store);
-    let mut running = run(RunKind::Review, RunOutcome::Running, HEAD);
+    let mut running = run(ReviewRunKind::Review, ReviewRunOutcome::Running, HEAD);
     running.owner = Some("a".repeat(32));
     store.record_run(&review.id, running).unwrap();
     assert_eq!(store.fail_abandoned_runs(&review.id, &|_| true).unwrap(), 0);
@@ -2120,7 +2153,7 @@ fn only_a_run_whose_owner_is_gone_is_failed() {
         1
     );
     let run = &store.read_review(&review.id).unwrap().runs[0];
-    assert_eq!(run.state, RunOutcome::Failed);
+    assert_eq!(run.state, ReviewRunOutcome::Failed);
     assert_eq!(run.error.as_deref(), Some(QUIT));
     assert!(run.finished_at_ms.is_some());
     assert_eq!(
@@ -2149,7 +2182,7 @@ fn a_saved_result_is_recovered_not_failed() {
     );
     assert_eq!(
         store.read_review(&review.id).unwrap().runs[0].state,
-        RunOutcome::Succeeded
+        ReviewRunOutcome::Succeeded
     );
 }
 
@@ -2160,7 +2193,7 @@ fn an_abandoned_follow_up_is_not_failed_while_its_thread_cannot_be_read() {
     store
         .record_run(
             &review.id,
-            run(RunKind::FollowUp, RunOutcome::Running, HEAD),
+            run(ReviewRunKind::FollowUp, ReviewRunOutcome::Running, HEAD),
         )
         .unwrap();
     // A folder where the file should be: reading it fails, though nothing is damaged.
@@ -2170,7 +2203,7 @@ fn an_abandoned_follow_up_is_not_failed_while_its_thread_cannot_be_read() {
     fs::remove_dir(&path).unwrap();
     assert_eq!(
         store.read_review(&review.id).unwrap().runs[0].state,
-        RunOutcome::Running
+        ReviewRunOutcome::Running
     );
     assert_eq!(
         store.fail_abandoned_runs(&review.id, &|_| false).unwrap(),
@@ -2198,7 +2231,7 @@ fn a_saved_result_that_cannot_be_read_does_not_fail_its_run() {
     );
     assert_eq!(
         store.read_review(&review.id).unwrap().runs[0].state,
-        RunOutcome::Succeeded
+        ReviewRunOutcome::Succeeded
     );
 }
 
@@ -2213,11 +2246,11 @@ fn a_reply_to_a_comment_that_was_removed_is_not_saved() {
     let mut run = store
         .record_run(
             &review.id,
-            run(RunKind::FollowUp, RunOutcome::Running, HEAD),
+            run(ReviewRunKind::FollowUp, ReviewRunOutcome::Running, HEAD),
         )
         .unwrap();
     store.delete_human_comment(&review.id, &c.id).unwrap();
-    run.state = RunOutcome::Succeeded;
+    run.state = ReviewRunOutcome::Succeeded;
     let reply = ParsedFollowUp {
         answer: "Because.".into(),
         proposals: vec![],
@@ -2226,7 +2259,7 @@ fn a_reply_to_a_comment_that_was_removed_is_not_saved() {
     let ended = store
         .apply_follow_up(&review.id, run, reply, &question.id)
         .unwrap();
-    assert_eq!(ended.state, RunOutcome::Failed);
+    assert_eq!(ended.state, ReviewRunOutcome::Failed);
     assert_eq!(
         ended.error.as_deref(),
         Some("The comment this reply was about no longer exists.")
@@ -2255,5 +2288,31 @@ fn a_file_that_cannot_be_opened_for_now_is_not_set_aside() {
     }
     let detail = store.read_review(&review.id).unwrap();
     assert_eq!(detail.comments.len(), 1);
-    assert_eq!(detail.runs[0].state, RunOutcome::Succeeded);
+    assert_eq!(detail.runs[0].state, ReviewRunOutcome::Succeeded);
+}
+
+#[test]
+fn saved_names_do_not_follow_type_names() {
+    let (dir, store) = store();
+    let review = make(&store);
+    let c = store
+        .add_comment(&review.id, comment(ReviewCommentOrigin::Human, None))
+        .unwrap();
+    store
+        .append_message(&review.id, message_on(&c.id, "q"))
+        .unwrap();
+    store
+        .set_comment_status(&review.id, &c.id, ReviewCommentStatus::Resolved)
+        .unwrap();
+    let folder = review_dir(&dir, &review.id);
+    let comments = fs::read_to_string(folder.join("comments.json")).unwrap();
+    for saved in [r#""human""#, r#""high""#, r#""resolved""#, r#""user""#] {
+        assert!(comments.contains(saved), "{saved}: {comments}");
+    }
+    let conversation = fs::read_to_string(folder.join("conversation.jsonl")).unwrap();
+    assert!(
+        conversation.contains(r#""entry":"message""#),
+        "{conversation}"
+    );
+    assert!(conversation.contains(r#""kind":"text""#), "{conversation}");
 }

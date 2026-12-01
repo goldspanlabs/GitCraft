@@ -12,16 +12,16 @@ use std::{
 };
 
 use super::{
-    context::{ContextRequest, RefChoice, RefKind},
+    context::{ContextRequest, ReviewRefChoice, ReviewRefKind},
     lifecycle::ReviewRunResult,
     parse::{parse_review_result, ParsedFinding, ReviewedFiles},
     prompt::{build_review_prompt, ReviewPrompt},
     snapshot::{SnapshotFile, SnapshotHeader},
     store::{NewSnapshot, ReviewStore},
-    worktree_run::{ReviewWorktree, TamperCheck},
-    Comment, CommentStatus, Message, MessageKind, MessageRole, MessageState, NewReview, Pointer,
-    Report, Resolver, ReviewAgent, ReviewDepth, ReviewRun, ReviewSettings, RunKind, RunOutcome,
-    SnapshotKey,
+    worktree_run::{ReviewTamperCheck, ReviewWorktree},
+    NewReview, ReviewAgent, ReviewComment, ReviewCommentStatus, ReviewDepth, ReviewMessage,
+    ReviewMessageKind, ReviewMessageRole, ReviewMessageState, ReviewPointer, ReviewReport,
+    ReviewResolver, ReviewRun, ReviewRunKind, ReviewRunOutcome, ReviewSettings, ReviewSnapshotKey,
 };
 use crate::{
     agents::{
@@ -125,9 +125,9 @@ impl Fixture {
 
     /// A review of the fixture's branch, saved through the session.
     fn review(&self) -> super::Review {
-        let local = |name: &str| RefChoice {
+        let local = |name: &str| ReviewRefChoice {
             name: name.into(),
-            kind: RefKind::Local,
+            kind: ReviewRefKind::Local,
         };
         self.session
             .create_review(
@@ -150,20 +150,20 @@ impl Fixture {
 }
 
 /// A message from the user on a comment.
-fn question(comment_id: &str, text: &str) -> Message {
-    Message {
+fn question(comment_id: &str, text: &str) -> ReviewMessage {
+    ReviewMessage {
         id: String::new(),
         review_id: String::new(),
-        role: MessageRole::User,
-        kind: MessageKind::Text,
+        role: ReviewMessageRole::User,
+        kind: ReviewMessageKind::Text,
         text: text.into(),
-        pointer: Some(Pointer {
+        pointer: Some(ReviewPointer {
             comment_id: Some(comment_id.into()),
             path: None,
             line_start: None,
             line_end: None,
         }),
-        state: MessageState::Sent,
+        state: ReviewMessageState::Sent,
         run_id: None,
         created_at_ms: 0,
     }
@@ -337,11 +337,17 @@ fn findings_come_back_from_either_agent_and_the_worktree_is_untouched() {
 #[test]
 fn an_agent_that_changes_something_is_caught() {
     let cases = [
-        ("git commit -q --allow-empty -m agent", TamperCheck::Head),
-        ("git branch -f topic main", TamperCheck::Refs),
-        ("echo changed > b.txt && git stash -q", TamperCheck::Refs),
-        ("echo x > new.txt", TamperCheck::Files),
-        ("echo A=1 > .env", TamperCheck::Files),
+        (
+            "git commit -q --allow-empty -m agent",
+            ReviewTamperCheck::Head,
+        ),
+        ("git branch -f topic main", ReviewTamperCheck::Refs),
+        (
+            "echo changed > b.txt && git stash -q",
+            ReviewTamperCheck::Refs,
+        ),
+        ("echo x > new.txt", ReviewTamperCheck::Files),
+        ("echo A=1 > .env", ReviewTamperCheck::Files),
     ];
     for (does, expected) in cases {
         let f = fixture();
@@ -395,12 +401,12 @@ fn a_review_run_without_a_folder_is_not_queued() {
 }
 
 /// A comment from an earlier review of the fixture's branch.
-fn earlier_comment() -> Comment {
+fn earlier_comment() -> ReviewComment {
     let mut comment = ParsedFinding {
         path: "b.txt".into(),
         line_start: 1,
         line_end: 1,
-        severity: super::Severity::Low,
+        severity: super::ReviewSeverity::Low,
         category: "style".into(),
         title: "The file says charlie, not bravo".into(),
         rationale: "Line 1 should read bravo.".into(),
@@ -423,7 +429,7 @@ fn a_report_that_a_comment_is_fixed_resolves_it_in_the_store() {
         .create_review(
             NewReview {
                 branch: "topic".into(),
-                branch_kind: super::BranchKind::Local,
+                branch_kind: super::ReviewBranchKind::Local,
                 base_ref: "refs/heads/main".into(),
                 base_oid: base.clone(),
                 merge_base_oid: base.clone(),
@@ -455,13 +461,13 @@ fn a_report_that_a_comment_is_fixed_resolves_it_in_the_store() {
         .unwrap();
     assert_eq!(
         review.snapshots,
-        [SnapshotKey {
+        [ReviewSnapshotKey {
             merge_base_oid: base.clone(),
             head_oid: head.clone()
         }]
     );
     let mut mine = earlier_comment();
-    mine.origin = super::CommentOrigin::Human;
+    mine.origin = super::ReviewCommentOrigin::Human;
     mine.run_id = None;
     let mine = store.add_comment(&review.id, mine).unwrap();
     let record = store
@@ -470,12 +476,12 @@ fn a_report_that_a_comment_is_fixed_resolves_it_in_the_store() {
             ReviewRun {
                 id: String::new(),
                 review_id: String::new(),
-                kind: RunKind::Review,
+                kind: ReviewRunKind::Review,
                 supervisor_run_id: None,
                 head_oid: head,
                 base_oid: base.clone(),
                 merge_base_oid: base,
-                state: RunOutcome::Running,
+                state: ReviewRunOutcome::Running,
                 started_at_ms: Some(1),
                 finished_at_ms: None,
                 model_used: None,
@@ -501,7 +507,7 @@ fn a_report_that_a_comment_is_fixed_resolves_it_in_the_store() {
     let sent = [mine.clone()];
     let parsed = parse_review_result(&snapshot.result_text.unwrap(), &files, false, &sent);
     let mut finished = record;
-    finished.state = RunOutcome::Succeeded;
+    finished.state = ReviewRunOutcome::Succeeded;
     let done = store
         .apply_review_result(&review.id, finished, parsed, &[mine.id])
         .unwrap();
@@ -509,9 +515,9 @@ fn a_report_that_a_comment_is_fixed_resolves_it_in_the_store() {
     let after = &store.read_review(&review.id).unwrap().comments[0];
     assert_eq!(
         (after.status, after.resolved_by),
-        (CommentStatus::Resolved, Some(Resolver::Agent))
+        (ReviewCommentStatus::Resolved, Some(ReviewResolver::Agent))
     );
-    assert_eq!(after.checks[0].report, Report::Fixed);
+    assert_eq!(after.checks[0].report, ReviewReport::Fixed);
 }
 
 /// A whole review with the real program, found as the app finds it. Ignored by default: it
@@ -522,13 +528,13 @@ fn real_review(adapter: AgentAdapter, model: &str, instruction: Option<&str>) ->
     let context = f
         .session
         .build_review_context(&ContextRequest {
-            branch: RefChoice {
+            branch: ReviewRefChoice {
                 name: "topic".into(),
-                kind: RefKind::Local,
+                kind: ReviewRefKind::Local,
             },
-            base: RefChoice {
+            base: ReviewRefChoice {
                 name: "main".into(),
-                kind: RefKind::Local,
+                kind: ReviewRefKind::Local,
             },
             context_text: String::new(),
             focus: Default::default(),
@@ -616,12 +622,12 @@ fn real_follow_up(adapter: AgentAdapter, model: &str) {
             ReviewRun {
                 id: String::new(),
                 review_id: String::new(),
-                kind: RunKind::Review,
+                kind: ReviewRunKind::Review,
                 supervisor_run_id: None,
                 head_oid: review.head_oid.clone(),
                 base_oid: review.base_oid.clone(),
                 merge_base_oid: review.merge_base_oid.clone(),
-                state: RunOutcome::Running,
+                state: ReviewRunOutcome::Running,
                 started_at_ms: Some(1),
                 finished_at_ms: None,
                 model_used: None,
@@ -644,12 +650,12 @@ fn real_follow_up(adapter: AgentAdapter, model: &str) {
         &[],
     );
     let mut finished = record;
-    finished.state = RunOutcome::Succeeded;
+    finished.state = ReviewRunOutcome::Succeeded;
     store
         .apply_review_result(&review.id, finished, nothing, &[])
         .unwrap();
     let mut mine = earlier_comment();
-    mine.origin = super::CommentOrigin::Human;
+    mine.origin = super::ReviewCommentOrigin::Human;
     mine.run_id = None;
     mine.commit_oid = review.head_oid.clone();
     let mine = store.add_comment(&review.id, mine).unwrap();

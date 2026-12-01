@@ -14,7 +14,7 @@ fn schema_version() -> u32 {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum BranchKind {
+pub enum ReviewBranchKind {
     Local,
     Remote,
 }
@@ -37,7 +37,7 @@ pub enum ReviewDepth {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct FocusToggles {
+pub struct ReviewFocusToggles {
     pub security: bool,
     pub tests: bool,
     pub api: bool,
@@ -57,15 +57,15 @@ pub struct ReviewAgent {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum IntentSource {
+pub enum ReviewIntentSource {
     User,
     Inferred,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Intent {
+pub struct ReviewIntent {
     pub text: String,
-    pub source: IntentSource,
+    pub source: ReviewIntentSource,
 }
 
 /// The settings a user can change after a review exists. The branch and base are not here
@@ -73,7 +73,7 @@ pub struct Intent {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewSettings {
     pub agent: ReviewAgent,
-    pub focus: FocusToggles,
+    pub focus: ReviewFocusToggles,
     /// The Context field, the first message of the conversation.
     pub context_text: String,
 }
@@ -82,7 +82,7 @@ pub struct ReviewSettings {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewReview {
     pub branch: String,
-    pub branch_kind: BranchKind,
+    pub branch_kind: ReviewBranchKind,
     pub base_ref: String,
     pub base_oid: String,
     pub merge_base_oid: String,
@@ -100,7 +100,7 @@ pub struct Review {
     pub repo_path_hint: String,
     // Fixed once the review exists (D16). Only `ReviewStore::create_review` writes them.
     pub branch: String,
-    pub branch_kind: BranchKind,
+    pub branch_kind: ReviewBranchKind,
     pub base_ref: String,
     /// As of the latest run, or at creation.
     pub base_oid: String,
@@ -115,10 +115,10 @@ pub struct Review {
     #[serde(default)]
     pub finished: Vec<FinishedReview>,
     pub settings: ReviewSettings,
-    pub intent: Option<Intent>,
+    pub intent: Option<ReviewIntent>,
     /// The diffs that have a stored snapshot, each by its merge base and head. The base
     /// branch can advance while the head stays put, which is a different diff.
-    pub snapshots: Vec<SnapshotKey>,
+    pub snapshots: Vec<ReviewSnapshotKey>,
     pub size_bytes: u64,
     /// Counts for the reviews list, kept here so the list reads one file per review.
     #[serde(default)]
@@ -130,7 +130,7 @@ pub struct Review {
 /// The user's verdict when finishing a review. Nothing is posted anywhere.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Decision {
+pub enum ReviewDecision {
     Comment,
     Approve,
     RequestChanges,
@@ -140,7 +140,7 @@ pub enum Decision {
 pub struct FinishedReview {
     /// The latest successful review run when it was finished.
     pub run_id: String,
-    pub decision: Decision,
+    pub decision: ReviewDecision,
     pub summary: String,
     pub finished_at_ms: u64,
 }
@@ -160,12 +160,12 @@ impl Review {
 pub fn latest_review(runs: &[ReviewRun]) -> Option<&ReviewRun> {
     runs.iter()
         .rev()
-        .find(|r| r.kind == RunKind::Review && r.state == RunOutcome::Succeeded)
+        .find(|r| r.kind == ReviewRunKind::Review && r.state == ReviewRunOutcome::Succeeded)
 }
 
 /// Which diff a snapshot holds: the changes from `merge_base_oid` to `head_oid`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SnapshotKey {
+pub struct ReviewSnapshotKey {
     pub merge_base_oid: String,
     pub head_oid: String,
 }
@@ -182,14 +182,14 @@ pub enum ReviewPhase {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RunKind {
+pub enum ReviewRunKind {
     Review,
     FollowUp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RunOutcome {
+pub enum ReviewRunOutcome {
     Queued,
     Running,
     Succeeded,
@@ -200,9 +200,9 @@ pub enum RunOutcome {
     Tampered,
 }
 
-impl RunOutcome {
+impl ReviewRunOutcome {
     pub fn is_active(self) -> bool {
-        matches!(self, RunOutcome::Queued | RunOutcome::Running)
+        matches!(self, ReviewRunOutcome::Queued | ReviewRunOutcome::Running)
     }
 }
 
@@ -222,13 +222,13 @@ pub struct ReviewCounts {
 pub struct ReviewRun {
     pub id: String,
     pub review_id: String,
-    pub kind: RunKind,
+    pub kind: ReviewRunKind,
     /// The id in the supervisor's table, while it is still known.
     pub supervisor_run_id: Option<String>,
     pub head_oid: String,
     pub base_oid: String,
     pub merge_base_oid: String,
-    pub state: RunOutcome,
+    pub state: ReviewRunOutcome,
     pub started_at_ms: Option<u64>,
     pub finished_at_ms: Option<u64>,
     pub model_used: Option<String>,
@@ -250,14 +250,14 @@ pub struct ReviewRun {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CommentOrigin {
+pub enum ReviewCommentOrigin {
     Agent,
     Human,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Severity {
+pub enum ReviewSeverity {
     Info,
     Low,
     Medium,
@@ -267,7 +267,7 @@ pub enum Severity {
 /// A comment is open until someone resolves it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CommentStatus {
+pub enum ReviewCommentStatus {
     Open,
     Resolved,
 }
@@ -275,7 +275,7 @@ pub enum CommentStatus {
 /// Who resolved a comment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Resolver {
+pub enum ReviewResolver {
     User,
     Agent,
 }
@@ -283,7 +283,7 @@ pub enum Resolver {
 /// What a later review run said about a comment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Report {
+pub enum ReviewReport {
     StillPresent,
     Fixed,
     Unknown,
@@ -291,7 +291,7 @@ pub enum Report {
 
 /// A place in a file, as new-side lines. Both 0 for the whole file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Anchor {
+pub struct ReviewAnchor {
     pub path: String,
     pub line_start: u32,
     pub line_end: u32,
@@ -299,58 +299,58 @@ pub struct Anchor {
 
 /// One later run's report on a comment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommentCheck {
+pub struct ReviewCommentCheck {
     pub run_id: String,
     pub head_oid: String,
-    pub report: Report,
+    pub report: ReviewReport,
     /// Where the comment is at `head_oid`, for `StillPresent`.
-    pub anchor: Option<Anchor>,
+    pub anchor: Option<ReviewAnchor>,
     pub reason: String,
 }
 
 /// A finding, or a comment the user wrote.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Comment {
+pub struct ReviewComment {
     pub id: String,
     pub review_id: String,
     /// Absent for a comment the user wrote.
     pub run_id: Option<String>,
-    pub origin: CommentOrigin,
+    pub origin: ReviewCommentOrigin,
     pub commit_oid: String,
     pub path: String,
     /// New-side lines. Both 0 for a comment on the whole file.
     pub line_start: u32,
     pub line_end: u32,
-    pub severity: Severity,
+    pub severity: ReviewSeverity,
     pub category: String,
     pub title: String,
     pub rationale: String,
     /// Shown as text. Nothing applies it.
     pub suggested_patch: Option<String>,
     pub confidence: Option<f32>,
-    pub status: CommentStatus,
+    pub status: ReviewCommentStatus,
     /// Set only while the comment is resolved.
-    pub resolved_by: Option<Resolver>,
+    pub resolved_by: Option<ReviewResolver>,
     /// When the user last reopened it. A review run that started before this must not resolve
     /// it.
     pub reopened_at_ms: Option<u64>,
     /// What later runs reported, oldest first. The fields above keep the original place.
     #[serde(default)]
-    pub checks: Vec<CommentCheck>,
+    pub checks: Vec<ReviewCommentCheck>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
 
-impl Comment {
+impl ReviewComment {
     /// The newest place the comment is known to have been, and the commit those lines are
     /// of. A later report that could not place it does not take that away.
-    pub fn latest_place(&self) -> (Anchor, &str) {
+    pub fn latest_place(&self) -> (ReviewAnchor, &str) {
         self.checks
             .iter()
             .rev()
             .find_map(|c| Some((c.anchor.clone()?, c.head_oid.as_str())))
             .unwrap_or_else(|| {
-                let original = Anchor {
+                let original = ReviewAnchor {
                     path: self.path.clone(),
                     line_start: self.line_start,
                     line_end: self.line_end,
@@ -360,17 +360,19 @@ impl Comment {
     }
 
     /// Where the comment is in the diff at `head_oid`, or `None` if it is outdated there.
-    pub fn anchor_at(&self, head_oid: &str) -> Option<Anchor> {
-        let original = || Anchor {
+    pub fn anchor_at(&self, head_oid: &str) -> Option<ReviewAnchor> {
+        let original = || ReviewAnchor {
             path: self.path.clone(),
             line_start: self.line_start,
             line_end: self.line_end,
         };
         let check = self.checks.iter().rev().find(|c| c.head_oid == head_oid);
         match check.map(|c| (c.report, c.anchor.clone())) {
-            Some((Report::StillPresent, Some(anchor))) => Some(anchor),
+            Some((ReviewReport::StillPresent, Some(anchor))) => Some(anchor),
             // Its collapsed card keeps the old place.
-            Some((Report::Fixed, _)) if self.status == CommentStatus::Resolved => Some(original()),
+            Some((ReviewReport::Fixed, _)) if self.status == ReviewCommentStatus::Resolved => {
+                Some(original())
+            }
             // The lines it was made against are still the lines of this commit.
             _ => (self.commit_oid == head_oid).then(original),
         }
@@ -379,15 +381,15 @@ impl Comment {
 
 /// What the user can change on a comment they wrote. `None` leaves a field alone.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct CommentPatch {
+pub struct ReviewCommentPatch {
     pub title: Option<String>,
     pub rationale: Option<String>,
-    pub severity: Option<Severity>,
+    pub severity: Option<ReviewSeverity>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum MessageRole {
+pub enum ReviewMessageRole {
     User,
     Agent,
     System,
@@ -395,7 +397,7 @@ pub enum MessageRole {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum MessageKind {
+pub enum ReviewMessageKind {
     Context,
     Text,
     Pasted,
@@ -407,7 +409,7 @@ pub enum MessageKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum MessageState {
+pub enum ReviewMessageState {
     Sent,
     /// Waiting for the running turn to end (decision D10).
     Queued,
@@ -415,7 +417,7 @@ pub enum MessageState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Pointer {
+pub struct ReviewPointer {
     pub comment_id: Option<String>,
     pub path: Option<String>,
     pub line_start: Option<u32>,
@@ -423,28 +425,28 @@ pub struct Pointer {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Message {
+pub struct ReviewMessage {
     pub id: String,
     pub review_id: String,
-    pub role: MessageRole,
-    pub kind: MessageKind,
+    pub role: ReviewMessageRole,
+    pub kind: ReviewMessageKind,
     pub text: String,
-    pub pointer: Option<Pointer>,
-    pub state: MessageState,
+    pub pointer: Option<ReviewPointer>,
+    pub state: ReviewMessageState,
     pub run_id: Option<String>,
     pub created_at_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ProposalKind {
+pub enum ReviewProposalKind {
     Revise,
     Withdraw,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ProposalState {
+pub enum ReviewProposalState {
     Pending,
     Accepted,
     Rejected,
@@ -452,20 +454,20 @@ pub enum ProposalState {
 
 /// An agent's suggestion about its own comments. The user accepts or rejects it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Proposal {
+pub struct ReviewProposal {
     pub id: String,
     pub review_id: String,
     pub run_id: String,
-    pub kind: ProposalKind,
+    pub kind: ReviewProposalKind,
     pub target_comment_id: Option<String>,
     pub new_title: Option<String>,
     pub new_rationale: Option<String>,
-    pub new_severity: Option<Severity>,
-    pub state: ProposalState,
+    pub new_severity: Option<ReviewSeverity>,
+    pub state: ReviewProposalState,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StandingInstruction {
+pub struct ReviewInstruction {
     pub id: String,
     pub review_id: String,
     pub text: String,
@@ -477,24 +479,24 @@ pub struct StandingInstruction {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "entry", rename_all = "snake_case")]
 pub enum ConversationEntry {
-    Message(Message),
-    Proposal(Box<Proposal>),
+    Message(ReviewMessage),
+    Proposal(Box<ReviewProposal>),
     MessageDelivered { message_id: String },
     ProposalResolved { proposal_id: String, accepted: bool },
 }
 
 /// The conversation after folding its entries.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Conversation {
-    pub messages: Vec<Message>,
-    pub proposals: Vec<Proposal>,
+pub struct ReviewConversation {
+    pub messages: Vec<ReviewMessage>,
+    pub proposals: Vec<ReviewProposal>,
     /// Last lines that could not be read, such as one cut short by a crash.
     pub dropped_lines: u32,
 }
 
 /// A file the user has looked at, and the hash of its changes at that time.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ViewedFile {
+pub struct ReviewViewedFile {
     pub path: String,
     pub diff_hash: String,
 }
@@ -504,10 +506,10 @@ pub struct ViewedFile {
 pub struct ReviewDetail {
     pub review: Review,
     pub runs: Vec<ReviewRun>,
-    pub comments: Vec<Comment>,
-    pub conversation: Conversation,
-    pub instructions: Vec<StandingInstruction>,
-    pub viewed: Vec<ViewedFile>,
+    pub comments: Vec<ReviewComment>,
+    pub conversation: ReviewConversation,
+    pub instructions: Vec<ReviewInstruction>,
+    pub viewed: Vec<ReviewViewedFile>,
     pub phase: ReviewPhase,
 }
 
@@ -548,7 +550,7 @@ pub enum ReviewProblem {
 pub fn derive_phase(
     review: &Review,
     runs: &[ReviewRun],
-    _comments: &[Comment],
+    _comments: &[ReviewComment],
     current_head: Option<&str>,
 ) -> ReviewPhase {
     if runs.iter().any(|run| run.state.is_active()) {
@@ -558,8 +560,8 @@ pub fn derive_phase(
     // one reviewed. `record_run` moves the review's head, base, and merge base to the newest
     // review run, so a later run that failed or was cancelled leaves it needing a review.
     let reviewed = runs.iter().any(|run| {
-        run.kind == RunKind::Review
-            && run.state == RunOutcome::Succeeded
+        run.kind == ReviewRunKind::Review
+            && run.state == ReviewRunOutcome::Succeeded
             && run.head_oid == review.head_oid
             && run.base_oid == review.base_oid
             && run.merge_base_oid == review.merge_base_oid
@@ -569,9 +571,9 @@ pub fn derive_phase(
         return ReviewPhase::NeedsReview;
     }
     match review.current_decision(runs).map(|f| f.decision) {
-        Some(Decision::Approve) => ReviewPhase::Ready,
-        Some(Decision::RequestChanges) => ReviewPhase::ChangesRequested,
-        Some(Decision::Comment) | None => ReviewPhase::ToTriage,
+        Some(ReviewDecision::Approve) => ReviewPhase::Ready,
+        Some(ReviewDecision::RequestChanges) => ReviewPhase::ChangesRequested,
+        Some(ReviewDecision::Comment) | None => ReviewPhase::ToTriage,
     }
 }
 
@@ -590,7 +592,7 @@ mod phase_tests {
             id: "r".repeat(32),
             repo_path_hint: String::new(),
             branch: "b".into(),
-            branch_kind: BranchKind::Local,
+            branch_kind: ReviewBranchKind::Local,
             base_ref: "refs/heads/main".into(),
             base_oid: MB.into(),
             merge_base_oid: merge_base.into(),
@@ -608,7 +610,7 @@ mod phase_tests {
                     effort: None,
                     depth: ReviewDepth::Standard,
                 },
-                focus: FocusToggles::default(),
+                focus: ReviewFocusToggles::default(),
                 context_text: String::new(),
             },
             intent: None,
@@ -619,11 +621,11 @@ mod phase_tests {
         }
     }
 
-    fn run(state: RunOutcome, head: &str, merge_base: &str) -> ReviewRun {
+    fn run(state: ReviewRunOutcome, head: &str, merge_base: &str) -> ReviewRun {
         ReviewRun {
             id: "x".into(),
             review_id: "r".into(),
-            kind: RunKind::Review,
+            kind: ReviewRunKind::Review,
             supervisor_run_id: None,
             head_oid: head.into(),
             base_oid: MB.into(),
@@ -650,16 +652,16 @@ mod phase_tests {
         // run was recorded, so B has never been reviewed.
         let review = review(B, MB);
         let runs = [
-            run(RunOutcome::Succeeded, A, MB),
-            run(RunOutcome::Failed, B, MB),
+            run(ReviewRunOutcome::Succeeded, A, MB),
+            run(ReviewRunOutcome::Failed, B, MB),
         ];
         assert_eq!(
             derive_phase(&review, &runs, &[], None),
             ReviewPhase::NeedsReview
         );
         let cancelled = [
-            run(RunOutcome::Succeeded, A, MB),
-            run(RunOutcome::Cancelled, B, MB),
+            run(ReviewRunOutcome::Succeeded, A, MB),
+            run(ReviewRunOutcome::Cancelled, B, MB),
         ];
         assert_eq!(
             derive_phase(&review, &cancelled, &[], None),
@@ -670,7 +672,7 @@ mod phase_tests {
     #[test]
     fn a_success_against_an_earlier_merge_base_does_not_count_for_the_current_diff() {
         let review = review(A, MB2);
-        let runs = [run(RunOutcome::Succeeded, A, MB)];
+        let runs = [run(ReviewRunOutcome::Succeeded, A, MB)];
         assert_eq!(
             derive_phase(&review, &runs, &[], None),
             ReviewPhase::NeedsReview
@@ -681,8 +683,8 @@ mod phase_tests {
     fn a_success_at_the_current_head_and_diff_is_reviewed() {
         let review = review(B, MB);
         let runs = [
-            run(RunOutcome::Failed, A, MB),
-            run(RunOutcome::Succeeded, B, MB),
+            run(ReviewRunOutcome::Failed, A, MB),
+            run(ReviewRunOutcome::Succeeded, B, MB),
         ];
         assert_eq!(
             derive_phase(&review, &runs, &[], None),

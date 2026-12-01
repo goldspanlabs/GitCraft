@@ -11,8 +11,9 @@ use serde_json::Value;
 
 use super::{
     model::{
-        Anchor, Comment, CommentOrigin, CommentStatus, Intent, IntentSource, Proposal,
-        ProposalKind, ProposalState, Report, Severity,
+        ReviewAnchor, ReviewComment, ReviewCommentOrigin, ReviewCommentStatus, ReviewIntent,
+        ReviewIntentSource, ReviewProposal, ReviewProposalKind, ReviewProposalState, ReviewReport,
+        ReviewSeverity,
     },
     store::is_plain_relative_path,
 };
@@ -62,7 +63,7 @@ pub struct ParsedFinding {
     pub path: String,
     pub line_start: u32,
     pub line_end: u32,
-    pub severity: Severity,
+    pub severity: ReviewSeverity,
     pub category: String,
     pub title: String,
     pub rationale: String,
@@ -72,12 +73,12 @@ pub struct ParsedFinding {
 
 impl ParsedFinding {
     /// A comment ready for the store, which sets the id and the times.
-    pub fn into_comment(self, run_id: &str, commit_oid: &str) -> Comment {
-        Comment {
+    pub fn into_comment(self, run_id: &str, commit_oid: &str) -> ReviewComment {
+        ReviewComment {
             id: String::new(),
             review_id: String::new(),
             run_id: Some(run_id.to_owned()),
-            origin: CommentOrigin::Agent,
+            origin: ReviewCommentOrigin::Agent,
             commit_oid: commit_oid.to_owned(),
             path: self.path,
             line_start: self.line_start,
@@ -88,7 +89,7 @@ impl ParsedFinding {
             rationale: self.rationale,
             suggested_patch: self.suggested_patch,
             confidence: self.confidence,
-            status: CommentStatus::Open,
+            status: ReviewCommentStatus::Open,
             resolved_by: None,
             reopened_at_ms: None,
             checks: Vec::new(),
@@ -103,7 +104,7 @@ pub struct ParsedReview {
     /// Exactly one for each open comment that was asked about, in the order given.
     pub checks: Vec<ParsedCheck>,
     pub summary: String,
-    pub intent: Option<Intent>,
+    pub intent: Option<ReviewIntent>,
     /// `approve`, `comment`, or `request_changes`. Shown as a suggestion, and never acted on.
     pub suggested_verdict: Option<String>,
     pub findings: Vec<ParsedFinding>,
@@ -119,23 +120,23 @@ pub struct ParsedReview {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedCheck {
     pub comment_id: String,
-    pub report: Report,
-    pub anchor: Option<Anchor>,
+    pub report: ReviewReport,
+    pub anchor: Option<ReviewAnchor>,
     pub reason: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParsedProposal {
-    pub kind: ProposalKind,
+    pub kind: ReviewProposalKind,
     pub target_comment_id: Option<String>,
     pub new_title: Option<String>,
     pub new_rationale: Option<String>,
-    pub new_severity: Option<Severity>,
+    pub new_severity: Option<ReviewSeverity>,
 }
 
 impl ParsedProposal {
-    pub fn into_proposal(self, run_id: &str) -> Proposal {
-        Proposal {
+    pub fn into_proposal(self, run_id: &str) -> ReviewProposal {
+        ReviewProposal {
             id: String::new(),
             review_id: String::new(),
             run_id: run_id.to_owned(),
@@ -144,7 +145,7 @@ impl ParsedProposal {
             new_title: self.new_title,
             new_rationale: self.new_rationale,
             new_severity: self.new_severity,
-            state: ProposalState::Pending,
+            state: ReviewProposalState::Pending,
         }
     }
 }
@@ -203,12 +204,12 @@ fn extract_object(text: &str) -> Option<serde_json::Map<String, Value>> {
     })
 }
 
-fn severity_from(text: &str) -> Option<Severity> {
+fn severity_from(text: &str) -> Option<ReviewSeverity> {
     match text.trim().to_ascii_lowercase().as_str() {
-        "info" => Some(Severity::Info),
-        "low" => Some(Severity::Low),
-        "medium" => Some(Severity::Medium),
-        "high" => Some(Severity::High),
+        "info" => Some(ReviewSeverity::Info),
+        "low" => Some(ReviewSeverity::Low),
+        "medium" => Some(ReviewSeverity::Medium),
+        "high" => Some(ReviewSeverity::High),
         _ => None,
     }
 }
@@ -230,7 +231,10 @@ fn line_field(item: &serde_json::Map<String, Value>, name: &str) -> Option<u32> 
 }
 
 /// A file of the diff and lines in it, if the item names a real one.
-fn parse_anchor(item: &serde_json::Map<String, Value>, files: &ReviewedFiles) -> Option<Anchor> {
+fn parse_anchor(
+    item: &serde_json::Map<String, Value>,
+    files: &ReviewedFiles,
+) -> Option<ReviewAnchor> {
     let path = string_field(item, "path")?;
     if !is_plain_relative_path(path) {
         return None;
@@ -251,7 +255,7 @@ fn parse_anchor(item: &serde_json::Map<String, Value>, files: &ReviewedFiles) ->
             }
         }
     }
-    Some(Anchor {
+    Some(ReviewAnchor {
         path: path.to_owned(),
         line_start,
         line_end,
@@ -263,7 +267,7 @@ fn parse_anchor(item: &serde_json::Map<String, Value>, files: &ReviewedFiles) ->
 fn parse_checks(
     items: Option<&Value>,
     files: &ReviewedFiles,
-    open: &[Comment],
+    open: &[ReviewComment],
 ) -> (Vec<ParsedCheck>, u32) {
     let mut dropped = 0u32;
     let mut found: HashMap<&str, ParsedCheck> = HashMap::new();
@@ -281,9 +285,9 @@ fn parse_checks(
             let id = string_field(item, "id")?;
             let comment = open.iter().find(|c| c.id == id)?;
             let report = match string_field(item, "report")? {
-                "still_present" => Report::StillPresent,
-                "fixed" => Report::Fixed,
-                "unknown" => Report::Unknown,
+                "still_present" => ReviewReport::StillPresent,
+                "fixed" => ReviewReport::Fixed,
+                "unknown" => ReviewReport::Unknown,
                 _ => return None,
             };
             Some((item, comment.id.as_str(), report))
@@ -294,16 +298,16 @@ fn parse_checks(
         };
         if let Some(first) = found.get_mut(id) {
             // Two reports on one comment cannot both be trusted, and "fixed" would close it.
-            first.report = Report::Unknown;
+            first.report = ReviewReport::Unknown;
             first.anchor = None;
             dropped += 1;
             continue;
         }
         let mut anchor = None;
-        if report == Report::StillPresent {
+        if report == ReviewReport::StillPresent {
             anchor = parse_anchor(item, files);
             if anchor.is_none() {
-                report = Report::Unknown;
+                report = ReviewReport::Unknown;
                 dropped += 1;
             }
         }
@@ -323,7 +327,7 @@ fn parse_checks(
         .map(|c| {
             found.remove(c.id.as_str()).unwrap_or_else(|| ParsedCheck {
                 comment_id: c.id.clone(),
-                report: Report::Unknown,
+                report: ReviewReport::Unknown,
                 anchor: None,
                 reason: String::new(),
             })
@@ -333,7 +337,7 @@ fn parse_checks(
 }
 
 /// Whether a finding says again what an open comment already says, where it is now.
-fn repeats_open(finding: &ParsedFinding, comment: &Comment, check: &ParsedCheck) -> bool {
+fn repeats_open(finding: &ParsedFinding, comment: &ReviewComment, check: &ParsedCheck) -> bool {
     let at = check
         .anchor
         .clone()
@@ -351,7 +355,7 @@ fn repeats_open(finding: &ParsedFinding, comment: &Comment, check: &ParsedCheck)
 /// One finding, or why not. Used for the findings of a review and for an added comment.
 fn parse_finding(item: &Value, files: &ReviewedFiles) -> Option<ParsedFinding> {
     let item = item.as_object()?;
-    let Anchor {
+    let ReviewAnchor {
         path,
         line_start,
         line_end,
@@ -463,7 +467,7 @@ pub fn parse_review_result(
     text: &str,
     files: &ReviewedFiles,
     context_given: bool,
-    open: &[Comment],
+    open: &[ReviewComment],
 ) -> ParsedReview {
     let Some(object) = extract_object(text) else {
         return ParsedReview {
@@ -501,10 +505,9 @@ pub fn parse_review_result(
     dropped_items += dropped_reports;
     let before = findings.len();
     findings.retain(|finding| {
-        !open
-            .iter()
-            .zip(&checks)
-            .any(|(c, check)| check.report != Report::Fixed && repeats_open(finding, c, check))
+        !open.iter().zip(&checks).any(|(c, check)| {
+            check.report != ReviewReport::Fixed && repeats_open(finding, c, check)
+        })
     });
     dropped_items += (before - findings.len()) as u32;
     let dropped_for_cap = findings.len().saturating_sub(MAX_FINDINGS) as u32;
@@ -520,12 +523,12 @@ pub fn parse_review_result(
             }
             let claimed_user = string_field(intent, "source")
                 .is_some_and(|s| s.trim().eq_ignore_ascii_case("user"));
-            Some(Intent {
+            Some(ReviewIntent {
                 text,
                 source: if claimed_user && context_given {
-                    IntentSource::User
+                    ReviewIntentSource::User
                 } else {
-                    IntentSource::Inferred
+                    ReviewIntentSource::Inferred
                 },
             })
         });
@@ -550,7 +553,7 @@ pub fn parse_review_result(
 
 /// Reads the answer of a follow-up turn in the thread of `thread_comment`. A proposal may
 /// only be about that comment, and only if the agent wrote it.
-pub fn parse_follow_up_result(text: &str, thread_comment: &Comment) -> ParsedFollowUp {
+pub fn parse_follow_up_result(text: &str, thread_comment: &ReviewComment) -> ParsedFollowUp {
     let Some(object) = extract_object(text) else {
         // An agent that answers in plain words has still answered.
         return ParsedFollowUp {
@@ -589,22 +592,22 @@ pub fn parse_follow_up_result(text: &str, thread_comment: &Comment) -> ParsedFol
     }
 }
 
-fn parse_proposal(item: &Value, thread_comment: &Comment) -> Option<ParsedProposal> {
+fn parse_proposal(item: &Value, thread_comment: &ReviewComment) -> Option<ParsedProposal> {
     let item = item.as_object()?;
     let kind = match string_field(item, "kind")?
         .trim()
         .to_ascii_lowercase()
         .as_str()
     {
-        "revise" => ProposalKind::Revise,
-        "withdraw" => ProposalKind::Withdraw,
+        "revise" => ReviewProposalKind::Revise,
+        "withdraw" => ReviewProposalKind::Withdraw,
         _ => return None,
     };
     let target = string_field(item, "target_comment_id")?;
-    if target != thread_comment.id || thread_comment.origin == CommentOrigin::Human {
+    if target != thread_comment.id || thread_comment.origin == ReviewCommentOrigin::Human {
         return None;
     }
-    if kind == ProposalKind::Withdraw {
+    if kind == ReviewProposalKind::Withdraw {
         return Some(ParsedProposal {
             kind,
             target_comment_id: Some(target.to_owned()),

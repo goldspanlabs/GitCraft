@@ -34,7 +34,7 @@ const ENV_PLACEHOLDERS: [&str; 3] = [".example", ".sample", ".template"];
 const NAMED_PATHS: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TamperCheck {
+pub enum ReviewTamperCheck {
     /// The worktree's folder or its `.git` file was replaced or removed.
     GitFile,
     Head,
@@ -44,15 +44,15 @@ pub enum TamperCheck {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TamperFailure {
-    pub check: TamperCheck,
+pub struct ReviewTamperFailure {
+    pub check: ReviewTamperCheck,
     /// What the user is told.
     pub detail: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Verdict {
-    pub failures: Vec<TamperFailure>,
+    pub failures: Vec<ReviewTamperFailure>,
     /// Refs that differ from before the run, whoever changed them.
     pub changed_refs: Vec<String>,
 }
@@ -62,8 +62,8 @@ impl Verdict {
         self.failures.is_empty()
     }
 
-    fn fail(&mut self, check: TamperCheck, detail: impl Into<String>) {
-        self.failures.push(TamperFailure {
+    fn fail(&mut self, check: ReviewTamperCheck, detail: impl Into<String>) {
+        self.failures.push(ReviewTamperFailure {
             check,
             detail: detail.into(),
         });
@@ -505,7 +505,7 @@ impl RepoSession {
         // repository it now points to.
         if read_git_file(&tree.path).as_ref() != Some(&before.git_file) {
             verdict.fail(
-                TamperCheck::GitFile,
+                ReviewTamperCheck::GitFile,
                 "The review worktree's folder or its .git file was changed.",
             );
         } else {
@@ -525,20 +525,23 @@ impl RepoSession {
                         .map(|path| path.to_string_lossy().into_owned())
                         .collect();
                     verdict.fail(
-                        TamperCheck::Files,
+                        ReviewTamperCheck::Files,
                         format!("Files changed in the review worktree: {}", named.join(", ")),
                     );
                 }
                 Err(err) => verdict.fail(
-                    TamperCheck::Files,
+                    ReviewTamperCheck::Files,
                     format!("The review worktree's files could not be checked ({err})."),
                 ),
             }
             if head_of(&tree.path).ok().as_ref() != Some(&before.head) {
-                verdict.fail(TamperCheck::Head, "The review worktree's HEAD moved.");
+                verdict.fail(ReviewTamperCheck::Head, "The review worktree's HEAD moved.");
             }
             if index_of(&tree.path).ok().as_ref() != Some(&before.index) {
-                verdict.fail(TamperCheck::Index, "The review worktree's index changed.");
+                verdict.fail(
+                    ReviewTamperCheck::Index,
+                    "The review worktree's index changed.",
+                );
             }
         }
         self.verify_refs(tree, &mut verdict);
@@ -551,7 +554,7 @@ impl RepoSession {
             Ok(now) => now,
             Err(err) => {
                 verdict.fail(
-                    TamperCheck::Refs,
+                    ReviewTamperCheck::Refs,
                     format!("The repository's refs could not be checked ({err})."),
                 );
                 return;
@@ -568,11 +571,11 @@ impl RepoSession {
         match self.logs_naming_run(&tree.run_id) {
             Ok(by_run) if by_run.is_empty() => {}
             Ok(by_run) => verdict.fail(
-                TamperCheck::Refs,
+                ReviewTamperCheck::Refs,
                 format!("The run changed: {}", by_run.join(", ")),
             ),
             Err(err) => verdict.fail(
-                TamperCheck::Refs,
+                ReviewTamperCheck::Refs,
                 format!("The repository's ref logs could not be checked ({err})."),
             ),
         }

@@ -9,10 +9,11 @@ use super::*;
 use crate::{
     agents::{AgentAdapter, AgentTaskKind, EnvVar, RunSnapshot, RunState},
     review::{
-        context::RefKind, parse::parse_follow_up_result, worktree_run::TamperCheck, Comment,
-        CommentOrigin, CommentPatch, CommentStatus, FocusToggles, Message, MessageKind,
-        MessageRole, MessageState, Pointer, ProposalState, ReviewAgent, ReviewCounts, ReviewDepth,
-        RunKind, RunOutcome, Severity,
+        context::ReviewRefKind, parse::parse_follow_up_result, worktree_run::ReviewTamperCheck,
+        ReviewAgent, ReviewComment, ReviewCommentOrigin, ReviewCommentPatch, ReviewCommentStatus,
+        ReviewCounts, ReviewDepth, ReviewFocusToggles, ReviewMessage, ReviewMessageKind,
+        ReviewMessageRole, ReviewMessageState, ReviewPointer, ReviewProposalState, ReviewRunKind,
+        ReviewRunOutcome, ReviewSeverity,
     },
 };
 
@@ -51,18 +52,18 @@ fn fixture() -> (tempfile::TempDir, RepoSession) {
     (repo, session)
 }
 
-fn local(name: &str) -> RefChoice {
-    RefChoice {
+fn local(name: &str) -> ReviewRefChoice {
+    ReviewRefChoice {
         name: name.into(),
-        kind: RefKind::Local,
+        kind: ReviewRefKind::Local,
     }
 }
 
-fn topic() -> RefChoice {
+fn topic() -> ReviewRefChoice {
     local("topic")
 }
 
-fn main_ref() -> RefChoice {
+fn main_ref() -> ReviewRefChoice {
     local("main")
 }
 
@@ -75,7 +76,7 @@ fn settings() -> ReviewSettings {
             effort: None,
             depth: ReviewDepth::Standard,
         },
-        focus: FocusToggles::default(),
+        focus: ReviewFocusToggles::default(),
         context_text: String::new(),
     }
 }
@@ -183,7 +184,7 @@ fn preparing_records_the_run_and_points_the_request_at_a_worktree() {
     assert!(!prepared.request.stdin_text.contains("TOKEN=abc"));
     let detail = session.review_store().read_review(&review.id).unwrap();
     assert_eq!(detail.runs[0].id, prepared.run_id);
-    assert_eq!(detail.runs[0].state, RunOutcome::Running);
+    assert_eq!(detail.runs[0].state, ReviewRunOutcome::Running);
     assert!(detail.runs[0].owner.is_some() && detail.runs[0].started_at_ms.is_some());
     assert_eq!(git(repo.path(), &["for-each-ref"]), before);
     assert_eq!(git(repo.path(), &["status", "--porcelain"]), "");
@@ -193,7 +194,7 @@ fn preparing_records_the_run_and_points_the_request_at_a_worktree() {
     assert!(work.exists());
     assert_eq!(
         session.open_review(&review.id).unwrap().runs[0].state,
-        RunOutcome::Running
+        ReviewRunOutcome::Running
     );
     assert!(session.abandoned_review_worktrees().unwrap().is_empty());
 }
@@ -232,7 +233,7 @@ fn a_failed_preparation_leaves_nothing_running() {
     bad.binary_version = Some("codex-cli 0.100.0".into()); // refused by the request builder
     assert!(session.prepare_review_run(&review.id, bad).is_err());
     let runs = session.review_store().read_review(&review.id).unwrap().runs;
-    assert_eq!(runs[0].state, RunOutcome::Failed);
+    assert_eq!(runs[0].state, ReviewRunOutcome::Failed);
     assert!(runs[0].error.as_deref().unwrap().contains("0.171.0"));
     assert!(session.leftover_review_worktrees(&[]).unwrap().is_empty());
     session.prepare_review_run(&review.id, options()).unwrap();
@@ -249,7 +250,7 @@ fn discarding_a_run_removes_its_worktree() {
     let run = session.review_store().read_review(&review.id).unwrap().runs[0].clone();
     assert_eq!(
         (run.kind, run.state),
-        (RunKind::Review, RunOutcome::Cancelled)
+        (ReviewRunKind::Review, ReviewRunOutcome::Cancelled)
     );
     // Again changes nothing.
     session
@@ -289,7 +290,7 @@ fn a_worktree_of_a_live_owner_is_not_left_over() {
         .record_run(
             &review.id,
             new_run(
-                RunKind::Review,
+                ReviewRunKind::Review,
                 (&review.head_oid, &review.base_oid, &review.merge_base_oid),
                 other.clone(),
             ),
@@ -301,13 +302,13 @@ fn a_worktree_of_a_live_owner_is_not_left_over() {
     assert!(session.abandoned_review_worktrees().unwrap().is_empty());
     assert_eq!(
         session.open_review(&review.id).unwrap().runs[0].state,
-        RunOutcome::Running
+        ReviewRunOutcome::Running
     );
     drop(held);
     assert_eq!(session.abandoned_review_worktrees().unwrap(), [run.id]);
     assert_eq!(
         session.open_review(&review.id).unwrap().runs[0].state,
-        RunOutcome::Failed
+        ReviewRunOutcome::Failed
     );
 }
 
@@ -398,7 +399,7 @@ fn a_second_review_reports_on_the_comments_it_was_sent() {
     );
     assert_eq!(
         read(&session, &review).comments[0].status,
-        CommentStatus::Resolved
+        ReviewCommentStatus::Resolved
     );
 }
 
@@ -416,7 +417,7 @@ fn an_unreadable_answer_fails_the_run_and_keeps_open_comments_in_place() {
     let ReviewRunResult::Failed { run: failed } = result else {
         panic!("{result:?}")
     };
-    assert_eq!(failed.state, RunOutcome::Failed);
+    assert_eq!(failed.state, ReviewRunOutcome::Failed);
     assert_eq!(failed.raw_output.as_deref(), Some("sorry, no"));
     assert_eq!(
         failed.error.as_deref(),
@@ -424,7 +425,7 @@ fn an_unreadable_answer_fails_the_run_and_keeps_open_comments_in_place() {
     );
     let comment = &read(&session, &review).comments[0];
     assert!(comment.checks.is_empty());
-    assert_eq!(comment.status, CommentStatus::Open);
+    assert_eq!(comment.status, ReviewCommentStatus::Open);
     assert!(!work_dir(&second).exists());
 }
 
@@ -440,8 +441,8 @@ fn a_changed_worktree_stores_nothing() {
     else {
         panic!("{result:?}")
     };
-    assert!(failures.iter().any(|f| f.check == TamperCheck::Files));
-    assert_eq!(tampered.state, RunOutcome::Tampered);
+    assert!(failures.iter().any(|f| f.check == ReviewTamperCheck::Files));
+    assert_eq!(tampered.state, ReviewRunOutcome::Tampered);
     assert!(tampered.error.is_some());
     assert!(read(&session, &review).comments.is_empty());
     assert!(!work_dir(&run).exists());
@@ -461,9 +462,9 @@ fn an_active_snapshot_is_refused_and_the_run_kept() {
 #[test]
 fn a_run_that_did_not_succeed_is_recorded() {
     for (state, outcome) in [
-        (RunState::Cancelled, RunOutcome::Cancelled),
-        (RunState::TimedOut, RunOutcome::TimedOut),
-        (RunState::Failed, RunOutcome::Failed),
+        (RunState::Cancelled, ReviewRunOutcome::Cancelled),
+        (RunState::TimedOut, ReviewRunOutcome::TimedOut),
+        (RunState::Failed, ReviewRunOutcome::Failed),
     ] {
         let (_repo, session, review, run) = prepared();
         let result = finish(&session, &review, &run, done(state, ""));
@@ -521,19 +522,19 @@ fn with_question() -> (tempfile::TempDir, RepoSession, Review, String, String) {
         .review_store()
         .append_message(
             &review.id,
-            Message {
+            ReviewMessage {
                 id: String::new(),
                 review_id: String::new(),
-                role: MessageRole::User,
-                kind: MessageKind::Text,
+                role: ReviewMessageRole::User,
+                kind: ReviewMessageKind::Text,
                 text: "Why does this matter?".into(),
-                pointer: Some(Pointer {
+                pointer: Some(ReviewPointer {
                     comment_id: Some(comment.clone()),
                     path: None,
                     line_start: None,
                     line_end: None,
                 }),
-                state: MessageState::Queued,
+                state: ReviewMessageState::Queued,
                 run_id: None,
                 created_at_ms: 0,
             },
@@ -578,11 +579,15 @@ fn a_follow_up_replies_in_the_thread_and_changes_no_comment() {
         thread,
         [
             (
-                MessageRole::User,
+                ReviewMessageRole::User,
                 "Why does this matter?",
-                MessageState::Delivered
+                ReviewMessageState::Delivered
             ),
-            (MessageRole::Agent, "Because.", MessageState::Sent),
+            (
+                ReviewMessageRole::Agent,
+                "Because.",
+                ReviewMessageState::Sent
+            ),
         ]
     );
     let answer = &after.conversation.messages[1];
@@ -594,7 +599,7 @@ fn a_follow_up_replies_in_the_thread_and_changes_no_comment() {
     assert_eq!(after.conversation.proposals.len(), 1);
     assert_eq!(
         after.conversation.proposals[0].state,
-        ProposalState::Pending
+        ReviewProposalState::Pending
     );
     assert_eq!(after.comments, before.comments);
     assert_eq!(after.review.head_oid, before.review.head_oid);
@@ -622,7 +627,7 @@ fn applying_a_follow_up_twice_adds_one_reply() {
     let store = session.review_store();
     let mut record = read(&session, &review).runs[1].clone();
     assert_eq!(record.id, run.run_id);
-    record.state = RunOutcome::Succeeded;
+    record.state = ReviewRunOutcome::Succeeded;
     let asked = read(&session, &review).comments[0].clone();
     let parsed = parse_follow_up_result(&reply(&comment), &asked);
     let first = store
@@ -662,7 +667,10 @@ fn a_saved_reply_is_not_lost_when_gitcraft_quits_before_recording_the_run() {
         store.fail_abandoned_runs(&review.id, &|_| false).unwrap(),
         0
     );
-    assert_eq!(read(&session, &review).runs[1].state, RunOutcome::Succeeded);
+    assert_eq!(
+        read(&session, &review).runs[1].state,
+        ReviewRunOutcome::Succeeded
+    );
 }
 
 #[test]
@@ -678,7 +686,7 @@ fn an_empty_reply_fails_the_run() {
     );
     let conversation = read(&session, &review).conversation;
     assert_eq!(conversation.messages.len(), 1);
-    assert_eq!(conversation.messages[0].state, MessageState::Queued);
+    assert_eq!(conversation.messages[0].state, ReviewMessageState::Queued);
 }
 
 #[test]
@@ -688,22 +696,22 @@ fn a_follow_up_needs_a_finished_review() {
     let comment = store
         .add_comment(
             &review.id,
-            Comment {
+            ReviewComment {
                 id: String::new(),
                 review_id: String::new(),
                 run_id: None,
-                origin: CommentOrigin::Human,
+                origin: ReviewCommentOrigin::Human,
                 commit_oid: review.head_oid.clone(),
                 path: "b.txt".into(),
                 line_start: 1,
                 line_end: 1,
-                severity: Severity::Info,
+                severity: ReviewSeverity::Info,
                 category: "note".into(),
                 title: "Mine".into(),
                 rationale: String::new(),
                 suggested_patch: None,
                 confidence: None,
-                status: CommentStatus::Open,
+                status: ReviewCommentStatus::Open,
                 resolved_by: None,
                 reopened_at_ms: None,
                 checks: vec![],
@@ -715,19 +723,19 @@ fn a_follow_up_needs_a_finished_review() {
     let message = store
         .append_message(
             &review.id,
-            Message {
+            ReviewMessage {
                 id: String::new(),
                 review_id: String::new(),
-                role: MessageRole::User,
-                kind: MessageKind::Text,
+                role: ReviewMessageRole::User,
+                kind: ReviewMessageKind::Text,
                 text: "?".into(),
-                pointer: Some(Pointer {
+                pointer: Some(ReviewPointer {
                     comment_id: Some(comment.id),
                     path: None,
                     line_start: None,
                     line_end: None,
                 }),
-                state: MessageState::Sent,
+                state: ReviewMessageState::Sent,
                 run_id: None,
                 created_at_ms: 0,
             },
@@ -755,7 +763,7 @@ fn another_gitcrafts_run_cannot_be_discarded_while_it_runs() {
         .record_run(
             &review.id,
             new_run(
-                RunKind::Review,
+                ReviewRunKind::Review,
                 (&review.head_oid, &review.base_oid, &review.merge_base_oid),
                 other.clone(),
             ),
@@ -766,12 +774,18 @@ fn another_gitcrafts_run_cannot_be_discarded_while_it_runs() {
         .unwrap();
     assert!(session.discard_review_run(&review.id, &run.id).is_err());
     assert!(tree.path().exists());
-    assert_eq!(read(&session, &review).runs[0].state, RunOutcome::Running);
+    assert_eq!(
+        read(&session, &review).runs[0].state,
+        ReviewRunOutcome::Running
+    );
     // Once that GitCraft is gone, the run can be cleared away.
     drop(held);
     session.discard_review_run(&review.id, &run.id).unwrap();
     assert!(!tree.path().exists());
-    assert_eq!(read(&session, &review).runs[0].state, RunOutcome::Cancelled);
+    assert_eq!(
+        read(&session, &review).runs[0].state,
+        ReviewRunOutcome::Cancelled
+    );
 }
 
 #[test]
@@ -783,7 +797,10 @@ fn a_run_being_finished_cannot_be_discarded() {
         .unwrap();
     assert!(session.discard_review_run(&review.id, &run.run_id).is_err());
     assert!(work_dir(&run).exists());
-    assert_eq!(read(&session, &review).runs[0].state, RunOutcome::Running);
+    assert_eq!(
+        read(&session, &review).runs[0].state,
+        ReviewRunOutcome::Running
+    );
     pending_runs().insert((session.common_dir(), run.run_id.clone()), taken);
     session.discard_review_run(&review.id, &run.run_id).unwrap();
 }
@@ -798,7 +815,10 @@ fn a_run_is_cancelled_even_if_its_worktree_cannot_be_removed() {
     let result = session.discard_review_run(&review.id, &run.run_id);
     mode(0o700);
     result.unwrap();
-    assert_eq!(read(&session, &review).runs[0].state, RunOutcome::Cancelled);
+    assert_eq!(
+        read(&session, &review).runs[0].state,
+        ReviewRunOutcome::Cancelled
+    );
     session.prepare_review_run(&review.id, options()).unwrap();
 }
 
@@ -866,9 +886,9 @@ fn a_repeat_is_matched_against_the_comment_as_it_was_sent() {
     let mine = store
         .add_comment(
             &review.id,
-            Comment {
+            ReviewComment {
                 run_id: None,
-                origin: CommentOrigin::Human,
+                origin: ReviewCommentOrigin::Human,
                 title: "Old title".into(),
                 ..first
             },
@@ -880,7 +900,7 @@ fn a_repeat_is_matched_against_the_comment_as_it_was_sent() {
         .update_comment(
             &review.id,
             &mine.id,
-            CommentPatch {
+            ReviewCommentPatch {
                 title: Some("New title".into()),
                 ..Default::default()
             },
@@ -910,7 +930,7 @@ fn discarding_a_follow_up_whose_reply_was_saved_keeps_it() {
     let before = fs::read(&path).unwrap();
     let store = session.review_store();
     let mut record = read(&session, &review).runs[1].clone();
-    record.state = RunOutcome::Succeeded;
+    record.state = ReviewRunOutcome::Succeeded;
     let asked = read(&session, &review).comments[0].clone();
     store
         .apply_follow_up(
@@ -922,7 +942,10 @@ fn discarding_a_follow_up_whose_reply_was_saved_keeps_it() {
         .unwrap();
     fs::write(&path, before).unwrap(); // the run's record was never saved
     session.discard_review_run(&review.id, &run.run_id).unwrap();
-    assert_eq!(read(&session, &review).runs[1].state, RunOutcome::Succeeded);
+    assert_eq!(
+        read(&session, &review).runs[1].state,
+        ReviewRunOutcome::Succeeded
+    );
     assert!(!work_dir(&run).exists());
 }
 
@@ -959,7 +982,7 @@ fn a_review_that_cannot_be_opened_does_not_expose_a_live_worktree() {
         .record_run(
             &review.id,
             new_run(
-                RunKind::Review,
+                ReviewRunKind::Review,
                 (&review.head_oid, &review.base_oid, &review.merge_base_oid),
                 other.clone(),
             ),
@@ -996,7 +1019,7 @@ fn retrying_a_finish_never_overwrites_a_saved_reply() {
     let before = fs::read(&path).unwrap();
     let store = session.review_store();
     let mut record = read(&session, &review).runs[1].clone();
-    record.state = RunOutcome::Succeeded;
+    record.state = ReviewRunOutcome::Succeeded;
     let asked = read(&session, &review).comments[0].clone();
     store
         .apply_follow_up(
@@ -1014,6 +1037,9 @@ fn retrying_a_finish_never_overwrites_a_saved_reply() {
         matches!(result, ReviewRunResult::Saved { .. }),
         "{result:?}"
     );
-    assert_eq!(read(&session, &review).runs[1].state, RunOutcome::Succeeded);
+    assert_eq!(
+        read(&session, &review).runs[1].state,
+        ReviewRunOutcome::Succeeded
+    );
     assert!(!work_dir(&run).exists());
 }

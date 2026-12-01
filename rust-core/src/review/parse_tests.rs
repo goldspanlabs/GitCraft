@@ -1,7 +1,7 @@
 use serde_json::json;
 
 use super::*;
-use crate::review::model::CommentCheck;
+use crate::review::model::ReviewCommentCheck;
 
 fn files() -> ReviewedFiles {
     ReviewedFiles::new([
@@ -30,12 +30,12 @@ fn review(findings: Vec<serde_json::Value>) -> ParsedReview {
     parse_review_result(&answer(findings), &files(), false, &[])
 }
 
-fn comment(id: &str, origin: CommentOrigin) -> Comment {
+fn comment(id: &str, origin: ReviewCommentOrigin) -> ReviewComment {
     ParsedFinding {
         path: "src/a.rs".into(),
         line_start: 1,
         line_end: 1,
-        severity: Severity::Low,
+        severity: ReviewSeverity::Low,
         category: "c".into(),
         title: "t".into(),
         rationale: String::new(),
@@ -46,7 +46,7 @@ fn comment(id: &str, origin: CommentOrigin) -> Comment {
     .tap(|c| {
         c.id = id.into();
         c.origin = origin;
-        if origin == CommentOrigin::Human {
+        if origin == ReviewCommentOrigin::Human {
             c.run_id = None;
         }
     })
@@ -58,7 +58,7 @@ trait Tap: Sized {
         self
     }
 }
-impl Tap for Comment {}
+impl Tap for ReviewComment {}
 
 // ----- reading the JSON -----
 
@@ -71,7 +71,7 @@ fn a_good_answer_is_read_in_full() {
         (f.path.as_str(), f.line_start, f.line_end),
         ("src/a.rs", 3, 5)
     );
-    assert_eq!(f.severity, Severity::High);
+    assert_eq!(f.severity, ReviewSeverity::High);
     assert_eq!(f.confidence, Some(0.7));
     assert_eq!(parsed.summary, "Looks mostly fine.");
     assert_eq!(parsed.suggested_verdict.as_deref(), Some("comment"));
@@ -219,7 +219,7 @@ fn confidence_is_clamped_and_severity_is_case_insensitive() {
     let mut item = finding("src/a.rs", 1, 1, "HIGH", "x");
     item["confidence"] = json!(7);
     let parsed = review(vec![item]);
-    assert_eq!(parsed.findings[0].severity, Severity::High);
+    assert_eq!(parsed.findings[0].severity, ReviewSeverity::High);
     assert_eq!(parsed.findings[0].confidence, Some(1.0));
 }
 
@@ -251,7 +251,7 @@ fn duplicates_keep_the_higher_severity() {
     assert_eq!(parsed.findings.len(), 3);
     assert_eq!(parsed.dropped_items, 1);
     let first = parsed.findings.iter().find(|f| f.line_start == 5).unwrap();
-    assert_eq!(first.severity, Severity::High);
+    assert_eq!(first.severity, ReviewSeverity::High);
     assert!(parsed
         .findings
         .iter()
@@ -272,7 +272,7 @@ fn only_the_best_thirty_are_kept_and_the_rest_are_counted_apart() {
     assert_eq!(parsed.dropped_items, 0);
     assert!(parsed.findings[..5]
         .iter()
-        .all(|f| f.severity == Severity::High));
+        .all(|f| f.severity == ReviewSeverity::High));
 }
 
 #[test]
@@ -288,16 +288,16 @@ fn an_absurd_number_of_items_is_not_all_examined() {
 fn the_intent_is_the_users_only_when_the_user_gave_context() {
     let text = json!({"intent": {"text": "Make login faster", "source": "user"}}).to_string();
     let with = parse_review_result(&text, &files(), true, &[]);
-    assert_eq!(with.intent.unwrap().source, IntentSource::User);
+    assert_eq!(with.intent.unwrap().source, ReviewIntentSource::User);
     let without = parse_review_result(&text, &files(), false, &[]);
-    assert_eq!(without.intent.unwrap().source, IntentSource::Inferred);
+    assert_eq!(without.intent.unwrap().source, ReviewIntentSource::Inferred);
     let inferred = json!({"intent": {"text": "x", "source": "inferred"}}).to_string();
     assert_eq!(
         parse_review_result(&inferred, &files(), true, &[])
             .intent
             .unwrap()
             .source,
-        IntentSource::Inferred
+        ReviewIntentSource::Inferred
     );
 }
 
@@ -323,8 +323,8 @@ fn a_finding_becomes_an_open_agent_comment_for_the_store() {
     let parsed = review(vec![finding("src/a.rs", 3, 5, "high", "Missing check")]);
     let oid = "0123456789abcdef0123456789abcdef01234567";
     let comment = parsed.findings[0].clone().into_comment("run1", oid);
-    assert_eq!(comment.origin, CommentOrigin::Agent);
-    assert_eq!(comment.status, CommentStatus::Open);
+    assert_eq!(comment.origin, ReviewCommentOrigin::Agent);
+    assert_eq!(comment.status, ReviewCommentStatus::Open);
     assert_eq!(comment.run_id.as_deref(), Some("run1"));
     assert_eq!(comment.commit_oid, oid);
     assert!(comment.resolved_by.is_none() && comment.reopened_at_ms.is_none());
@@ -334,7 +334,7 @@ fn a_finding_becomes_an_open_agent_comment_for_the_store() {
 
 fn follow_up(proposals: Vec<serde_json::Value>) -> ParsedFollowUp {
     let text = json!({"answer": "Fixed my note.", "proposals": proposals}).to_string();
-    parse_follow_up_result(&text, &comment("c1", CommentOrigin::Agent))
+    parse_follow_up_result(&text, &comment("c1", ReviewCommentOrigin::Agent))
 }
 
 #[test]
@@ -346,8 +346,8 @@ fn a_follow_up_with_valid_proposals_of_each_kind() {
     assert_eq!(parsed.answer, "Fixed my note.");
     assert_eq!(parsed.proposals.len(), 2);
     assert_eq!(parsed.dropped_items, 0);
-    assert_eq!(parsed.proposals[0].new_severity, Some(Severity::High));
-    assert_eq!(parsed.proposals[1].kind, ProposalKind::Withdraw);
+    assert_eq!(parsed.proposals[0].new_severity, Some(ReviewSeverity::High));
+    assert_eq!(parsed.proposals[1].kind, ReviewProposalKind::Withdraw);
 }
 
 #[test]
@@ -371,7 +371,7 @@ fn a_proposal_about_a_comment_the_user_wrote_or_one_that_does_not_exist_is_dropp
 fn a_follow_up_answered_in_plain_words_is_still_an_answer() {
     let parsed = parse_follow_up_result(
         "It is intentional, so no change.\u{1b}[0m",
-        &comment("c1", CommentOrigin::Agent),
+        &comment("c1", ReviewCommentOrigin::Agent),
     );
     assert_eq!(parsed.answer, "It is intentional, so no change.[0m");
     assert!(parsed.proposals.is_empty());
@@ -381,7 +381,7 @@ fn a_follow_up_answered_in_plain_words_is_still_an_answer() {
 fn a_proposal_becomes_a_pending_store_proposal() {
     let parsed = follow_up(vec![json!({"kind": "withdraw", "target_comment_id": "c1"})]);
     let proposal = parsed.proposals[0].clone().into_proposal("run9");
-    assert_eq!(proposal.state, ProposalState::Pending);
+    assert_eq!(proposal.state, ReviewProposalState::Pending);
     assert_eq!(proposal.run_id, "run9");
 }
 
@@ -423,7 +423,7 @@ fn a_better_finding_replaces_every_repeat_it_overlaps_not_only_the_first() {
         finding("src/a.rs", 2, 6, "high", "missing  CHECK"),
     ]);
     assert_eq!(parsed.findings.len(), 1);
-    assert_eq!(parsed.findings[0].severity, Severity::High);
+    assert_eq!(parsed.findings[0].severity, ReviewSeverity::High);
     assert_eq!(
         (parsed.findings[0].line_start, parsed.findings[0].line_end),
         (2, 6)
@@ -455,10 +455,10 @@ fn prior(
 #[test]
 fn every_open_comment_gets_exactly_one_report() {
     let open = [
-        comment("a", CommentOrigin::Agent),
-        comment("b", CommentOrigin::Human),
-        comment("c", CommentOrigin::Agent),
-        comment("d", CommentOrigin::Agent),
+        comment("a", ReviewCommentOrigin::Agent),
+        comment("b", ReviewCommentOrigin::Human),
+        comment("c", ReviewCommentOrigin::Agent),
+        comment("d", ReviewCommentOrigin::Agent),
     ];
     let text = json!({"summary": "s", "intent": null, "suggested_verdict": null, "findings": [], "prior": [
         prior("a", "fixed", json!(null), json!(null)),
@@ -477,15 +477,15 @@ fn every_open_comment_gets_exactly_one_report() {
     assert_eq!(
         got,
         [
-            ("a", Report::Unknown), // reported twice
-            ("b", Report::StillPresent),
-            ("c", Report::Unknown),
-            ("d", Report::Unknown)
+            ("a", ReviewReport::Unknown), // reported twice
+            ("b", ReviewReport::StillPresent),
+            ("c", ReviewReport::Unknown),
+            ("d", ReviewReport::Unknown)
         ]
     );
     assert_eq!(
         parsed.checks[1].anchor,
-        Some(Anchor {
+        Some(ReviewAnchor {
             path: "src/a.rs".into(),
             line_start: 7,
             line_end: 7
@@ -496,7 +496,7 @@ fn every_open_comment_gets_exactly_one_report() {
 
 #[test]
 fn a_finding_that_repeats_an_open_comment_is_dropped() {
-    let open = [comment("a", CommentOrigin::Agent)]; // src/a.rs:1, title "t"
+    let open = [comment("a", ReviewCommentOrigin::Agent)]; // src/a.rs:1, title "t"
     let text = json!({"summary": "s", "intent": null, "suggested_verdict": null,
         "findings": [finding("src/a.rs", 7, 7, "low", "T")],
         "prior": [prior("a", "still_present", json!("src/a.rs"), json!(7))]})
@@ -520,9 +520,9 @@ fn a_summary_is_cut_to_three_hundred_characters() {
 
 #[test]
 fn an_unreadable_answer_reports_every_open_comment_as_unknown() {
-    let open = [comment("a", CommentOrigin::Agent)];
+    let open = [comment("a", ReviewCommentOrigin::Agent)];
     let parsed = parse_review_result("not json", &files(), false, &open);
-    assert_eq!(parsed.checks[0].report, Report::Unknown);
+    assert_eq!(parsed.checks[0].report, ReviewReport::Unknown);
 }
 
 #[test]
@@ -531,7 +531,7 @@ fn nothing_can_be_proposed_in_the_thread_of_the_users_comment() {
         {"kind": "withdraw", "target_comment_id": "mine"}
     ]})
     .to_string();
-    let parsed = parse_follow_up_result(&text, &comment("mine", CommentOrigin::Human));
+    let parsed = parse_follow_up_result(&text, &comment("mine", ReviewCommentOrigin::Human));
     assert!(parsed.proposals.is_empty());
     assert_eq!(parsed.dropped_items, 1);
 }
@@ -545,12 +545,12 @@ fn a_proposal_about_another_agent_comment_is_dropped() {
 
 #[test]
 fn a_finding_repeating_a_moved_comment_is_dropped_even_when_its_report_is_unknown() {
-    let mut moved = comment("a", CommentOrigin::Agent); // made at src/a.rs:1
-    moved.checks.push(CommentCheck {
+    let mut moved = comment("a", ReviewCommentOrigin::Agent); // made at src/a.rs:1
+    moved.checks.push(ReviewCommentCheck {
         run_id: "second".into(),
         head_oid: "d".repeat(40),
-        report: Report::StillPresent,
-        anchor: Some(Anchor {
+        report: ReviewReport::StillPresent,
+        anchor: Some(ReviewAnchor {
             path: "src/a.rs".into(),
             line_start: 40,
             line_end: 40,
@@ -581,9 +581,13 @@ fn a_comment_reported_twice_is_unknown_in_either_order() {
             &text,
             &files(),
             false,
-            &[comment("a", CommentOrigin::Agent)],
+            &[comment("a", ReviewCommentOrigin::Agent)],
         );
-        assert_eq!(parsed.checks[0].report, Report::Unknown, "{reports:?}");
+        assert_eq!(
+            parsed.checks[0].report,
+            ReviewReport::Unknown,
+            "{reports:?}"
+        );
         assert_eq!(parsed.dropped_items, 1);
     }
 }

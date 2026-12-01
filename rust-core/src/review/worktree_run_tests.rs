@@ -61,7 +61,7 @@ impl Fixture {
         git_env(tree.path(), args, &run_environment(RUN))
     }
 
-    fn failures(&self, tree: &ReviewWorktree) -> Vec<TamperCheck> {
+    fn failures(&self, tree: &ReviewWorktree) -> Vec<ReviewTamperCheck> {
         self.session
             .verify_review_worktree(tree)
             .failures
@@ -288,7 +288,7 @@ fn writing_changing_or_deleting_files_is_tampering() {
         let tree = f.create();
         act(tree.path());
         assert!(
-            f.failures(&tree).contains(&TamperCheck::Files),
+            f.failures(&tree).contains(&ReviewTamperCheck::Files),
             "{what} was not noticed"
         );
     }
@@ -310,7 +310,7 @@ fn only_a_finder_file_is_passed_over() {
         let f = fixture_with(&[("sub/kept.txt", "k")]);
         let tree = f.create();
         act(tree.path());
-        assert!(f.failures(&tree).contains(&TamperCheck::Files));
+        assert!(f.failures(&tree).contains(&ReviewTamperCheck::Files));
     }
 }
 
@@ -321,7 +321,7 @@ fn marking_an_index_entry_is_tampering() {
         let tree = f.create();
         f.as_agent(&tree, &["update-index", flag, "b.txt"]);
         assert!(
-            f.failures(&tree).contains(&TamperCheck::Index),
+            f.failures(&tree).contains(&ReviewTamperCheck::Index),
             "{flag} was not noticed"
         );
     }
@@ -372,7 +372,7 @@ fn turning_a_staged_file_into_an_intention_to_add_it_is_tampering() {
     let tree = f.create();
     f.as_agent(&tree, &["rm", "-q", "--cached", "empty.txt"]);
     f.as_agent(&tree, &["add", "--intent-to-add", "empty.txt"]);
-    assert!(f.failures(&tree).contains(&TamperCheck::Index));
+    assert!(f.failures(&tree).contains(&ReviewTamperCheck::Index));
 }
 
 #[test]
@@ -442,7 +442,7 @@ fn staging_something_is_tampering() {
     let f = fixture();
     let tree = f.create();
     f.as_agent(&tree, &["rm", "-q", "--cached", "b.txt"]);
-    assert!(f.failures(&tree).contains(&TamperCheck::Index));
+    assert!(f.failures(&tree).contains(&ReviewTamperCheck::Index));
 }
 
 #[test]
@@ -450,7 +450,7 @@ fn committing_in_the_worktree_is_tampering() {
     let f = fixture();
     let tree = f.create();
     f.as_agent(&tree, &["commit", "-q", "--allow-empty", "-m", "agent"]);
-    assert!(f.failures(&tree).contains(&TamperCheck::Head));
+    assert!(f.failures(&tree).contains(&ReviewTamperCheck::Head));
 }
 
 #[test]
@@ -466,7 +466,7 @@ fn a_ref_the_run_moved_created_or_tagged_is_tampering() {
         let tree = f.create();
         f.as_agent(&tree, args);
         assert!(
-            f.failures(&tree).contains(&TamperCheck::Refs),
+            f.failures(&tree).contains(&ReviewTamperCheck::Refs),
             "{args:?} was not noticed"
         );
     }
@@ -478,7 +478,7 @@ fn stashing_in_the_worktree_is_tampering() {
     let tree = f.create();
     put(tree.path(), "b.txt", "changed\n");
     f.as_agent(&tree, &["stash", "-q"]);
-    assert!(f.failures(&tree).contains(&TamperCheck::Refs));
+    assert!(f.failures(&tree).contains(&ReviewTamperCheck::Refs));
 }
 
 #[test]
@@ -496,10 +496,9 @@ fn a_ref_the_run_moved_and_then_put_back_is_tampering() {
         let verdict = f.session.verify_review_worktree(&tree);
         assert!(verdict.changed_refs.is_empty(), "{verdict:?}");
         assert!(
-            verdict
-                .failures
-                .iter()
-                .any(|x| x.check == TamperCheck::Refs && x.detail.contains("refs/heads/topic")),
+            verdict.failures.iter().any(
+                |x| x.check == ReviewTamperCheck::Refs && x.detail.contains("refs/heads/topic")
+            ),
             "{verdict:?}"
         );
     }
@@ -511,7 +510,7 @@ fn moving_the_worktrees_head_and_putting_it_back_is_tampering() {
     let tree = f.create();
     f.as_agent(&tree, &["checkout", "-q", "--detach", "main"]);
     f.as_agent(&tree, &["checkout", "-q", "--detach", &f.head]);
-    assert!(f.failures(&tree).contains(&TamperCheck::Refs));
+    assert!(f.failures(&tree).contains(&ReviewTamperCheck::Refs));
 }
 
 #[test]
@@ -519,7 +518,7 @@ fn checking_out_another_branch_in_the_users_checkout_is_tampering() {
     let f = fixture();
     let tree = f.create();
     git_env(f.path(), &["switch", "-q", "topic"], &run_environment(RUN));
-    assert!(f.failures(&tree).contains(&TamperCheck::Refs));
+    assert!(f.failures(&tree).contains(&ReviewTamperCheck::Refs));
 }
 
 #[test]
@@ -572,7 +571,7 @@ fn a_replaced_git_file_is_tampering_and_no_git_command_follows_it() {
         format!("gitdir: {}\n", evil.path().join(".git").display()),
     )
     .unwrap();
-    assert_eq!(f.failures(&tree), [TamperCheck::GitFile]);
+    assert_eq!(f.failures(&tree), [ReviewTamperCheck::GitFile]);
     assert!(!ran.exists());
     f.session.remove_review_worktree(tree).unwrap();
     assert!(!ran.exists());

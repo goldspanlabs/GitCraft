@@ -55,7 +55,7 @@ struct ListFile<T> {
 #[derive(Clone, Serialize, Deserialize)]
 struct AppliedResult {
     run: ReviewRun,
-    intent: Option<Intent>,
+    intent: Option<ReviewIntent>,
 }
 
 /// What a list file records beside its items.
@@ -438,10 +438,10 @@ impl ReviewStore {
         }
         let result = change(self, &dir, &mut review)?;
         // A comments file that cannot be read leaves the last counts as they were.
-        if let Ok(list) = read_json::<ListFile<Comment>>(&dir.join("comments.json")) {
+        if let Ok(list) = read_json::<ListFile<ReviewComment>>(&dir.join("comments.json")) {
             let count = |status| list.items.iter().filter(|c| c.status == status).count() as u32;
-            review.open_comments = count(CommentStatus::Open);
-            review.resolved_comments = count(CommentStatus::Resolved);
+            review.open_comments = count(ReviewCommentStatus::Open);
+            review.resolved_comments = count(ReviewCommentStatus::Resolved);
         }
         review.updated_at_ms = now_ms();
         review.size_bytes = dir_size(&dir);
@@ -502,7 +502,7 @@ impl ReviewStore {
             finished: Vec::new(),
             settings: new.settings,
             intent: None,
-            snapshots: vec![SnapshotKey {
+            snapshots: vec![ReviewSnapshotKey {
                 merge_base_oid: new.merge_base_oid.clone(),
                 head_oid: new.head_oid.clone(),
             }],
@@ -629,11 +629,11 @@ impl ReviewStore {
         let dir = self.review_dir(id)?;
         let review = self.load_review_with(id, false)?;
         let mut runs: Vec<ReviewRun> = self.read_list_with(&dir, "runs.json", false)?;
-        let comments: Vec<Comment> = self.read_list_with(&dir, "comments.json", false)?;
-        let instructions: Vec<StandingInstruction> =
+        let comments: Vec<ReviewComment> = self.read_list_with(&dir, "comments.json", false)?;
+        let instructions: Vec<ReviewInstruction> =
             self.read_list_with(&dir, "instructions.json", false)?;
         let conversation = self.read_conversation(&dir)?;
-        let viewed: Vec<ViewedFile> = self.read_list_with(&dir, "viewed.json", false)?;
+        let viewed: Vec<ReviewViewedFile> = self.read_list_with(&dir, "viewed.json", false)?;
         // A run and the review's own file are two writes. If the app stopped between them, the
         // run is on disk and the review still names the previous head. The newest review run
         // is the truth, so the review follows it, and a success at an older head cannot make
@@ -642,7 +642,7 @@ impl ReviewStore {
         // Shown whole, and saved by the next change.
         let results = self.read_notes(&dir, "comments.json").results;
         recover(&results, &mut review, &mut runs);
-        if let Some(latest) = runs.iter().rev().find(|r| r.kind == RunKind::Review) {
+        if let Some(latest) = runs.iter().rev().find(|r| r.kind == ReviewRunKind::Review) {
             review.head_oid = latest.head_oid.clone();
             review.base_oid = latest.base_oid.clone();
             review.merge_base_oid = latest.merge_base_oid.clone();
@@ -684,7 +684,7 @@ impl ReviewStore {
     pub fn finish_review(
         &self,
         id: &str,
-        decision: Decision,
+        decision: ReviewDecision,
         summary: &str,
     ) -> Result<FinishedReview, GitCraftError> {
         check_text("summary", summary, MAX_TEXT_BYTES)?;
@@ -704,7 +704,7 @@ impl ReviewStore {
     }
 
     /// Records the intent a run reported.
-    pub fn set_intent(&self, id: &str, intent: Option<Intent>) -> Result<(), GitCraftError> {
+    pub fn set_intent(&self, id: &str, intent: Option<ReviewIntent>) -> Result<(), GitCraftError> {
         if let Some(intent) = &intent {
             check_text("intent", &intent.text, MAX_TEXT_BYTES)?;
         }
@@ -735,7 +735,7 @@ impl ReviewStore {
     pub fn add_snapshot(&self, id: &str, snapshot: NewSnapshot) -> Result<(), GitCraftError> {
         self.mutate(id, |_, dir, review| {
             snapshot::write_snapshot(&dir.join("snapshots"), &snapshot.header, &snapshot.patch)?;
-            let key = SnapshotKey {
+            let key = ReviewSnapshotKey {
                 merge_base_oid: snapshot.header.merge_base_oid,
                 head_oid: snapshot.header.head_oid,
             };
@@ -774,7 +774,7 @@ impl ReviewStore {
             }
             run.id = new_id()?;
             run.review_id = id.to_owned();
-            if run.kind == RunKind::Review {
+            if run.kind == ReviewRunKind::Review {
                 review.head_oid = run.head_oid.clone();
                 review.base_oid = run.base_oid.clone();
                 review.merge_base_oid = run.merge_base_oid.clone();
@@ -791,10 +791,10 @@ impl ReviewStore {
     pub fn update_run(&self, id: &str, run: ReviewRun) -> Result<(), GitCraftError> {
         self.mutate(id, |store, dir, review| {
             let runs: Vec<ReviewRun> = store.read_list(dir, "runs.json")?;
-            let saves_success = run.state == RunOutcome::Succeeded
-                && runs
-                    .iter()
-                    .any(|r| r.id == run.id && r.kind == RunKind::Review && r.state.is_active());
+            let saves_success = run.state == ReviewRunOutcome::Succeeded
+                && runs.iter().any(|r| {
+                    r.id == run.id && r.kind == ReviewRunKind::Review && r.state.is_active()
+                });
             if saves_success {
                 return Err(GitCraftError::message(
                     "A review run succeeds only when its result is saved.",
@@ -830,7 +830,7 @@ impl ReviewStore {
                 Err(GitCraftError::message("That run has already finished."))
             };
         }
-        if incoming.kind == RunKind::Review && incoming.state == RunOutcome::Succeeded {
+        if incoming.kind == ReviewRunKind::Review && incoming.state == ReviewRunOutcome::Succeeded {
             review.last_reviewed_at_ms = Some(incoming.finished_at_ms.unwrap_or_else(now_ms));
         }
         *slot = incoming;
@@ -846,7 +846,7 @@ impl ReviewStore {
         parsed: ParsedReview,
         sent: &[String],
     ) -> Result<ReviewRun, GitCraftError> {
-        if run.kind != RunKind::Review || run.state != RunOutcome::Succeeded {
+        if run.kind != ReviewRunKind::Review || run.state != ReviewRunOutcome::Succeeded {
             return Err(GitCraftError::message(
                 "Only a review run that succeeded has a result to save.",
             ));
@@ -865,7 +865,7 @@ impl ReviewStore {
                     Err(GitCraftError::message("That run has already finished."))
                 };
             }
-            if stored.kind != RunKind::Review {
+            if stored.kind != ReviewRunKind::Review {
                 return Err(GitCraftError::message("That run was not a review."));
             }
             // The commits and the start are the ones recorded when the run began.
@@ -896,7 +896,7 @@ impl ReviewStore {
         parsed: &ParsedReview,
         sent: &[String],
     ) -> Result<ReviewRun, GitCraftError> {
-        let mut comments: Vec<Comment> = self.read_list(dir, "comments.json")?;
+        let mut comments: Vec<ReviewComment> = self.read_list(dir, "comments.json")?;
         let mut notes = self.read_notes(dir, "comments.json");
         if let Some(saved) = notes.results.iter().find(|r| r.run.id == run.id) {
             return Ok(saved.run.clone());
@@ -912,7 +912,7 @@ impl ReviewStore {
             let Some(comment) = comments.iter_mut().find(|c| c.id == check.comment_id) else {
                 continue;
             };
-            comment.checks.push(CommentCheck {
+            comment.checks.push(ReviewCommentCheck {
                 run_id: run.id.clone(),
                 head_oid: run.head_oid.clone(),
                 report: check.report,
@@ -923,14 +923,14 @@ impl ReviewStore {
             let reopened_since = comment
                 .reopened_at_ms
                 .is_some_and(|at| at > run.started_at_ms.unwrap_or(0));
-            if check.report == Report::Fixed
-                && comment.status == CommentStatus::Open
+            if check.report == ReviewReport::Fixed
+                && comment.status == ReviewCommentStatus::Open
                 && !reopened_since
             {
-                comment.status = CommentStatus::Resolved;
-                comment.resolved_by = Some(Resolver::Agent);
+                comment.status = ReviewCommentStatus::Resolved;
+                comment.resolved_by = Some(ReviewResolver::Agent);
                 counts.fixed += 1;
-            } else if comment.status == CommentStatus::Open {
+            } else if comment.status == ReviewCommentStatus::Open {
                 counts.still_open += 1;
             }
             comment.updated_at_ms = now;
@@ -988,7 +988,7 @@ impl ReviewStore {
                     *run = saved;
                     continue;
                 }
-                run.state = RunOutcome::Failed;
+                run.state = ReviewRunOutcome::Failed;
                 run.error = Some("GitCraft quit while this review was running.".into());
                 run.finished_at_ms = Some(now_ms());
                 failed += 1;
@@ -1015,7 +1015,7 @@ impl ReviewStore {
             *run = match store.saved_outcome(dir, run)? {
                 Some(saved) => saved,
                 None => ReviewRun {
-                    state: RunOutcome::Cancelled,
+                    state: ReviewRunOutcome::Cancelled,
                     finished_at_ms: Some(now_ms()),
                     ..run.clone()
                 },
@@ -1060,7 +1060,7 @@ impl ReviewStore {
     ) -> Result<Option<ReviewRun>, GitCraftError> {
         match run.kind {
             // Not through `read_list`, which would move a file it cannot read out of the way.
-            RunKind::Review => {
+            ReviewRunKind::Review => {
                 match read_json::<ListFile<serde_json::Value>>(&dir.join("comments.json")) {
                     Ok(list) => Ok(list
                         .results
@@ -1071,9 +1071,9 @@ impl ReviewStore {
                     Err(problem) => Err(problem.into_error("comments.json")),
                 }
             }
-            RunKind::FollowUp => Ok(has_answer(&self.read_conversation(dir)?, &run.id).then(
+            ReviewRunKind::FollowUp => Ok(has_answer(&self.read_conversation(dir)?, &run.id).then(
                 || ReviewRun {
-                    state: RunOutcome::Succeeded,
+                    state: ReviewRunOutcome::Succeeded,
                     finished_at_ms: Some(now_ms()),
                     ..run.clone()
                 },
@@ -1108,7 +1108,7 @@ impl ReviewStore {
         parsed: ParsedFollowUp,
         message_id: &str,
     ) -> Result<ReviewRun, GitCraftError> {
-        if run.kind != RunKind::FollowUp || run.state != RunOutcome::Succeeded {
+        if run.kind != ReviewRunKind::FollowUp || run.state != ReviewRunOutcome::Succeeded {
             return Err(GitCraftError::message(
                 "Only a follow-up that succeeded has a reply to save.",
             ));
@@ -1118,7 +1118,7 @@ impl ReviewStore {
             let runs: Vec<ReviewRun> = store.read_list(dir, "runs.json")?;
             let stored = runs
                 .into_iter()
-                .find(|r| r.id == run.id && r.kind == RunKind::FollowUp)
+                .find(|r| r.id == run.id && r.kind == ReviewRunKind::FollowUp)
                 .ok_or_else(|| {
                     GitCraftError::message("That follow-up is not part of this review.")
                 })?;
@@ -1143,10 +1143,10 @@ impl ReviewStore {
                     .pointer
                     .as_ref()
                     .and_then(|p| p.comment_id.as_ref());
-                let comments: Vec<Comment> = store.read_list(dir, "comments.json")?;
+                let comments: Vec<ReviewComment> = store.read_list(dir, "comments.json")?;
                 if !comments.iter().any(|c| Some(&c.id) == about) {
                     let ended = ReviewRun {
-                        state: RunOutcome::Failed,
+                        state: ReviewRunOutcome::Failed,
                         error: Some("The comment this reply was about no longer exists.".into()),
                         review_id: id.to_owned(),
                         ..run
@@ -1172,20 +1172,20 @@ impl ReviewStore {
                         entries.push(ConversationEntry::Proposal(Box::new(proposal)));
                     }
                 }
-                if question.state != MessageState::Delivered {
+                if question.state != ReviewMessageState::Delivered {
                     entries.push(ConversationEntry::MessageDelivered {
                         message_id: message_id.to_owned(),
                     });
                 }
                 // Last, so that its presence says the rest was written.
-                entries.push(ConversationEntry::Message(Message {
+                entries.push(ConversationEntry::Message(ReviewMessage {
                     id: new_id()?,
                     review_id: id.to_owned(),
-                    role: MessageRole::Agent,
-                    kind: MessageKind::Answer,
+                    role: ReviewMessageRole::Agent,
+                    kind: ReviewMessageKind::Answer,
                     text: parsed.answer.clone(),
                     pointer: question.pointer.clone(),
-                    state: MessageState::Sent,
+                    state: ReviewMessageState::Sent,
                     run_id: Some(run.id.clone()),
                     created_at_ms: now_ms(),
                 }));
@@ -1208,7 +1208,11 @@ impl ReviewStore {
     // ----- comments -----
 
     /// Adds a comment. The store sets the id, the review, and the times.
-    pub fn add_comment(&self, id: &str, mut comment: Comment) -> Result<Comment, GitCraftError> {
+    pub fn add_comment(
+        &self,
+        id: &str,
+        mut comment: ReviewComment,
+    ) -> Result<ReviewComment, GitCraftError> {
         validate_comment(&comment)?;
         self.mutate(id, |store, dir, _| {
             if let Some(run_id) = &comment.run_id {
@@ -1219,7 +1223,7 @@ impl ReviewStore {
                     ));
                 }
             }
-            let mut comments: Vec<Comment> = store.read_list(dir, "comments.json")?;
+            let mut comments: Vec<ReviewComment> = store.read_list(dir, "comments.json")?;
             let now = now_ms();
             comment.id = new_id()?;
             comment.review_id = id.to_owned();
@@ -1235,8 +1239,8 @@ impl ReviewStore {
         &self,
         id: &str,
         comment_id: &str,
-        patch: CommentPatch,
-    ) -> Result<Comment, GitCraftError> {
+        patch: ReviewCommentPatch,
+    ) -> Result<ReviewComment, GitCraftError> {
         if let Some(title) = &patch.title {
             check_text("title", title, MAX_TITLE_BYTES)?;
         }
@@ -1244,9 +1248,9 @@ impl ReviewStore {
             check_text("explanation", text, MAX_TEXT_BYTES)?;
         }
         self.mutate(id, |store, dir, _| {
-            let mut comments: Vec<Comment> = store.read_list(dir, "comments.json")?;
+            let mut comments: Vec<ReviewComment> = store.read_list(dir, "comments.json")?;
             let comment = find_comment(&mut comments, comment_id)?;
-            if comment.origin != CommentOrigin::Human {
+            if comment.origin != ReviewCommentOrigin::Human {
                 return Err(GitCraftError::message(
                     "Only your own comments can be edited. Reply to the reviewer's instead.",
                 ));
@@ -1264,16 +1268,17 @@ impl ReviewStore {
         &self,
         id: &str,
         comment_id: &str,
-        status: CommentStatus,
-    ) -> Result<Comment, GitCraftError> {
+        status: ReviewCommentStatus,
+    ) -> Result<ReviewComment, GitCraftError> {
         self.mutate(id, |store, dir, _| {
-            let mut comments: Vec<Comment> = store.read_list(dir, "comments.json")?;
+            let mut comments: Vec<ReviewComment> = store.read_list(dir, "comments.json")?;
             let comment = find_comment(&mut comments, comment_id)?;
             if comment.status != status {
                 let now = now_ms();
                 comment.status = status;
-                comment.resolved_by = (status == CommentStatus::Resolved).then_some(Resolver::User);
-                if status == CommentStatus::Open {
+                comment.resolved_by =
+                    (status == ReviewCommentStatus::Resolved).then_some(ReviewResolver::User);
+                if status == ReviewCommentStatus::Open {
                     comment.reopened_at_ms = Some(now);
                 }
                 comment.updated_at_ms = now;
@@ -1287,12 +1292,12 @@ impl ReviewStore {
     /// Removes a comment the user wrote. A finding from an agent is resolved, not removed.
     pub fn delete_human_comment(&self, id: &str, comment_id: &str) -> Result<(), GitCraftError> {
         self.mutate(id, |store, dir, _| {
-            let mut comments: Vec<Comment> = store.read_list(dir, "comments.json")?;
+            let mut comments: Vec<ReviewComment> = store.read_list(dir, "comments.json")?;
             let index = comments
                 .iter()
                 .position(|c| c.id == comment_id)
                 .ok_or_else(|| GitCraftError::message("That comment no longer exists."))?;
-            if comments[index].origin != CommentOrigin::Human {
+            if comments[index].origin != ReviewCommentOrigin::Human {
                 return Err(GitCraftError::message(
                     "Only your own comments can be removed. Resolve the reviewer's instead.",
                 ));
@@ -1309,7 +1314,7 @@ impl ReviewStore {
     pub fn set_viewed(
         &self,
         id: &str,
-        file: ViewedFile,
+        file: ReviewViewedFile,
         viewed: bool,
     ) -> Result<(), GitCraftError> {
         if !is_plain_relative_path(&file.path) {
@@ -1317,7 +1322,7 @@ impl ReviewStore {
         }
         check_text("hash", &file.diff_hash, MAX_TITLE_BYTES)?;
         self.mutate(id, |store, dir, _| {
-            let mut list: Vec<ViewedFile> = store.read_list(dir, "viewed.json")?;
+            let mut list: Vec<ReviewViewedFile> = store.read_list(dir, "viewed.json")?;
             list.retain(|v| v.path != file.path);
             if viewed {
                 list.push(file);
@@ -1332,14 +1337,14 @@ impl ReviewStore {
         &self,
         id: &str,
         text: &str,
-    ) -> Result<StandingInstruction, GitCraftError> {
+    ) -> Result<ReviewInstruction, GitCraftError> {
         if text.trim().is_empty() {
             return Err(GitCraftError::message("The instruction is empty."));
         }
         check_text("instruction", text, MAX_TEXT_BYTES)?;
         self.mutate(id, |store, dir, _| {
-            let mut list: Vec<StandingInstruction> = store.read_list(dir, "instructions.json")?;
-            let item = StandingInstruction {
+            let mut list: Vec<ReviewInstruction> = store.read_list(dir, "instructions.json")?;
+            let item = ReviewInstruction {
                 id: new_id()?,
                 review_id: id.to_owned(),
                 text: text.to_owned(),
@@ -1357,7 +1362,7 @@ impl ReviewStore {
         instruction_id: &str,
     ) -> Result<(), GitCraftError> {
         self.mutate(id, |store, dir, _| {
-            let mut list: Vec<StandingInstruction> = store.read_list(dir, "instructions.json")?;
+            let mut list: Vec<ReviewInstruction> = store.read_list(dir, "instructions.json")?;
             let before = list.len();
             list.retain(|i| i.id != instruction_id);
             if list.len() == before {
@@ -1385,16 +1390,16 @@ impl ReviewStore {
         )
     }
 
-    fn read_conversation(&self, dir: &Path) -> Result<Conversation, GitCraftError> {
+    fn read_conversation(&self, dir: &Path) -> Result<ReviewConversation, GitCraftError> {
         let path = dir.join("conversation.jsonl");
         let text = match fs::read(&path) {
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Conversation::default())
+                return Ok(ReviewConversation::default())
             }
             Err(err) => return Err(GitCraftError::from_display(err)),
         };
-        let mut conversation = Conversation::default();
+        let mut conversation = ReviewConversation::default();
         let mut lines = text.lines().filter(|l| !l.trim().is_empty()).peekable();
         // The header line is not an entry. A newer one means the entries below may mean more
         // than this version can read, so none of them is read as if it were complete.
@@ -1417,7 +1422,7 @@ impl ReviewStore {
                         .iter_mut()
                         .find(|m| m.id == message_id)
                     {
-                        m.state = MessageState::Delivered;
+                        m.state = ReviewMessageState::Delivered;
                     }
                 }
                 Ok(ConversationEntry::ProposalResolved {
@@ -1430,9 +1435,9 @@ impl ReviewStore {
                         .find(|p| p.id == proposal_id)
                     {
                         p.state = if accepted {
-                            ProposalState::Accepted
+                            ReviewProposalState::Accepted
                         } else {
-                            ProposalState::Rejected
+                            ReviewProposalState::Rejected
                         };
                     }
                 }
@@ -1505,14 +1510,18 @@ impl ReviewStore {
 
     /// Adds a message to a comment's thread. The store sets the id, the review, and the time.
     /// Only a note from GitCraft itself belongs to no thread.
-    pub fn append_message(&self, id: &str, mut message: Message) -> Result<Message, GitCraftError> {
+    pub fn append_message(
+        &self,
+        id: &str,
+        mut message: ReviewMessage,
+    ) -> Result<ReviewMessage, GitCraftError> {
         check_text("message", &message.text, MAX_TEXT_BYTES)?;
         if message.text.trim().is_empty() {
             return Err(GitCraftError::message("The message is empty."));
         }
         self.mutate(id, |store, dir, _| {
-            if message.role != MessageRole::System {
-                let comments: Vec<Comment> = store.read_list(dir, "comments.json")?;
+            if message.role != ReviewMessageRole::System {
+                let comments: Vec<ReviewComment> = store.read_list(dir, "comments.json")?;
                 let thread = message.pointer.as_ref().and_then(|p| p.comment_id.as_ref());
                 if !thread.is_some_and(|id| comments.iter().any(|c| &c.id == id)) {
                     return Err(GitCraftError::message(
@@ -1548,8 +1557,8 @@ impl ReviewStore {
     pub fn append_proposal(
         &self,
         id: &str,
-        mut proposal: Proposal,
-    ) -> Result<Proposal, GitCraftError> {
+        mut proposal: ReviewProposal,
+    ) -> Result<ReviewProposal, GitCraftError> {
         if let Some(text) = &proposal.new_rationale {
             check_text("explanation", text, MAX_TEXT_BYTES)?;
         }
@@ -1561,12 +1570,12 @@ impl ReviewStore {
         }
         self.mutate(id, |store, dir, _| {
             if let Some(target) = &proposal.target_comment_id {
-                let comments: Vec<Comment> = store.read_list(dir, "comments.json")?;
+                let comments: Vec<ReviewComment> = store.read_list(dir, "comments.json")?;
                 let comment = comments
                     .iter()
                     .find(|c| &c.id == target)
                     .ok_or_else(|| GitCraftError::message("That comment no longer exists."))?;
-                if comment.origin == CommentOrigin::Human {
+                if comment.origin == ReviewCommentOrigin::Human {
                     return Err(GitCraftError::message(
                         "The reviewer cannot change a comment you wrote.",
                     ));
@@ -1580,7 +1589,7 @@ impl ReviewStore {
             }
             proposal.id = new_id()?;
             proposal.review_id = id.to_owned();
-            proposal.state = ProposalState::Pending;
+            proposal.state = ReviewProposalState::Pending;
             store.append_entry(
                 dir,
                 &ConversationEntry::Proposal(Box::new(proposal.clone())),
@@ -1604,7 +1613,7 @@ impl ReviewStore {
                 .find(|p| p.id == proposal_id)
                 .ok_or_else(|| GitCraftError::message("That proposal no longer exists."))?
                 .clone();
-            if proposal.state != ProposalState::Pending {
+            if proposal.state != ReviewProposalState::Pending {
                 return Err(GitCraftError::message(
                     "That proposal was already answered.",
                 ));
@@ -1620,16 +1629,16 @@ impl ReviewStore {
                 ));
             }
             if accept && !already_applied {
-                let mut comments: Vec<Comment> = store.read_list(dir, "comments.json")?;
+                let mut comments: Vec<ReviewComment> = store.read_list(dir, "comments.json")?;
                 let now = now_ms();
                 let target = proposal.target_comment_id.as_deref().unwrap_or_default();
                 let comment = find_comment(&mut comments, target)?;
-                if comment.origin == CommentOrigin::Human {
+                if comment.origin == ReviewCommentOrigin::Human {
                     return Err(GitCraftError::message(
                         "The reviewer cannot change a comment you wrote.",
                     ));
                 }
-                if proposal.kind == ProposalKind::Revise {
+                if proposal.kind == ReviewProposalKind::Revise {
                     if let Some(t) = proposal.new_title.clone() {
                         comment.title = t;
                     }
@@ -1640,8 +1649,8 @@ impl ReviewStore {
                         comment.severity = s;
                     }
                 } else {
-                    comment.status = CommentStatus::Resolved;
-                    comment.resolved_by = Some(Resolver::Agent);
+                    comment.status = ReviewCommentStatus::Resolved;
+                    comment.resolved_by = Some(ReviewResolver::Agent);
                 }
                 comment.updated_at_ms = now;
                 notes.applied.push(proposal.id.clone());
@@ -1659,14 +1668,14 @@ impl ReviewStore {
 }
 
 /// Whether the reply of follow-up `run_id` is saved.
-fn has_answer(conversation: &Conversation, run_id: &str) -> bool {
+fn has_answer(conversation: &ReviewConversation, run_id: &str) -> bool {
     conversation
         .messages
         .iter()
-        .any(|m| m.role == MessageRole::Agent && m.run_id.as_deref() == Some(run_id))
+        .any(|m| m.role == ReviewMessageRole::Agent && m.run_id.as_deref() == Some(run_id))
 }
 
-fn validate_comment(comment: &Comment) -> Result<(), GitCraftError> {
+fn validate_comment(comment: &ReviewComment) -> Result<(), GitCraftError> {
     if !is_oid(&comment.commit_oid) {
         return Err(GitCraftError::message(
             "The comment's commit id is not valid.",
@@ -1688,12 +1697,12 @@ fn validate_comment(comment: &Comment) -> Result<(), GitCraftError> {
         ));
     }
     match (comment.origin, &comment.run_id) {
-        (CommentOrigin::Human, Some(_)) => {
+        (ReviewCommentOrigin::Human, Some(_)) => {
             return Err(GitCraftError::message(
                 "A comment you wrote belongs to no run.",
             ))
         }
-        (CommentOrigin::Agent, None) => {
+        (ReviewCommentOrigin::Agent, None) => {
             return Err(GitCraftError::message(
                 "The reviewer's comment needs its run.",
             ))
@@ -1718,16 +1727,16 @@ fn validate_comment(comment: &Comment) -> Result<(), GitCraftError> {
 }
 
 fn find_comment<'a>(
-    comments: &'a mut [Comment],
+    comments: &'a mut [ReviewComment],
     comment_id: &str,
-) -> Result<&'a mut Comment, GitCraftError> {
+) -> Result<&'a mut ReviewComment, GitCraftError> {
     comments
         .iter_mut()
         .find(|c| c.id == comment_id)
         .ok_or_else(|| GitCraftError::message("That comment no longer exists."))
 }
 
-fn apply_patch(comment: &mut Comment, patch: CommentPatch) {
+fn apply_patch(comment: &mut ReviewComment, patch: ReviewCommentPatch) {
     if let Some(title) = patch.title {
         comment.title = title;
     }

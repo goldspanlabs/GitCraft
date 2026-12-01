@@ -10,7 +10,10 @@ use std::{collections::HashMap, fs::File, io::Read};
 
 use super::{
     context::{DataBlock, ReviewContext},
-    model::{Comment, CommentOrigin, CommentStatus, Message, MessageRole, Resolver, ReviewDepth},
+    model::{
+        ReviewComment, ReviewCommentOrigin, ReviewCommentStatus, ReviewDepth, ReviewMessage,
+        ReviewMessageRole, ReviewResolver,
+    },
 };
 
 /// The answer of a review run.
@@ -135,7 +138,7 @@ fn focus_lines(ctx: &ReviewContext) -> String {
 }
 
 /// Where the comment was last known to be.
-fn place(c: &Comment) -> String {
+fn place(c: &ReviewComment) -> String {
     let (at, _) = c.latest_place();
     if at.line_start == 0 {
         at.path
@@ -152,7 +155,10 @@ fn cut(text: &str, max_chars: usize) -> String {
 }
 
 /// The messages of one comment's thread, oldest first.
-fn thread_of<'a>(thread: &'a [Message], comment_id: &'a str) -> impl Iterator<Item = &'a Message> {
+fn thread_of<'a>(
+    thread: &'a [ReviewMessage],
+    comment_id: &'a str,
+) -> impl Iterator<Item = &'a ReviewMessage> {
     thread.iter().filter(move |m| {
         m.pointer.as_ref().and_then(|p| p.comment_id.as_deref()) == Some(comment_id)
     })
@@ -160,18 +166,18 @@ fn thread_of<'a>(thread: &'a [Message], comment_id: &'a str) -> impl Iterator<It
 
 /// The points already resolved, so the agent does not raise them again. Each is short: what
 /// it was, who resolved it, and the person's last word on it.
-fn resolved_block(comments: &[Comment], thread: &[Message]) -> Option<DataBlock> {
-    let mut resolved: Vec<&Comment> = comments
+fn resolved_block(comments: &[ReviewComment], thread: &[ReviewMessage]) -> Option<DataBlock> {
+    let mut resolved: Vec<&ReviewComment> = comments
         .iter()
-        .filter(|c| c.status == CommentStatus::Resolved)
+        .filter(|c| c.status == ReviewCommentStatus::Resolved)
         .collect();
     resolved.sort_by_key(|c| std::cmp::Reverse(c.updated_at_ms));
     resolved.truncate(MAX_RESOLVED_SENT);
     let mut text = String::new();
     for c in resolved {
         let by = match c.resolved_by {
-            Some(Resolver::User) => " by the person",
-            Some(Resolver::Agent) => " by the reviewer agent",
+            Some(ReviewResolver::User) => " by the person",
+            Some(ReviewResolver::Agent) => " by the reviewer agent",
             None => "",
         };
         text.push_str(&format!(
@@ -180,7 +186,7 @@ fn resolved_block(comments: &[Comment], thread: &[Message]) -> Option<DataBlock>
             c.title.replace('\n', " ")
         ));
         if let Some(last) = thread_of(thread, &c.id)
-            .filter(|m| m.role == MessageRole::User)
+            .filter(|m| m.role == ReviewMessageRole::User)
             .last()
         {
             text.push_str(&format!(
@@ -197,10 +203,10 @@ fn resolved_block(comments: &[Comment], thread: &[Message]) -> Option<DataBlock>
 }
 
 /// Every open comment in full, with its thread, so the agent can say what became of it.
-fn open_block(comments: &[Comment], thread: &[Message]) -> Option<DataBlock> {
-    let open: Vec<&Comment> = comments
+fn open_block(comments: &[ReviewComment], thread: &[ReviewMessage]) -> Option<DataBlock> {
+    let open: Vec<&ReviewComment> = comments
         .iter()
-        .filter(|c| c.status == CommentStatus::Open)
+        .filter(|c| c.status == ReviewCommentStatus::Open)
         .collect();
     // Which replies fit, newest first across all the open comments. `thread` is oldest first.
     let mut room = MAX_THREADS_BYTES;
@@ -251,8 +257,8 @@ fn open_block(comments: &[Comment], thread: &[Message]) -> Option<DataBlock> {
 pub fn build_review_prompt(
     ctx: &ReviewContext,
     depth: ReviewDepth,
-    comments: &[Comment],
-    thread: &[Message],
+    comments: &[ReviewComment],
+    thread: &[ReviewMessage],
 ) -> ReviewPrompt {
     let mut instruction = format!(
         "{RULES}\n\n{}\n{}\nAlso state the intent you worked from, and whether it came from the reviewer's notes (\"user\") or from the commit messages and branch name (\"inferred\").\n\nThe \"open_comments\" block lists comments still open. For each one, report in \"prior\" whether it is \"still_present\" (give the new path and lines), \"fixed\", or \"unknown\", with a short reason. Say \"fixed\" only when you have checked the code. Do not repeat an open or resolved point as a new finding unless there is new evidence. Write the summary as one sentence.\n\nReply with only a JSON object that follows this schema, and nothing else:\n{REVIEW_SCHEMA}\n",
@@ -270,7 +276,7 @@ pub fn build_review_prompt(
         delimiter,
         sent_comment_ids: comments
             .iter()
-            .filter(|c| c.status == CommentStatus::Open)
+            .filter(|c| c.status == ReviewCommentStatus::Open)
             .map(|c| c.id.clone())
             .collect(),
     }
@@ -278,14 +284,14 @@ pub fn build_review_prompt(
 
 /// One comment: what it is, where, and what it says. A later turn is a fresh session, and
 /// none of this can be worked out from the diff.
-fn describe(text: &mut String, c: &Comment) {
+fn describe(text: &mut String, c: &ReviewComment) {
     let status = match c.status {
-        CommentStatus::Open => "open",
-        CommentStatus::Resolved => "resolved",
+        ReviewCommentStatus::Open => "open",
+        ReviewCommentStatus::Resolved => "resolved",
     };
     let author = match c.origin {
-        CommentOrigin::Agent => "reviewer agent",
-        CommentOrigin::Human => "written by the person, cannot be changed",
+        ReviewCommentOrigin::Agent => "reviewer agent",
+        ReviewCommentOrigin::Human => "written by the person, cannot be changed",
     };
     text.push_str(&format!(
         "id={} status={status} severity={:?} category={} author={author} at {} (lines of commit {})\n    title: {}\n",
@@ -308,7 +314,7 @@ fn describe(text: &mut String, c: &Comment) {
     {
         text.push_str(&format!("    suggested change:\n{}", indented(patch)));
     }
-    if c.reopened_at_ms.is_some() && c.status == CommentStatus::Open {
+    if c.reopened_at_ms.is_some() && c.status == ReviewCommentStatus::Open {
         text.push_str("    reopened by the person\n");
     }
 }
@@ -325,7 +331,7 @@ fn indented(text: &str) -> String {
 }
 
 /// Where a message points, if it points anywhere: a comment, or a file and lines.
-fn pointer_text(message: &Message) -> Option<String> {
+fn pointer_text(message: &ReviewMessage) -> Option<String> {
     let pointer = message.pointer.as_ref()?;
     let mut parts = Vec::new();
     if let Some(id) = &pointer.comment_id {
@@ -341,11 +347,11 @@ fn pointer_text(message: &Message) -> Option<String> {
     (!parts.is_empty()).then(|| format!("(about {})", parts.join(", ")))
 }
 
-fn message_line(message: &Message) -> String {
+fn message_line(message: &ReviewMessage) -> String {
     let who = match message.role {
-        MessageRole::User => "reviewer",
-        MessageRole::Agent => "you",
-        MessageRole::System => "note",
+        ReviewMessageRole::User => "reviewer",
+        ReviewMessageRole::Agent => "you",
+        ReviewMessageRole::System => "note",
     };
     match pointer_text(message) {
         Some(about) => format!("[{who}] {about} {}\n\n", message.text),
@@ -358,9 +364,9 @@ fn message_line(message: &Message) -> String {
 pub fn build_follow_up_prompt(
     ctx: &ReviewContext,
     depth: ReviewDepth,
-    comment: &Comment,
-    thread: &[Message],
-    new_message: &Message,
+    comment: &ReviewComment,
+    thread: &[ReviewMessage],
+    new_message: &ReviewMessage,
 ) -> ReviewPrompt {
     let instruction = format!(
         "{RULES}\n\n{}\n{}\nThe reviewer has sent a new message about one comment, in the last data block. Answer it. If you wrote that comment, you may also propose to \"revise\" it (a new title, explanation, or severity) or to \"withdraw\" it. The reviewer accepts or rejects each proposal. Propose nothing about another comment, and never a comment the person wrote.\n\nReply with only a JSON object that follows this schema, and nothing else:\n{FOLLOW_UP_SCHEMA}\n",

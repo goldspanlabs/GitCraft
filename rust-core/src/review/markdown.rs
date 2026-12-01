@@ -4,7 +4,9 @@
 //! message, or the author's coding agent. Comment text is untrusted, so it is quoted, and a code fence is always longer
 //! than any run of backticks inside what it holds, so one comment cannot break the rest.
 
-use super::model::{Anchor, Comment, CommentStatus, Decision, FinishedReview, ReviewDetail};
+use super::model::{
+    FinishedReview, ReviewAnchor, ReviewComment, ReviewCommentStatus, ReviewDecision, ReviewDetail,
+};
 
 /// Which comments to include.
 #[derive(Clone, Copy, Debug)]
@@ -19,8 +21,8 @@ pub enum Selection<'a> {
 
 /// A comment and where the export says it is.
 struct Placed<'a> {
-    comment: &'a Comment,
-    at: Anchor,
+    comment: &'a ReviewComment,
+    at: ReviewAnchor,
     /// It has no known place at the head the export names, so `at` is where it was made.
     outdated: bool,
 }
@@ -33,7 +35,7 @@ fn selected<'a>(detail: &'a ReviewDetail, selection: Selection<'_>) -> Vec<Place
         .comments
         .iter()
         .filter(|c| match selection {
-            Selection::Open => c.status == CommentStatus::Open,
+            Selection::Open => c.status == ReviewCommentStatus::Open,
             Selection::Ids(ids) => ids.contains(&c.id),
             Selection::All => true,
         })
@@ -42,7 +44,7 @@ fn selected<'a>(detail: &'a ReviewDetail, selection: Selection<'_>) -> Vec<Place
             Placed {
                 comment,
                 outdated: current.is_none(),
-                at: current.unwrap_or_else(|| Anchor {
+                at: current.unwrap_or_else(|| ReviewAnchor {
                     path: comment.path.clone(),
                     line_start: comment.line_start,
                     line_end: comment.line_end,
@@ -80,11 +82,11 @@ fn finished(detail: &ReviewDetail) -> Option<&FinishedReview> {
     }
 }
 
-fn decision_name(decision: Decision) -> &'static str {
+fn decision_name(decision: ReviewDecision) -> &'static str {
     match decision {
-        Decision::Comment => "Comment",
-        Decision::Approve => "Approve",
-        Decision::RequestChanges => "Request changes",
+        ReviewDecision::Comment => "Comment",
+        ReviewDecision::Approve => "Approve",
+        ReviewDecision::RequestChanges => "Request changes",
     }
 }
 
@@ -138,7 +140,7 @@ fn single_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn place(comment: &Anchor) -> String {
+fn place(comment: &ReviewAnchor) -> String {
     match (comment.line_start, comment.line_end) {
         (0, _) => comment.path.clone(),
         (a, b) if a == b => format!("{}:{a}", comment.path),
