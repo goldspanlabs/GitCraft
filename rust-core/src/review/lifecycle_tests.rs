@@ -52,6 +52,13 @@ fn fixture() -> (tempfile::TempDir, RepoSession) {
     (repo, session)
 }
 
+/// Ends another GitCraft's hold on its owner file. The lock is released by name, since tests
+/// running alongside start programs, which hold a copy of the file for a moment.
+fn release(held: fs::File) {
+    // SAFETY: the descriptor is open for as long as `held` is.
+    assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_UN) }, 0);
+}
+
 fn local(name: &str) -> ReviewRefChoice {
     ReviewRefChoice {
         name: name.into(),
@@ -304,7 +311,7 @@ fn a_worktree_of_a_live_owner_is_not_left_over() {
         session.open_review(&review.id).unwrap().runs[0].state,
         ReviewRunOutcome::Running
     );
-    drop(held);
+    release(held);
     assert_eq!(session.abandoned_review_worktrees().unwrap(), [run.id]);
     assert_eq!(
         session.open_review(&review.id).unwrap().runs[0].state,
@@ -779,7 +786,7 @@ fn another_gitcrafts_run_cannot_be_discarded_while_it_runs() {
         ReviewRunOutcome::Running
     );
     // Once that GitCraft is gone, the run can be cleared away.
-    drop(held);
+    release(held);
     session.discard_review_run(&review.id, &run.id).unwrap();
     assert!(!tree.path().exists());
     assert_eq!(
