@@ -370,7 +370,11 @@ struct ReviewPaneView: View {
                     pressEnter: false
                 )
                 if !sent {
-                    tab.showError(GitCraftError.Message(msg: "Could not send review comments to the workspace terminal."))
+                    tab.showError(
+                        GitCraftError.Message(
+                            msg: "Could not paste multiline review comments because the active shell has not enabled bracketed paste mode (CSI ?2004h). Use Copy as Prompt or switch to a shell/agent that supports bracketed paste."
+                        )
+                    )
                 }
             }
         } label: {

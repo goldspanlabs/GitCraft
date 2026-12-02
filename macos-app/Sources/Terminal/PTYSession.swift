@@ -63,7 +63,13 @@ final class PTYSession: ObservableObject, Identifiable {
     private var screenBuffer = TerminalScreenBuffer()
     private var pendingUTF8: [UInt8] = []
     private var hasReceivedInitialOutput = false
-    private var pendingPastes: [Data] = []
+    /// Multiline bracketed pastes waiting strictly for the child to negotiate `CSI ?2004h`.
+    private var pendingBracketedPastes: [Data] = []
+    /// Safe single-line pastes waiting for initial shell output.
+    private var pendingSingleLinePastes: [Data] = []
+
+    /// True when the child shell or TUI has enabled DEC bracketed-paste mode (`CSI ?2004h`).
+    var isBracketedPasteEnabled: Bool { screenBuffer.isBracketedPasteEnabled }
 
     /// Environment variable names that must never leak into workspace terminals.
     nonisolated static let forbiddenInheritedEnvKeys: Set<String> = [
@@ -244,23 +250,72 @@ final class PTYSession: ObservableObject, Identifiable {
         write(Data(text.utf8))
     }
 
-    func sendBracketedPaste(_ text: String, pressEnter: Bool = false) {
-        let encoded = TerminalOSCParser.encodeBracketedPaste(text, pressEnter: pressEnter)
-        if hasReceivedInitialOutput {
-            write(encoded)
-        } else {
-            pendingPastes.append(encoded)
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(450))
-                self?.flushPendingPastes()
+    /// Sends `text` to the PTY using bracketed paste when the child has negotiated `CSI ?2004h`.
+    ///
+    /// Security invariant: when `pressEnter == false` and `text` contains newlines, we NEVER write
+    /// multiline text to a child that has not enabled `CSI ?2004h` (otherwise interior newlines
+    /// execute as shell commands in shells like `/bin/sh`). Returns `false` if refused.
+    @discardableResult
+    func sendBracketedPaste(_ text: String, pressEnter: Bool = false) -> Bool {
+        guard isRunning else { return false }
+        let isMultiline = text.contains("\n") || text.contains("\r")
+
+        if isBracketedPasteEnabled {
+            write(TerminalOSCParser.encodeBracketedPaste(text, pressEnter: pressEnter))
+            return true
+        }
+
+        if !isMultiline {
+            // Single-line text cannot execute interior commands; strip ESC so it stays literal.
+            let safeLine = text
+                .replacingOccurrences(of: "\u{1B}", with: "")
+                .replacingOccurrences(of: "\u{9B}", with: "")
+            let payload = Data((pressEnter ? "\(safeLine)\r" : safeLine).utf8)
+            if hasReceivedInitialOutput {
+                write(payload)
+            } else {
+                pendingSingleLinePastes.append(payload)
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(450))
+                    self?.flushSingleLinePastes()
+                }
             }
+            return true
+        }
+
+        // Multiline text without `pressEnter`: only defer while the child is still starting up,
+        // and flush strictly upon observing `CSI ?2004h`. Never fall back to raw multiline writes.
+        if !pressEnter {
+            guard !hasReceivedInitialOutput else { return false }
+            let encoded = TerminalOSCParser.encodeBracketedPaste(text, pressEnter: false)
+            pendingBracketedPastes.append(encoded)
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(1200))
+                // If the child never negotiated CSI ?2004h, discard rather than executing lines.
+                if self?.isBracketedPasteEnabled == false {
+                    self?.pendingBracketedPastes.removeAll()
+                }
+            }
+            return true
+        }
+
+        write(TerminalOSCParser.encodeBracketedPaste(text, pressEnter: true))
+        return true
+    }
+
+    private func flushSingleLinePastes() {
+        guard !pendingSingleLinePastes.isEmpty else { return }
+        let queued = pendingSingleLinePastes
+        pendingSingleLinePastes.removeAll()
+        for data in queued {
+            write(data)
         }
     }
 
-    private func flushPendingPastes() {
-        guard !pendingPastes.isEmpty else { return }
-        let queued = pendingPastes
-        pendingPastes.removeAll()
+    private func flushBracketedPastesIfEnabled() {
+        guard isBracketedPasteEnabled, !pendingBracketedPastes.isEmpty else { return }
+        let queued = pendingBracketedPastes
+        pendingBracketedPastes.removeAll()
         for data in queued {
             write(data)
         }
@@ -337,10 +392,6 @@ final class PTYSession: ObservableObject, Identifiable {
     }
 
     private func handlePTYOutput(_ data: Data) {
-        if !hasReceivedInitialOutput {
-            hasReceivedInitialOutput = true
-            flushPendingPastes()
-        }
         let events = oscParser.feed(data)
         for event in events {
             if case let .workingDirectory(path) = event {
@@ -357,6 +408,11 @@ final class PTYSession: ObservableObject, Identifiable {
             }
             outputBuffer = screenBuffer.render()
         }
+        if !hasReceivedInitialOutput {
+            hasReceivedInitialOutput = true
+            flushSingleLinePastes()
+        }
+        flushBracketedPastesIfEnabled()
         onOutput?(data)
     }
 

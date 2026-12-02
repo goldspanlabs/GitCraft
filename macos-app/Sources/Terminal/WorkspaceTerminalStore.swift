@@ -212,9 +212,11 @@ final class WorkspaceTerminalStore: ObservableObject {
             targetSession = created.primary
         }
         guard targetSession.isRunning else { return false }
-        targetSession.sendBracketedPaste(text, pressEnter: pressEnter)
-        tab.clearTerminalAttention(for: key)
-        return true
+        let accepted = targetSession.sendBracketedPaste(text, pressEnter: pressEnter)
+        if accepted {
+            tab.clearTerminalAttention(for: key)
+        }
+        return accepted
     }
 
     /// Terminates and removes all terminals belonging to `worktreePath` (e.g. when removing a workspace).

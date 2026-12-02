@@ -17,6 +17,8 @@ struct TerminalScreenBuffer {
 
     private(set) var cols: Int
     private(set) var rows: Int
+    /// Tracks DEC private mode 2004 (`CSI ?2004h` / `CSI ?2004l`) negotiated by the child shell/TUI.
+    private(set) var isBracketedPasteEnabled = false
     private var grid: [[Character]]
     private var cursorRow = 0
     private var cursorCol = 0
@@ -81,6 +83,7 @@ struct TerminalScreenBuffer {
                     grid = Self.blankGrid(rows: rows, cols: cols)
                     cursorRow = 0
                     cursorCol = 0
+                    isBracketedPasteEnabled = false
                     state = .ground
                 default:
                     state = .ground
@@ -192,9 +195,15 @@ struct TerminalScreenBuffer {
                 if nums.contains(1049) || nums.contains(47) || nums.contains(1047) {
                     enterAlternateScreen()
                 }
+                if nums.contains(2004) {
+                    isBracketedPasteEnabled = true
+                }
             case "l":
                 if nums.contains(1049) || nums.contains(47) || nums.contains(1047) {
                     exitAlternateScreen()
+                }
+                if nums.contains(2004) {
+                    isBracketedPasteEnabled = false
                 }
             default:
                 break

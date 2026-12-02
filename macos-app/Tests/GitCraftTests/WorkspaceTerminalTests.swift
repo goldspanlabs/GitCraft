@@ -148,6 +148,13 @@ final class WorkspaceTerminalTests: XCTestCase {
         // Writing beyond the original 20x5 bounds after exiting alt screen must not trap.
         _ = screen.feed("\u{1B}[8;30Hok")
         XCTAssertTrue(screen.render().contains("ok"))
+
+        // Bracketed paste mode (?2004h / ?2004l) tracking.
+        XCTAssertFalse(screen.isBracketedPasteEnabled)
+        _ = screen.feed("\u{1B}[?2004h")
+        XCTAssertTrue(screen.isBracketedPasteEnabled)
+        _ = screen.feed("\u{1B}[?2004l")
+        XCTAssertFalse(screen.isBracketedPasteEnabled)
     }
 
     func testPTYEnvironmentScrubsGitHubTokensAndInjectsWorkspaceVars() {
