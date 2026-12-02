@@ -250,6 +250,16 @@ final class PTYSession: ObservableObject, Identifiable {
         write(Data(text.utf8))
     }
 
+    /// Strips all C0 (`0x00...0x1F`), `DEL` (`0x7F`), and C1 (`0x80...0x9F`) control characters
+    /// from single-line text written without bracketed-paste mode so control codes like EOT (`^D`),
+    /// `^C`, `ESC`, or 8-bit `CSI` can never reach the terminal line discipline.
+    nonisolated static func sanitizeRawSingleLinePaste(_ text: String) -> String {
+        String(text.unicodeScalars.filter { scalar in
+            let v = scalar.value
+            return v >= 0x20 && v != 0x7F && !(v >= 0x80 && v <= 0x9F)
+        })
+    }
+
     /// Sends `text` to the PTY using bracketed paste when the child has negotiated `CSI ?2004h`.
     ///
     /// Security invariant: when `pressEnter == false` and `text` contains newlines, we NEVER write
@@ -266,10 +276,9 @@ final class PTYSession: ObservableObject, Identifiable {
         }
 
         if !isMultiline {
-            // Single-line text cannot execute interior commands; strip ESC so it stays literal.
-            let safeLine = text
-                .replacingOccurrences(of: "\u{1B}", with: "")
-                .replacingOccurrences(of: "\u{9B}", with: "")
+            // Without bracketed-paste mode, strip all C0/DEL/C1 control characters (e.g. ^D EOT,
+            // ^C, ESC) so raw writes cannot trigger line-discipline actions or submit input.
+            let safeLine = Self.sanitizeRawSingleLinePaste(text)
             let payload = Data((pressEnter ? "\(safeLine)\r" : safeLine).utf8)
             if hasReceivedInitialOutput {
                 write(payload)
@@ -284,18 +293,12 @@ final class PTYSession: ObservableObject, Identifiable {
         }
 
         // Multiline text without `pressEnter`: only defer while the child is still starting up,
-        // and flush strictly upon observing `CSI ?2004h`. Never fall back to raw multiline writes.
+        // preserving the queued payload until `CSI ?2004h` is negotiated (never silently dropping
+        // it on a short timeout, and never falling back to raw multiline writes).
         if !pressEnter {
             guard !hasReceivedInitialOutput else { return false }
             let encoded = TerminalOSCParser.encodeBracketedPaste(text, pressEnter: false)
             pendingBracketedPastes.append(encoded)
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(1200))
-                // If the child never negotiated CSI ?2004h, discard rather than executing lines.
-                if self?.isBracketedPasteEnabled == false {
-                    self?.pendingBracketedPastes.removeAll()
-                }
-            }
             return true
         }
 
@@ -336,6 +339,8 @@ final class PTYSession: ObservableObject, Identifiable {
         let pid = childPID
         childPID = -1
         isRunning = false
+        pendingBracketedPastes.removeAll()
+        pendingSingleLinePastes.removeAll()
 
         // Snapshot all descendant job PGIDs BEFORE closing the PTY master (losing the shell handle).
         let jobPGIDs = Self.collectJobProcessGroups(forShellPID: pid)

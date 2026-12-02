@@ -256,4 +256,9 @@ final class WorkspaceTerminalTests: XCTestCase {
         _ = screen.feed("\u{1B}[2;4r\u{1B}[4;1H\r\nL4")
         XCTAssertEqual(screen.render(), "HEADER\nL2\nL3\nL4\nFOOTER")
     }
+
+    func testSanitizeRawSingleLinePasteRemovesC0DELAndC1Controls() {
+        let dirty = "hello\u{04}\u{03}\u{1B}[31m world\u{7F}\u{9B}201~ café"
+        XCTAssertEqual(PTYSession.sanitizeRawSingleLinePaste(dirty), "hello[31m world201~ café")
+    }
 }
