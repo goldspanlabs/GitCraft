@@ -384,6 +384,14 @@ private struct TerminalSplitPaneChrome: View {
     let isFocused: Bool
     let actions: TerminalPaneActions
     let onFocusOrInput: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var headerBackground: Color {
+        if colorScheme == .dark {
+            return Color(nsColor: NSColor(calibratedWhite: isFocused ? 0.14 : 0.11, alpha: 1.0))
+        }
+        return Color(nsColor: NSColor(calibratedWhite: isFocused ? 0.92 : 0.95, alpha: 1.0))
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -394,7 +402,7 @@ private struct TerminalSplitPaneChrome: View {
 
                 Text(session.title)
                     .font(.system(size: 10.5, weight: isFocused ? .semibold : .regular))
-                    .foregroundStyle(isFocused ? Color.white.opacity(0.9) : Color.white.opacity(0.55))
+                    .foregroundStyle(isFocused ? Color.primary : Color.secondary)
                     .lineLimit(1)
 
                 if !session.isRunning {
@@ -408,7 +416,7 @@ private struct TerminalSplitPaneChrome: View {
                 Button(action: actions.onClosePane) {
                     Image(systemName: "xmark")
                         .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.6))
+                        .foregroundStyle(.secondary)
                         .frame(width: 16, height: 16)
                         .contentShape(Rectangle())
                 }
@@ -418,7 +426,7 @@ private struct TerminalSplitPaneChrome: View {
             }
             .padding(.horizontal, 8)
             .frame(height: 20)
-            .background(Color(nsColor: NSColor(calibratedWhite: isFocused ? 0.14 : 0.11, alpha: 1.0)))
+            .background(headerBackground)
             .contentShape(Rectangle())
             .onTapGesture(perform: onFocusOrInput)
 
@@ -455,6 +463,19 @@ private struct TerminalPaneSurface: NSViewRepresentable {
     @ObservedObject var session: PTYSession
     let actions: TerminalPaneActions
     let onFocusOrInput: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var backgroundNSColor: NSColor {
+        colorScheme == .dark
+            ? NSColor(calibratedWhite: 0.09, alpha: 1.0)
+            : NSColor(calibratedWhite: 0.98, alpha: 1.0)
+    }
+
+    private var foregroundNSColor: NSColor {
+        colorScheme == .dark
+            ? NSColor(calibratedWhite: 0.92, alpha: 1.0)
+            : NSColor(calibratedWhite: 0.12, alpha: 1.0)
+    }
 
     private static func gridDimensions(for contentSize: NSSize) -> (cols: UInt16, rows: UInt16) {
         let usableWidth = max(0, contentSize.width - containerInset.width * 2 - 2)
@@ -469,7 +490,7 @@ private struct TerminalPaneSurface: NSViewRepresentable {
         scrollView.hasVerticalScroller = true
         scrollView.autohidesScrollers = true
         scrollView.drawsBackground = true
-        scrollView.backgroundColor = NSColor(calibratedWhite: 0.09, alpha: 1.0)
+        scrollView.backgroundColor = backgroundNSColor
         scrollView.onResize = { [weak session] size in
             guard let session else { return }
             let dims = Self.gridDimensions(for: size)
@@ -483,8 +504,8 @@ private struct TerminalPaneSurface: NSViewRepresentable {
         textView.isEditable = false
         textView.isSelectable = true
         textView.drawsBackground = true
-        textView.backgroundColor = NSColor(calibratedWhite: 0.09, alpha: 1.0)
-        textView.textColor = NSColor(calibratedWhite: 0.92, alpha: 1.0)
+        textView.backgroundColor = backgroundNSColor
+        textView.textColor = foregroundNSColor
         textView.font = Self.terminalFont
         textView.textContainerInset = Self.containerInset
         textView.autoresizingMask = [.width]
@@ -504,6 +525,7 @@ private struct TerminalPaneSurface: NSViewRepresentable {
     }
 
     func updateNSView(_ scrollView: NSScrollView, context _: Context) {
+        scrollView.backgroundColor = backgroundNSColor
         if let resizing = scrollView as? ResizingTerminalScrollView {
             resizing.onResize = { [weak session] size in
                 guard let session else { return }
@@ -515,6 +537,8 @@ private struct TerminalPaneSurface: NSViewRepresentable {
         textView.session = session
         textView.paneActions = actions
         textView.onFocusOrInput = onFocusOrInput
+        textView.backgroundColor = backgroundNSColor
+        textView.textColor = foregroundNSColor
         if textView.string != session.outputBuffer {
             textView.string = session.outputBuffer
             textView.scrollToEndOfDocument(nil)
