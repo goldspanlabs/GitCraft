@@ -140,14 +140,15 @@ pub(crate) fn parse_numstat(bytes: &[u8]) -> (Vec<StagedFile>, Vec<(String, u32,
     (files, unreadable)
 }
 
-/// Paths that a `.gitattributes` file marks as generated.
+/// Paths that a `.gitattributes` file marks as generated. A set, since a diff can have many
+/// thousands of files and each is looked up.
 pub(crate) fn generated_by_attribute(
     repo: &std::path::Path,
     source: &DiffSource<'_>,
     paths: &[&str],
-) -> Vec<String> {
+) -> std::collections::HashSet<String> {
     if paths.is_empty() {
-        return Vec::new();
+        return Default::default();
     }
     let input: Vec<u8> = paths.iter().flat_map(|p| p.bytes().chain([0])).collect();
     // Staged changes read the attributes as staged, so an edit to `.gitattributes` that is not
@@ -165,7 +166,7 @@ pub(crate) fn generated_by_attribute(
     }
     args.extend(["-z", "--stdin", "linguist-generated"]);
     let Ok(output) = git_cli::run_with_env(repo, &args, &[], Some(input)) else {
-        return Vec::new();
+        return Default::default();
     };
     let fields: Vec<&str> = output.split('\0').collect();
     fields
@@ -552,6 +553,35 @@ impl RepoSession {
 
 #[cfg(test)]
 mod tests {
+    /// A set, so that a diff of many thousands of files is not searched once per file.
+    #[test]
+    fn files_marked_generated_come_back_as_a_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+        };
+        run(&["init", "-q"]);
+        std::fs::write(
+            dir.path().join(".gitattributes"),
+            "made.txt linguist-generated\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("made.txt"), "x\n").unwrap();
+        std::fs::write(dir.path().join("hand.txt"), "y\n").unwrap();
+        run(&["add", "-A"]);
+
+        let generated: std::collections::HashSet<String> =
+            generated_by_attribute(dir.path(), &DiffSource::Staged, &["made.txt", "hand.txt"]);
+
+        assert!(generated.contains("made.txt"));
+        assert!(!generated.contains("hand.txt"));
+    }
+
     use super::*;
 
     fn file(path: &str, binary: bool) -> StagedFile {

@@ -396,7 +396,7 @@ fn index_of(worktree: &Path) -> Result<Vec<u8>, GitCraftError> {
 }
 
 impl RepoSession {
-    fn review_worktrees_root(&self) -> PathBuf {
+    pub(crate) fn review_worktrees_root(&self) -> PathBuf {
         PathBuf::from(self.common_dir())
             .join("gitcraft")
             .join("worktrees")

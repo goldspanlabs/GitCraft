@@ -693,6 +693,45 @@ fn a_run_is_checked_and_cleared_away_after_its_checkout_is_removed() {
     assert!(f.session.leftover_review_worktrees(&[]).unwrap().is_empty());
 }
 
+/// A refresh of the worktree list must not run Git in a review's copy: the agent works there,
+/// and `verify_review_worktree` checks it before Git is run in it.
+#[test]
+fn listing_worktrees_does_not_run_git_in_a_review_copy() {
+    let f = fixture();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let linked = elsewhere.path().join("linked");
+    git(
+        f.path(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            &linked.to_string_lossy(),
+        ],
+    );
+    put(&linked, "README.md", "changed in the user's worktree\n");
+    let tree = f.create();
+    put(tree.path(), "scratch.txt", "the agent's file\n");
+    put(tree.path(), "b.txt", "changed by the agent\n");
+
+    for listed in [
+        f.session.list_worktrees().unwrap(),
+        f.session.list_worktrees_with_sibling_counts().unwrap(),
+    ] {
+        let review = listed
+            .iter()
+            .find(|w| Path::new(&w.path) == tree.path().canonicalize().unwrap())
+            .expect("the copy is still listed, for the app to filter out");
+        assert_eq!(review.dirty_count, 0, "Git was run in the review copy");
+        let mine = listed
+            .iter()
+            .find(|w| Path::new(&w.path) == linked.canonicalize().unwrap())
+            .unwrap();
+        assert!(mine.dirty_count > 0, "the user's worktree is still counted");
+    }
+}
+
 // Git's names are bytes. Two that are not valid text must not be read as the same name.
 
 fn raw(bytes: &[u8]) -> &std::ffi::OsStr {
