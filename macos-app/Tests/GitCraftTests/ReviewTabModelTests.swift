@@ -288,9 +288,10 @@ final class ReviewTabModelTests: XCTestCase {
         model.setScope(scope("/b", on: "topic"))
         XCTAssertFalse(model.hasReviews)
 
-        // Checking the reviewed branch out in a workspace shows it there.
+        // Checking the reviewed branch out in a workspace shows it there and preserves its origin.
         model.setScope(scope("/c", on: "other"))
         XCTAssertEqual(model.shownID, review.id)
+        model.claim(review.id)
 
         // Returning to the originating workspace and branch remembers it across reload.
         let again = tabModel()
@@ -301,6 +302,36 @@ final class ReviewTabModelTests: XCTestCase {
         await again.delete(review.id)
         let origins = defaults.dictionary(forKey: ReviewTabModel.originsKey)?[session.commonDir()]
         XCTAssertNil(origins, "a deleted review's origin is forgotten")
+    }
+
+    func testChangingScopeAdvancesNavigation() {
+        let model = tabModel()
+        let before = model.navigation
+
+        model.setScope(scope("/a", on: "topic"))
+        let afterFirst = model.navigation
+        XCTAssertGreaterThan(afterFirst, before)
+
+        model.setScope(scope("/a", on: "topic"))
+        XCTAssertEqual(model.navigation, afterFirst, "unchanged scope does not advance navigation")
+
+        model.setScope(scope("/b", on: "main"))
+        XCTAssertGreaterThan(model.navigation, afterFirst)
+    }
+
+    func testUnclaimedProblemReviewRemainsVisibleInScopedTab() async throws {
+        let review = try create(topic)
+        let file = URL(fileURLWithPath: session.commonDir())
+            .appendingPathComponent("gitcraft/reviews/\(review.id)/review.json")
+        try Data("{".utf8).write(to: file)
+
+        let model = tabModel()
+        model.setScope(scope("/a", on: "main"))
+        await model.reload()
+
+        XCTAssertTrue(model.hasReviews)
+        XCTAssertEqual(model.summaries.map(\.id), [review.id])
+        XCTAssertNotNil(model.summaries.first?.problem)
     }
 
     func testNoReviewsMeansNoTab() async {

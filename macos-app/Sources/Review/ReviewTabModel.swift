@@ -191,6 +191,7 @@ final class ReviewTabModel: ObservableObject {
     func setScope(_ scope: ReviewScope?) {
         guard scope != self.scope else { return }
         self.scope = scope
+        beginNavigation()
         // At once, so that another workspace's review never shows while the list is read again.
         if applyScope(), isSelected {
             // The shown review may be another one now.
@@ -221,15 +222,11 @@ final class ReviewTabModel: ObservableObject {
     /// checked out here, which it already belongs to.
     func claim(_ id: String) {
         guard let scope, let summary = allSummaries.first(where: { $0.id == id }) else { return }
+        guard !scope.isOnBranch(summary) else { return }
         var origins = self.origins
-        if scope.isOnBranch(summary) {
-            guard origins[id] != nil else { return }
-            origins[id] = nil
-        } else {
-            let origin = ReviewOrigin(checkout: scope.checkout, branch: scope.branch)
-            guard origins[id] != origin else { return }
-            origins[id] = origin
-        }
+        let origin = ReviewOrigin(checkout: scope.checkout, branch: scope.branch)
+        guard origins[id] != origin else { return }
+        origins[id] = origin
         setOrigins(origins)
         _ = applyScope()
     }

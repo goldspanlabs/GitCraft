@@ -46,6 +46,11 @@ struct ReviewScope: Equatable {
     /// review was opened from when it was not that workspace's checked-out branch.
     func includes(_ summary: ReviewSummary, origins: [String: ReviewOrigin]) -> Bool {
         if isOnBranch(summary) { return true }
-        return origins[summary.id] == ReviewOrigin(checkout: checkout, branch: branch)
+        if let origin = origins[summary.id] {
+            return origin == ReviewOrigin(checkout: checkout, branch: branch)
+        }
+        // Damaged or newer-version reviews have no readable branch; keep them visible when
+        // unclaimed so their error details and Delete Review action stay reachable.
+        return summary.problem != nil && summary.branch.isEmpty
     }
 }
