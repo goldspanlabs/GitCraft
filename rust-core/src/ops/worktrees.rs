@@ -112,6 +112,10 @@ impl RepoSession {
                 ));
             }
             let common_dir = self.sync_repo.to_thread_local().common_dir().to_owned();
+            // Hold the workspace lock across BOTH `git worktree move` and registry migration so a
+            // concurrent `list_workspaces` cannot observe the moved folder before migration and
+            // drop its slot, label, or persisted ports.
+            let _ws_lock = crate::workspace::config::acquire_workspace_lock(&common_dir)?;
             git_cli::mutate(
                 &common_dir,
                 &[
@@ -126,12 +130,15 @@ impl RepoSession {
                 crate::validation::canonical_or_given(std::path::Path::new(&new_path_trimmed))
                     .to_string_lossy()
                     .into_owned();
-            let _ = crate::workspace::slots::migrate_path_locked(
+            let _ = crate::workspace::slots::migrate_path_unlocked(
                 &common_dir,
                 &target.path,
                 &new_canonical,
             );
-            self.sync_workspace_slots();
+            let exclude_root = self.review_worktrees_root();
+            let _ = crate::workspace::slots::reconcile_slots_unlocked(&common_dir, || {
+                worktree::list_user_entries(&common_dir, &exclude_root)
+            });
             Ok(new_canonical)
         })
     }

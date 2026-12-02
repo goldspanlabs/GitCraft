@@ -355,40 +355,69 @@ final class WorkspaceTerminalStore: ObservableObject {
 
     @Published private(set) var decksByPath: [String: WorkspaceTerminalDeck] = [:]
 
+    /// Fetches fresh workspace env and config OFF the main actor so opening or splitting a
+    /// terminal never blocks the UI while a background sidebar refresh holds the workspace lock.
+    /// Strict errors (e.g. port allocation failure) are propagated rather than masked with stale data.
+    private nonisolated static func loadWorkspaceLaunchContext(
+        for canonicalPath: String,
+        session: RepoSession
+    ) async throws -> (env: [EnvVar], config: WorkspaceConfig) {
+        try await Task.detached(priority: .userInitiated) {
+            let env = try session.workspaceEnv(worktreePath: canonicalPath)
+            let config = try session.getWorkspaceConfig(worktreePath: canonicalPath)
+            return (env, config)
+        }.value
+    }
+
+    private nonisolated static func loadWorkspaceEnv(
+        for canonicalPath: String,
+        session: RepoSession
+    ) async throws -> [EnvVar] {
+        try await Task.detached(priority: .userInitiated) {
+            try session.workspaceEnv(worktreePath: canonicalPath)
+        }.value
+    }
+
     /// Returns the existing deck for `worktreePath`, or lazily creates one with an initial
-    /// terminal sub-tab (running trusted `default_command` if configured). Always rebinds OSC
-    /// callbacks and port polling to `tab` so reopening a repository window never leaves stale
-    /// callbacks pointing at a closed `RepoTab`.
-    func ensureDeck(for worktreePath: String, in tab: RepoTab) -> WorkspaceTerminalDeck {
+    /// terminal sub-tab (running trusted `default_command` if configured) after loading workspace
+    /// metadata asynchronously off the main actor. On strict error, reports the error and aborts.
+    @discardableResult
+    func ensureDeck(for worktreePath: String, in tab: RepoTab) async -> WorkspaceTerminalDeck? {
         let key = RepoTab.canonicalPath(for: worktreePath)
         let oscHandler: (TerminalOSCEvent) -> Void = { [weak tab] event in
             tab?.handleTerminalOSCEvent(event, for: key)
         }
-        if let existing = decksByPath[key] {
+        if let existing = decksByPath[key], !existing.tabs.isEmpty {
             existing.rebindOSCHandler(oscHandler)
-            if existing.tabs.isEmpty {
-                let env = workspaceEnv(for: key, in: tab)
-                let initialCmd = trustedDefaultCommand(for: key, in: tab)
-                existing.addTab(
-                    workspaceEnv: env,
-                    initialCommand: initialCmd,
-                    onOSCEvent: oscHandler
-                )
-            }
             WorkspaceServiceRunner.shared.ensurePortPolling(for: key, in: tab)
             return existing
         }
-        let deck = WorkspaceTerminalDeck(worktreePath: key)
-        let env = workspaceEnv(for: key, in: tab)
-        let cfg = try? tab.session.getWorkspaceConfig(worktreePath: key)
-        let initialCmd = cfg.flatMap(Self.trustedDefaultCommand(from:))
+        let session = tab.session
+        let context: (env: [EnvVar], config: WorkspaceConfig)
+        do {
+            context = try await Self.loadWorkspaceLaunchContext(for: key, session: session)
+        } catch {
+            tab.showError(error)
+            return nil
+        }
+
+        // Re-check after await in case another caller created the deck concurrently.
+        if let existing = decksByPath[key], !existing.tabs.isEmpty {
+            existing.rebindOSCHandler(oscHandler)
+            WorkspaceServiceRunner.shared.ensurePortPolling(for: key, in: tab)
+            return existing
+        }
+
+        let deck = decksByPath[key] ?? WorkspaceTerminalDeck(worktreePath: key)
+        let cfg = context.config
+        let initialCmd = Self.trustedDefaultCommand(from: cfg)
         // If the repo defines a `default_command` that isn't trusted yet, surface the trust sheet
         // so the user can approve and launch it even when no services are configured.
-        if let cfg, cfg.requiresTrust, cfg.defaultCommand != nil, tab.activeSheet == nil {
+        if cfg.requiresTrust, cfg.defaultCommand != nil, tab.activeSheet == nil {
             tab.activeSheet = .trustWorkspaceConfig(worktreePath: key, config: cfg, launchTerminalCommand: true)
         }
         deck.addTab(
-            workspaceEnv: env,
+            workspaceEnv: context.env,
             initialCommand: initialCmd,
             onOSCEvent: oscHandler
         )
@@ -397,54 +426,130 @@ final class WorkspaceTerminalStore: ObservableObject {
         return deck
     }
 
+    /// Adds a new shell sub-tab to `worktreePath`'s deck after fetching workspace env off the main actor.
+    func addTab(for worktreePath: String, in tab: RepoTab) async {
+        let key = RepoTab.canonicalPath(for: worktreePath)
+        let session = tab.session
+        do {
+            let env = try await Self.loadWorkspaceEnv(for: key, session: session)
+            let deck = decksByPath[key] ?? {
+                let created = WorkspaceTerminalDeck(worktreePath: key)
+                decksByPath[key] = created
+                return created
+            }()
+            deck.addTab(workspaceEnv: env) { [weak tab] event in
+                tab?.handleTerminalOSCEvent(event, for: key)
+            }
+            WorkspaceServiceRunner.shared.ensurePortPolling(for: key, in: tab)
+        } catch {
+            tab.showError(error)
+        }
+    }
+
+    /// Splits a pane in `tabID` along `axis` after fetching workspace env off the main actor.
+    func splitPane(
+        _ sessionID: UUID?,
+        in tabID: UUID,
+        for worktreePath: String,
+        axis: TerminalSplitAxis,
+        in tab: RepoTab
+    ) async {
+        let key = RepoTab.canonicalPath(for: worktreePath)
+        let session = tab.session
+        do {
+            let env = try await Self.loadWorkspaceEnv(for: key, session: session)
+            guard let deck = decksByPath[key] else { return }
+            deck.splitPane(sessionID, in: tabID, axis: axis, workspaceEnv: env) { [weak tab] event in
+                tab?.handleTerminalOSCEvent(event, for: key)
+            }
+            WorkspaceServiceRunner.shared.ensurePortPolling(for: key, in: tab)
+        } catch {
+            tab.showError(error)
+        }
+    }
+
+    /// Restarts a single pane in-place after fetching workspace env off the main actor.
+    func restartPane(
+        _ sessionID: UUID,
+        in tabID: UUID,
+        for worktreePath: String,
+        in tab: RepoTab
+    ) async {
+        let key = RepoTab.canonicalPath(for: worktreePath)
+        let session = tab.session
+        do {
+            let env = try await Self.loadWorkspaceEnv(for: key, session: session)
+            guard let deck = decksByPath[key] else { return }
+            deck.restartPane(sessionID, in: tabID, workspaceEnv: env) { [weak tab] event in
+                tab?.handleTerminalOSCEvent(event, for: key)
+            }
+            WorkspaceServiceRunner.shared.ensurePortPolling(for: key, in: tab)
+        } catch {
+            tab.showError(error)
+        }
+    }
+
     /// Launches a newly trusted `default_command` in a fresh tab of `worktreePath`'s deck.
     func launchTrustedDefaultCommand(for worktreePath: String, in tab: RepoTab) {
         let key = RepoTab.canonicalPath(for: worktreePath)
-        guard let cfg = try? tab.session.getWorkspaceConfig(worktreePath: key),
-              let cmd = Self.trustedDefaultCommand(from: cfg)
-        else { return }
-        let env = workspaceEnv(for: key, in: tab)
-        let deck = decksByPath[key] ?? {
-            let created = WorkspaceTerminalDeck(worktreePath: key)
-            decksByPath[key] = created
-            return created
-        }()
-        deck.addTab(
-            title: cmd.split(separator: " ").first.map(String.init) ?? "Command",
-            workspaceEnv: env,
-            initialCommand: cmd,
-            onOSCEvent: { [weak tab] event in
-                tab?.handleTerminalOSCEvent(event, for: key)
+        let session = tab.session
+        Task { @MainActor [weak tab] in
+            guard let tab else { return }
+            do {
+                let context = try await Self.loadWorkspaceLaunchContext(for: key, session: session)
+                guard let cmd = Self.trustedDefaultCommand(from: context.config) else { return }
+                let deck = self.decksByPath[key] ?? {
+                    let created = WorkspaceTerminalDeck(worktreePath: key)
+                    self.decksByPath[key] = created
+                    return created
+                }()
+                deck.addTab(
+                    title: cmd.split(separator: " ").first.map(String.init) ?? "Command",
+                    workspaceEnv: context.env,
+                    initialCommand: cmd,
+                    onOSCEvent: { [weak tab] event in
+                        tab?.handleTerminalOSCEvent(event, for: key)
+                    }
+                )
+                WorkspaceServiceRunner.shared.ensurePortPolling(for: key, in: tab)
+            } catch {
+                tab.showError(error)
             }
-        )
-        WorkspaceServiceRunner.shared.ensurePortPolling(for: key, in: tab)
+        }
     }
 
     /// Sends bracketed-paste text to the workspace's focused terminal pane (lazily creating a
-    /// live session if none exists or if the focused session has already exited). Does not press
-    /// Enter by default so the user can review before submitting.
+    /// live session if none exists or if the focused session has already exited). Returns `true`
+    /// if pasted, `false` if refused because `CSI ?2004h` is not enabled, or `nil` if workspace
+    /// environment allocation failed (error already reported to `tab`).
     @discardableResult
     func sendToTerminal(
         _ text: String,
         for worktreePath: String,
         in tab: RepoTab,
         pressEnter: Bool = false
-    ) -> Bool {
+    ) async -> Bool? {
         let key = RepoTab.canonicalPath(for: worktreePath)
-        let deck = ensureDeck(for: key, in: tab)
+        guard let deck = await ensureDeck(for: key, in: tab) else { return nil }
         let targetSession: PTYSession
         if let focused = deck.selectedTab?.focusedSession, focused.isRunning {
             targetSession = focused
         } else {
-            let env = workspaceEnv(for: key, in: tab)
-            let created = deck.addTab(
-                workspaceEnv: env,
-                onOSCEvent: { [weak tab] event in
-                    tab?.handleTerminalOSCEvent(event, for: key)
-                }
-            )
-            WorkspaceServiceRunner.shared.ensurePortPolling(for: key, in: tab)
-            targetSession = created.primary
+            let session = tab.session
+            do {
+                let env = try await Self.loadWorkspaceEnv(for: key, session: session)
+                let created = deck.addTab(
+                    workspaceEnv: env,
+                    onOSCEvent: { [weak tab] event in
+                        tab?.handleTerminalOSCEvent(event, for: key)
+                    }
+                )
+                WorkspaceServiceRunner.shared.ensurePortPolling(for: key, in: tab)
+                targetSession = created.primary
+            } catch {
+                tab.showError(error)
+                return nil
+            }
         }
         guard targetSession.isRunning else { return false }
         let accepted = targetSession.sendBracketedPaste(text, pressEnter: pressEnter)
@@ -474,21 +579,5 @@ final class WorkspaceTerminalStore: ObservableObject {
     static func trustedDefaultCommand(from config: WorkspaceConfig) -> String? {
         guard config.isTrusted, !config.requiresTrust else { return nil }
         return config.defaultCommand
-    }
-
-    /// Always fetches the fresh workspace environment from `rust-core` (so newly trusted configs
-    /// or updated ports take effect immediately), falling back to the sidebar snapshot on error.
-    func workspaceEnv(for canonicalPath: String, in tab: RepoTab) -> [EnvVar] {
-        if let fresh = try? tab.session.workspaceEnv(worktreePath: canonicalPath) {
-            return fresh
-        }
-        return tab.workspaces.first(where: { $0.path == canonicalPath })?.env ?? []
-    }
-
-    private func trustedDefaultCommand(for canonicalPath: String, in tab: RepoTab) -> String? {
-        guard let cfg = try? tab.session.getWorkspaceConfig(worktreePath: canonicalPath) else {
-            return nil
-        }
-        return Self.trustedDefaultCommand(from: cfg)
     }
 }

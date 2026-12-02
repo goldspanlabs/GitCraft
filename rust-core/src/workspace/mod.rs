@@ -166,18 +166,23 @@ impl RepoSession {
                         .unwrap_or_default();
 
                     // Never emit service ports or env vars from an untrusted repo config.
-                    let allocated = if cfg.requires_trust || config_failed {
-                        Vec::new()
+                    let (allocated, alloc_failed) = if cfg.requires_trust || config_failed {
+                        (Vec::new(), false)
                     } else if is_strict {
-                        allocate_ports(slot, &cfg, &own_persisted, &mut reserved_ports)?
+                        (
+                            allocate_ports(slot, &cfg, &own_persisted, &mut reserved_ports)?,
+                            false,
+                        )
                     } else {
-                        allocate_ports(slot, &cfg, &own_persisted, &mut reserved_ports)
-                            .unwrap_or_default()
+                        match allocate_ports(slot, &cfg, &own_persisted, &mut reserved_ports) {
+                            Ok(ports) => (ports, false),
+                            Err(_) => (Vec::new(), true),
+                        }
                     };
 
-                    // Preserve persisted allocations if config failed to load or is untrusted so
-                    // repairing a syntax error doesn't orphan a still-running service's port.
-                    if config_failed || cfg.requires_trust {
+                    // Preserve persisted allocations if config failed to load, is untrusted, or
+                    // port allocation failed so repairing config never orphans running services.
+                    if config_failed || cfg.requires_trust || alloc_failed {
                         updated_ports_by_path.insert(wt_path_str.clone(), persisted_ports);
                     } else {
                         let next_map: BTreeMap<String, u16> = allocated

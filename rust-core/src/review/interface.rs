@@ -4,7 +4,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
-    io::{ErrorKind, Write},
+    io::{ErrorKind, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -16,10 +16,10 @@ use super::{
     owner,
     store::{is_plain_relative_path, is_valid_id, now_ms},
     view::shown_diff,
-    FinishedReview, ReviewComment, ReviewCommentOrigin, ReviewCommentPatch, ReviewCommentStatus,
-    ReviewDecision, ReviewDetail, ReviewInstruction, ReviewMessage, ReviewMessageKind,
-    ReviewMessageRole, ReviewMessageState, ReviewPointer, ReviewSettings, ReviewSeverity,
-    ReviewState, ReviewSummary, ReviewViewedFile,
+    FinishedReview, Review, ReviewBranchKind, ReviewComment, ReviewCommentOrigin,
+    ReviewCommentPatch, ReviewCommentStatus, ReviewDecision, ReviewDetail, ReviewInstruction,
+    ReviewMessage, ReviewMessageKind, ReviewMessageRole, ReviewMessageState, ReviewPointer,
+    ReviewSettings, ReviewSeverity, ReviewState, ReviewSummary, ReviewViewedFile,
 };
 use crate::{
     git_cli, validation::resolve_commit, workspace::config::sha256_hex, worktree, GitCraftError,
@@ -27,6 +27,7 @@ use crate::{
 };
 
 static EXPORT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+const MAX_WORKING_TREE_HASH_BYTES: u64 = 4 * 1024 * 1024;
 
 const MAX_TITLE_CHARS: usize = 120;
 /// Reviews with at most this many comments and bytes are pasted inline; larger ones are written
@@ -409,16 +410,8 @@ impl RepoSession {
             .collect();
         let detail = self.open_review(review_id)?;
         let commit_oid = resolve_commit(&self.path, "HEAD").unwrap_or(detail.review.head_oid);
-        let category = match fs::read(self.path.join(&comment.path)) {
-            Ok(bytes) => format!("working-tree:{}", sha256_hex(&bytes)),
-            Err(err) if err.kind() == ErrorKind::NotFound => "working-tree:missing".to_owned(),
-            Err(err) => {
-                return Err(GitCraftError::message(format!(
-                    "Could not read '{}' in the working tree: {err}",
-                    comment.path
-                )));
-            }
-        };
+        let hash = hash_working_tree_file(&self.path, &comment.path)?;
+        let category = format!("working-tree:{hash}");
         let (mapped_start, mapped_end) = if comment.line_start == 0 {
             (0, 0)
         } else {
@@ -458,15 +451,15 @@ impl RepoSession {
 
     /// Git-native "Modified since comment" touch detection.
     ///
-    /// Resolves the worktree checkout for the reviewed branch and compares against it so viewing
-    /// a feature branch's review from `main` never false-positives. Returns empty when the
-    /// reviewed branch is not checked out in any worktree.
+    /// Resolves the worktree checkout for the reviewed ref (local branch or unambiguous remote
+    /// tracking checkout) and compares against it so viewing a feature branch's review from
+    /// `main` never false-positives. Returns empty when no unambiguous checkout exists.
     pub fn touched_review_comment_ids(
         &self,
         review_id: &str,
     ) -> Result<Vec<String>, GitCraftError> {
         let detail = self.open_review(review_id)?;
-        let Some(checkout_path) = self.checkout_for_branch(&detail.review.branch)? else {
+        let Some(checkout_path) = self.checkout_for_review(&detail.review)? else {
             return Ok(Vec::new());
         };
         let mut by_commit: HashMap<&str, Vec<&ReviewComment>> = HashMap::new();
@@ -478,21 +471,9 @@ impl RepoSession {
                 continue;
             }
             if let Some(expected_hash) = comment.category.strip_prefix("working-tree:") {
-                let current_hash =
-                    file_hash_cache
-                        .entry(comment.path.as_str())
-                        .or_insert_with(|| {
-                            if !is_plain_relative_path(&comment.path) {
-                                return None;
-                            }
-                            match fs::read(checkout_path.join(&comment.path)) {
-                                Ok(bytes) => Some(sha256_hex(&bytes)),
-                                Err(err) if err.kind() == ErrorKind::NotFound => {
-                                    Some("missing".to_owned())
-                                }
-                                Err(_) => None,
-                            }
-                        });
+                let current_hash = file_hash_cache
+                    .entry(comment.path.as_str())
+                    .or_insert_with(|| hash_working_tree_file(&checkout_path, &comment.path).ok());
                 if current_hash.as_deref() != Some(expected_hash) {
                     touched_ids.push(comment.id.clone());
                 }
@@ -530,13 +511,142 @@ impl RepoSession {
         Ok(touched_ids)
     }
 
-    fn checkout_for_branch(&self, branch: &str) -> Result<Option<PathBuf>, GitCraftError> {
-        let entries = worktree::list_user_entries(&self.path, &self.review_worktrees_root())?;
-        Ok(entries
-            .into_iter()
-            .find(|wt| !wt.is_prunable && wt.branch.as_deref() == Some(branch))
-            .map(|wt| PathBuf::from(wt.path)))
+    /// Resolves the canonical worktree path for `review_id` (handling both local branch reviews
+    /// and unambiguous remote-tracking branch reviews). Returns `None` if no checkout matches or
+    /// if multiple worktrees ambiguously track the same remote ref.
+    pub fn resolve_review_workspace_path(
+        &self,
+        review_id: &str,
+    ) -> Result<Option<String>, GitCraftError> {
+        let detail = self.open_review(review_id)?;
+        Ok(self
+            .checkout_for_review(&detail.review)?
+            .map(|p| p.to_string_lossy().into_owned()))
     }
+
+    fn checkout_for_review(&self, review: &Review) -> Result<Option<PathBuf>, GitCraftError> {
+        let entries = worktree::list_user_entries(&self.path, &self.review_worktrees_root())?;
+        match review.branch_kind {
+            ReviewBranchKind::Local => Ok(entries
+                .into_iter()
+                .find(|wt| !wt.is_prunable && wt.branch.as_deref() == Some(review.branch.as_str()))
+                .map(|wt| PathBuf::from(wt.path))),
+            ReviewBranchKind::Remote => {
+                // Match local branches whose configured upstream equals `review.branch` (e.g.
+                // local `feature` tracking `origin/feature`). Require an unambiguous single match.
+                let tracking_locals = self.local_branches_tracking_remote(&review.branch);
+                let mut matches: Vec<PathBuf> = entries
+                    .into_iter()
+                    .filter(|wt| {
+                        !wt.is_prunable
+                            && wt
+                                .branch
+                                .as_deref()
+                                .is_some_and(|b| tracking_locals.contains(b))
+                    })
+                    .map(|wt| PathBuf::from(wt.path))
+                    .collect();
+                if matches.len() == 1 {
+                    Ok(matches.pop())
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    fn local_branches_tracking_remote(&self, remote_ref: &str) -> HashSet<String> {
+        let Ok(out) = git_cli::run(
+            &self.path,
+            &[
+                "for-each-ref",
+                "--format=%(refname:short)%00%(upstream:short)",
+                "refs/heads",
+            ],
+        ) else {
+            return HashSet::new();
+        };
+        out.lines()
+            .filter_map(|line| {
+                let (local, upstream) = line.split_once('\0')?;
+                if upstream == remote_ref && !local.is_empty() {
+                    Some(local.to_owned())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+}
+
+/// Safely hashes a working-tree file without following symlinks, without blocking on FIFOs/devices,
+/// and with bounded memory (streaming 64 KiB chunks up to `MAX_WORKING_TREE_HASH_BYTES`).
+fn hash_working_tree_file(root: &Path, rel_path: &str) -> Result<String, GitCraftError> {
+    if !is_plain_relative_path(rel_path) {
+        return Err(GitCraftError::message(format!(
+            "Invalid working-tree path '{rel_path}'."
+        )));
+    }
+    let full_path = root.join(rel_path);
+    let sym_meta = match fs::symlink_metadata(&full_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok("missing".to_owned()),
+        Err(err) => {
+            return Err(GitCraftError::message(format!(
+                "Could not inspect '{rel_path}' in the working tree: {err}"
+            )));
+        }
+    };
+    if sym_meta.file_type().is_symlink() {
+        let target = fs::read_link(&full_path).map_err(|err| {
+            GitCraftError::message(format!("Could not read symlink '{rel_path}': {err}"))
+        })?;
+        return Ok(format!(
+            "symlink:{}",
+            sha256_hex(target.as_os_str().as_encoded_bytes())
+        ));
+    }
+    if !sym_meta.file_type().is_file() {
+        return Err(GitCraftError::message(format!(
+            "Cannot read special file or directory '{rel_path}'."
+        )));
+    }
+
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&full_path)
+        .map_err(|err| {
+            GitCraftError::message(format!(
+                "Could not open '{rel_path}' in the working tree: {err}"
+            ))
+        })?;
+    let opened_meta = file.metadata().map_err(GitCraftError::from_display)?;
+    if !opened_meta.file_type().is_file() {
+        return Err(GitCraftError::message(format!(
+            "Cannot read special file or directory '{rel_path}'."
+        )));
+    }
+    if opened_meta.len() > MAX_WORKING_TREE_HASH_BYTES {
+        return Err(GitCraftError::message(format!(
+            "'{rel_path}' exceeds the 4 MiB working-tree hash limit."
+        )));
+    }
+
+    let mut bytes = Vec::with_capacity(opened_meta.len().min(64 * 1024) as usize);
+    file.take(MAX_WORKING_TREE_HASH_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| {
+            GitCraftError::message(format!(
+                "Could not read '{rel_path}' in the working tree: {err}"
+            ))
+        })?;
+    if bytes.len() as u64 > MAX_WORKING_TREE_HASH_BYTES {
+        return Err(GitCraftError::message(format!(
+            "'{rel_path}' exceeds the 4 MiB working-tree hash limit."
+        )));
+    }
+    Ok(sha256_hex(&bytes))
 }
 
 /// Writes `bytes` atomically with `0o600` permissions created from the start (never world-readable
@@ -580,7 +690,21 @@ fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), GitCraftError> 
 /// the file is untracked, returns `(0, 0)` (file-level) so `anchor_at(HEAD)` never attaches to
 /// an unrelated line in the saved commit diff.
 fn map_working_range_to_head(repo: &Path, rel_path: &str, start: u32, end: u32) -> (u32, u32) {
-    let Ok(diff) = git_cli::run(repo, &["diff", "-U0", "HEAD", "--", rel_path]) else {
+    let Ok(diff) = git_cli::run(
+        repo,
+        &[
+            "-c",
+            "color.ui=false",
+            "-c",
+            "color.diff=false",
+            "diff",
+            "--no-color",
+            "-U0",
+            "HEAD",
+            "--",
+            rel_path,
+        ],
+    ) else {
         return (0, 0);
     };
     if diff.trim().is_empty() {

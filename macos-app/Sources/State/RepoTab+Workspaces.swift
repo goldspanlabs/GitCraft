@@ -244,8 +244,10 @@ extension RepoTab {
         let movedPathBox = SendableBox<String?>(nil)
         let nextSessionBox = SendableBox<RepoSession?>(nil)
         performMutation({ session in
-            try session.renameBranch(oldName: oldName, newName: newName)
+            // Execute prepared service teardown BEFORE the throwing branch rename so a failed
+            // rename can never leave services stuck in `.stopping`.
             stopCleanup?()
+            try session.renameBranch(oldName: oldName, newName: newName)
             let movedPath = try session.moveWorktree(path: oldPath, newPath: newPath)
             movedPathBox.value = movedPath
             if wasActive {

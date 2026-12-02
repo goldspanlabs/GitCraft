@@ -461,18 +461,19 @@ final class PTYSession: ObservableObject, Identifiable {
 
     private func handlePTYClosed() {
         isRunning = false
+        pendingBracketedPastes.removeAll()
+        pendingSingleLinePastes.removeAll()
+        let pid = childPID
+        childPID = -1
+        // Snapshot any surviving job process groups in this PTY's session BEFORE closing the
+        // master FD so background jobs started via `disown; exit` cannot outlive PTY closure.
+        let jobPGIDs = pid > 0 ? Self.collectJobProcessGroups(forShellPID: pid) : []
         managedFD?.closeOnce()
         managedFD = nil
         readSource = nil
-        let pid = childPID
-        childPID = -1
         if pid > 0 {
             DispatchQueue.global(qos: .utility).async {
-                var status: Int32 = 0
-                while true {
-                    let res = waitpid(pid, &status, 0)
-                    if res == pid || (res < 0 && errno != EINTR) { break }
-                }
+                Self.terminateShellAndJobs(shellPID: pid, jobPGIDs: jobPGIDs, timeoutMs: 500)
             }
         }
         _ = screenBuffer.feed("\r\n[Process exited]\r\n")

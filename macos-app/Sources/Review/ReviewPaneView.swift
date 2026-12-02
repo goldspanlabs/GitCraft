@@ -343,33 +343,42 @@ struct ReviewPaneView: View {
 
     private func sendToTerminalButton(_ view: ReviewView) -> some View {
         Button {
-            // Capture the reviewed branch and its workspace BEFORE awaiting payload preparation
-            // so switching workspaces mid-flight can never route instructions to the wrong agent.
+            let reviewID = view.detail.review.id
             let reviewedBranch = view.detail.review.branch
-            guard let targetWorkspace = tab.workspaces.first(where: {
-                !$0.isPrunable && $0.branch == reviewedBranch
-            }) else {
-                tab.showError(
-                    GitCraftError.Message(
-                        msg: "Branch \"\(reviewedBranch)\" is not checked out in any workspace. Switch to or create a workspace for it before sending comments to Terminal."
-                    )
-                )
-                return
-            }
-            let targetPath = targetWorkspace.path
+            let session = tab.session
             Task {
+                // Resolve the review's checkout via the shared ref-kind-aware Rust API (handling
+                // both local branch reviews and unambiguous remote-tracking checkouts) BEFORE
+                // preparing the payload so switching workspaces mid-flight never misroutes.
+                let resolvedPath: String?
+                do {
+                    resolvedPath = try await Task.detached(priority: .userInitiated) {
+                        try session.resolveReviewWorkspacePath(reviewId: reviewID)
+                    }.value
+                } catch {
+                    tab.showError(error)
+                    return
+                }
+                guard let targetPath = resolvedPath else {
+                    tab.showError(
+                        GitCraftError.Message(
+                            msg: "Branch \"\(reviewedBranch)\" has no unambiguous workspace checkout. Switch to or create a workspace tracking it before sending comments to Terminal."
+                        )
+                    )
+                    return
+                }
                 guard let payload = await reviews.prepareTerminalPayload() else { return }
                 if tab.activeCheckoutPath != targetPath {
                     tab.switchCheckout(to: targetPath)
                 }
                 tab.openTerminalTab()
-                let sent = WorkspaceTerminalStore.shared.sendToTerminal(
+                let result = await WorkspaceTerminalStore.shared.sendToTerminal(
                     payload.pasteText,
                     for: targetPath,
                     in: tab,
                     pressEnter: false
                 )
-                if !sent {
+                if result == false {
                     tab.showError(
                         GitCraftError.Message(
                             msg: "Could not paste multiline review comments because the active shell has not enabled bracketed paste mode (CSI ?2004h). Use Copy as Prompt or switch to a shell/agent that supports bracketed paste."

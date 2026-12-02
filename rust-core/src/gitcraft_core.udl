@@ -1110,4 +1110,7 @@ interface RepoSession {
   ReviewComment add_working_tree_comment([ByRef] string review_id, NewReviewComment comment);
   [Throws=GitCraftError]
   sequence<string> touched_review_comment_ids([ByRef] string review_id);
+
+  [Throws=GitCraftError]
+  string? resolve_review_workspace_path([ByRef] string review_id);
 };

@@ -27,7 +27,7 @@ struct GhosttyTerminalView: View {
         }
         .id(activePath)
         .task(id: activePath) {
-            _ = store.ensureDeck(for: activePath, in: tab)
+            _ = await store.ensureDeck(for: activePath, in: tab)
             tab.clearTerminalAttention(for: activePath)
         }
     }
@@ -54,29 +54,24 @@ private struct WorkspaceTerminalDeckView: View {
 
     private func addNewTab() {
         let targetTab = tab
-        let env = WorkspaceTerminalStore.shared.workspaceEnv(for: deck.worktreePath, in: targetTab)
-        deck.addTab(
-            workspaceEnv: env,
-            onOSCEvent: { [weak targetTab] event in
-                targetTab?.handleTerminalOSCEvent(event, for: deck.worktreePath)
-            }
-        )
-        WorkspaceServiceRunner.shared.ensurePortPolling(for: deck.worktreePath, in: targetTab)
+        let path = deck.worktreePath
+        Task {
+            await WorkspaceTerminalStore.shared.addTab(for: path, in: targetTab)
+        }
     }
 
     private func splitFocusedPane(in tabID: UUID, axis: TerminalSplitAxis) {
         let targetTab = tab
-        let env = WorkspaceTerminalStore.shared.workspaceEnv(for: deck.worktreePath, in: targetTab)
-        deck.splitPane(
-            nil,
-            in: tabID,
-            axis: axis,
-            workspaceEnv: env,
-            onOSCEvent: { [weak targetTab] event in
-                targetTab?.handleTerminalOSCEvent(event, for: deck.worktreePath)
-            }
-        )
-        WorkspaceServiceRunner.shared.ensurePortPolling(for: deck.worktreePath, in: targetTab)
+        let path = deck.worktreePath
+        Task {
+            await WorkspaceTerminalStore.shared.splitPane(
+                nil,
+                in: tabID,
+                for: path,
+                axis: axis,
+                in: targetTab
+            )
+        }
     }
 
     private var subTabBar: some View {
@@ -254,19 +249,27 @@ private struct WorkspaceTerminalTabContent: View {
             canClosePane: deck.canClosePane(in: tabID),
             onSplitRight: { [weak targetTab] in
                 guard let targetTab else { return }
-                let env = WorkspaceTerminalStore.shared.workspaceEnv(for: worktreePath, in: targetTab)
-                deck.splitPane(sessionID, in: tabID, axis: .horizontal, workspaceEnv: env) { [weak targetTab] event in
-                    targetTab?.handleTerminalOSCEvent(event, for: worktreePath)
+                Task {
+                    await WorkspaceTerminalStore.shared.splitPane(
+                        sessionID,
+                        in: tabID,
+                        for: worktreePath,
+                        axis: .horizontal,
+                        in: targetTab
+                    )
                 }
-                WorkspaceServiceRunner.shared.ensurePortPolling(for: worktreePath, in: targetTab)
             },
             onSplitDown: { [weak targetTab] in
                 guard let targetTab else { return }
-                let env = WorkspaceTerminalStore.shared.workspaceEnv(for: worktreePath, in: targetTab)
-                deck.splitPane(sessionID, in: tabID, axis: .vertical, workspaceEnv: env) { [weak targetTab] event in
-                    targetTab?.handleTerminalOSCEvent(event, for: worktreePath)
+                Task {
+                    await WorkspaceTerminalStore.shared.splitPane(
+                        sessionID,
+                        in: tabID,
+                        for: worktreePath,
+                        axis: .vertical,
+                        in: targetTab
+                    )
                 }
-                WorkspaceServiceRunner.shared.ensurePortPolling(for: worktreePath, in: targetTab)
             },
             onSwapPanes: {
                 terminalTab.swapSibling(of: sessionID)
@@ -276,19 +279,20 @@ private struct WorkspaceTerminalTabContent: View {
             },
             onNewTab: { [weak targetTab] in
                 guard let targetTab else { return }
-                let env = WorkspaceTerminalStore.shared.workspaceEnv(for: worktreePath, in: targetTab)
-                deck.addTab(workspaceEnv: env) { [weak targetTab] event in
-                    targetTab?.handleTerminalOSCEvent(event, for: worktreePath)
+                Task {
+                    await WorkspaceTerminalStore.shared.addTab(for: worktreePath, in: targetTab)
                 }
-                WorkspaceServiceRunner.shared.ensurePortPolling(for: worktreePath, in: targetTab)
             },
             onRestartPane: { [weak targetTab] in
                 guard let targetTab else { return }
-                let env = WorkspaceTerminalStore.shared.workspaceEnv(for: worktreePath, in: targetTab)
-                deck.restartPane(sessionID, in: tabID, workspaceEnv: env) { [weak targetTab] event in
-                    targetTab?.handleTerminalOSCEvent(event, for: worktreePath)
+                Task {
+                    await WorkspaceTerminalStore.shared.restartPane(
+                        sessionID,
+                        in: tabID,
+                        for: worktreePath,
+                        in: targetTab
+                    )
                 }
-                WorkspaceServiceRunner.shared.ensurePortPolling(for: worktreePath, in: targetTab)
             }
         )
     }

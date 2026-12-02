@@ -137,13 +137,12 @@ where
 }
 
 /// Updates a moved linked worktree's path key in `workspaces.json` so its slot, allocated ports,
-/// and custom label survive `git worktree move`.
-pub fn migrate_path_locked(
+/// and custom label survive `git worktree move`. Caller MUST already hold the workspace lock.
+pub fn migrate_path_unlocked(
     common_dir: &Path,
     old_path: &str,
     new_path: &str,
 ) -> Result<(), GitCraftError> {
-    let _lock = acquire_workspace_lock(common_dir)?;
     let path = workspaces_file_path(common_dir);
     let (existing_opt, file_existed) = read_existing_file(&path)?;
     let Some(existing) = existing_opt else {
@@ -167,6 +166,19 @@ pub fn migrate_path_locked(
         let bytes = serde_json::to_vec_pretty(&updated).map_err(GitCraftError::from_display)?;
         write_atomic(&path, &bytes)?;
     }
+    Ok(())
+}
+
+/// Reconciles `<common_dir>/gitcraft/workspaces.json` when the caller ALREADY holds the workspace lock.
+pub fn reconcile_slots_unlocked<F>(
+    common_dir: &Path,
+    list_worktrees: F,
+) -> Result<(), GitCraftError>
+where
+    F: FnOnce() -> Result<Vec<WorktreeInfo>, GitCraftError>,
+{
+    let worktrees = list_worktrees()?;
+    let _ = reconcile_slots_inner(common_dir, &worktrees)?;
     Ok(())
 }
 
