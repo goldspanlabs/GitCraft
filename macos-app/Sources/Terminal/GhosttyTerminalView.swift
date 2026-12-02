@@ -602,6 +602,7 @@ private struct TerminalPaneSurface: NSViewRepresentable {
             width: CGFloat.greatestFiniteMagnitude,
             height: CGFloat.greatestFiniteMagnitude
         )
+        textView.registerForDraggedTypes(TerminalDropHandler.supportedPasteboardTypes)
 
         scrollView.documentView = textView
         if let focusToken {
@@ -712,6 +713,28 @@ final class InteractiveTerminalTextView: NSTextView {
         window?.makeFirstResponder(self)
         onFocusOrInput?()
         super.mouseDown(with: event)
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        TerminalDropHandler.canAcceptDrag(from: sender.draggingPasteboard) ? .copy : []
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        TerminalDropHandler.canAcceptDrag(from: sender.draggingPasteboard) ? .copy : []
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        TerminalDropHandler.canAcceptDrag(from: sender.draggingPasteboard)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard let text = TerminalDropHandler.extractDropText(from: sender.draggingPasteboard),
+              !text.isEmpty
+        else { return false }
+
+        window?.makeFirstResponder(self)
+        onFocusOrInput?()
+        return session?.sendBracketedPaste(text, pressEnter: false) ?? false
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
