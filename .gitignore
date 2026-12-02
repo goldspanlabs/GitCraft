@@ -4,4 +4,6 @@ build/
 DerivedData/
 macos-app/Sources/Generated/
 macos-app/UITests/*.xcodeproj/
+macos-app/Frameworks/GhosttyKit.xcframework/
+macos-app/Frameworks/GhosttyKitResources/
 /docs/superpowers/

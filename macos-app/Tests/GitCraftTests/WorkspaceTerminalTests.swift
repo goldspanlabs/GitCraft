@@ -255,6 +255,13 @@ final class WorkspaceTerminalTests: XCTestCase {
         _ = screen.feed("HEADER\r\nL1\r\nL2\r\nL3\r\nFOOTER")
         _ = screen.feed("\u{1B}[2;4r\u{1B}[4;1H\r\nL4")
         XCTAssertEqual(screen.render(), "HEADER\nL2\nL3\nL4\nFOOTER")
+
+        // SU (`CSI 99 S`) and DL (`CSI 99 M`) exceeding the region height clear the region without trapping.
+        _ = screen.feed("\u{1B}[99S")
+        XCTAssertEqual(screen.render(), "HEADER\n\n\n\nFOOTER")
+
+        _ = screen.feed("\u{1B}[2;1HA\r\nB\r\nC\u{1B}[3;1H\u{1B}[99M")
+        XCTAssertEqual(screen.render(), "HEADER\nA\n\n\nFOOTER")
     }
 
     func testSanitizeRawSingleLinePasteRemovesC0DELAndC1Controls() {

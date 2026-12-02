@@ -112,4 +112,89 @@ final class WorkspaceServiceRunnerTests: XCTestCase {
         WorkspaceServiceRunner.shared.stopServices(for: temp.path, in: tab, runTeardown: false, synchronous: true)
         XCTAssertFalse(WorkspaceServiceRunner.shared.isRunning(for: temp.path))
     }
+
+    func testDirtyWorktreeSafeRemoveKeepsServicesRunningUntilForceConfirmed() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gitcraft-svc-wt-remove-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let repo = try makeTestRepository(at: root.appendingPathComponent("repo", isDirectory: true))
+        let teardownMarker = root.appendingPathComponent("teardown-ran")
+        let cfgDir = repo.appendingPathComponent(".gitcraft", isDirectory: true)
+        try FileManager.default.createDirectory(at: cfgDir, withIntermediateDirectories: true)
+        let toml = """
+        [teardown]
+        cmd = "pwd > '\(teardownMarker.path)'"
+
+        [services.sleeper]
+        cmd = "sleep 30"
+        """
+        try toml.write(
+            to: cfgDir.appendingPathComponent("workspace.toml"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try git(["add", ".gitcraft/workspace.toml"], in: repo)
+        try git(["commit", "-m", "Add workspace config"], in: repo)
+
+        let linked = root.appendingPathComponent("linked", isDirectory: true)
+        try git(["worktree", "add", "-b", "linked", linked.path], in: repo)
+
+        let tab = try RepoTab(url: repo)
+        defer {
+            WorkspaceServiceRunner.shared.stopServices(
+                for: linked.path,
+                in: tab,
+                runTeardown: false,
+                synchronous: true
+            )
+            tab.stopWatcher()
+        }
+
+        let cfg = try tab.session.getWorkspaceConfig(worktreePath: linked.path)
+        let hash = try XCTUnwrap(cfg.repoConfigHash)
+        try tab.session.trustWorkspaceConfig(configHash: hash)
+
+        WorkspaceServiceRunner.shared.startServices(for: linked.path, in: tab)
+        XCTAssertTrue(WorkspaceServiceRunner.shared.isRunning(for: linked.path))
+
+        // Make the linked worktree dirty so a safe remove must ask for force confirmation.
+        try "dirty\n".write(
+            to: linked.appendingPathComponent("scratch.txt"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        tab.removeWorktree(path: linked.path, label: "linked", force: false)
+        let promptDeadline = Date().addingTimeInterval(10)
+        while Date() < promptDeadline {
+            if case .forceRemoveWorktree = tab.pendingConfirmation { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        guard case .forceRemoveWorktree = tab.pendingConfirmation else {
+            return XCTFail("expected .forceRemoveWorktree confirmation, got \(String(describing: tab.pendingConfirmation))")
+        }
+        XCTAssertTrue(
+            WorkspaceServiceRunner.shared.isRunning(for: linked.path),
+            "safe remove refused on a dirty worktree must not stop services"
+        )
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: teardownMarker.path),
+            "safe remove refused on a dirty worktree must not run [teardown]"
+        )
+
+        // Confirming force removal stops services, runs [teardown] in the worktree directory, and removes it.
+        tab.executeConfirmed(try XCTUnwrap(tab.pendingConfirmation))
+        let removeDeadline = Date().addingTimeInterval(10)
+        while Date() < removeDeadline, FileManager.default.fileExists(atPath: linked.path) || tab.isBusy {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: linked.path))
+        XCTAssertFalse(WorkspaceServiceRunner.shared.isRunning(for: linked.path))
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: teardownMarker.path),
+            "confirmed force remove must run [teardown] before deleting the worktree directory"
+        )
+    }
 }

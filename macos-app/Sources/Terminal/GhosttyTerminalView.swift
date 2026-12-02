@@ -223,7 +223,7 @@ private struct WorkspaceTerminalSplitToolbar: View {
     }
 }
 
-private struct TerminalPaneActions {
+struct TerminalPaneActions {
     let isSplit: Bool
     let canClosePane: Bool
     let onSplitRight: () -> Void
@@ -330,7 +330,7 @@ private struct TerminalSplitTreeView: View {
                 )
                 .id(session.id)
             } else {
-                TerminalPaneSurface(
+                TerminalPaneSurfaceHost(
                     session: session,
                     actions: actionsForSession(session),
                     onFocusOrInput: { onFocusSession(session) }
@@ -434,7 +434,7 @@ private struct TerminalSplitPaneChrome: View {
             .contentShape(Rectangle())
             .onTapGesture(perform: onFocusOrInput)
 
-            TerminalPaneSurface(
+            TerminalPaneSurfaceHost(
                 session: session,
                 actions: actions,
                 onFocusOrInput: onFocusOrInput
@@ -447,6 +447,39 @@ private struct TerminalSplitPaneChrome: View {
                     .frame(height: 1.5)
             }
         }
+    }
+}
+
+/// Routes a terminal pane to `GhosttyMetalPaneSurface` (`libghostty`) when available on the
+/// session, falling back to the built-in AppKit PTY surface otherwise.
+private struct TerminalPaneSurfaceHost: View {
+    @ObservedObject var session: PTYSession
+    let actions: TerminalPaneActions
+    let onFocusOrInput: () -> Void
+
+    var body: some View {
+        #if canImport(GhosttyKit)
+        if let surfaceView = session.ghosttySurfaceView {
+            GhosttyMetalPaneSurface(
+                session: session,
+                surfaceView: surfaceView,
+                actions: actions,
+                onFocusOrInput: onFocusOrInput
+            )
+        } else {
+            TerminalPaneSurface(
+                session: session,
+                actions: actions,
+                onFocusOrInput: onFocusOrInput
+            )
+        }
+        #else
+        TerminalPaneSurface(
+            session: session,
+            actions: actions,
+            onFocusOrInput: onFocusOrInput
+        )
+        #endif
     }
 }
 

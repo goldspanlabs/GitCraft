@@ -27,6 +27,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - name: Ensure GhosttyKit.xcframework
+        run: |
+          if ! xcrun -sdk macosx metal -v >/dev/null 2>&1; then
+            # Only needed if scripts/ghosttykit-checksums.txt falls back to source build.
+            xcodebuild -downloadComponent MetalToolchain || true
+          fi
+          scripts/ensure_ghosttykit.sh --universal
       - run: make dmg
       - id: dmg
         run: |
