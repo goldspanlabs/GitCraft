@@ -577,6 +577,10 @@ extension RepoTab {
                 + "of this repository is available to switch to."
             return
         }
+        // Stop running services (and run trusted [teardown]) synchronously BEFORE removing the
+        // worktree directory so teardown still has a valid working directory and no service races
+        // with deletion.
+        WorkspaceServiceRunner.shared.stopServices(for: canonical, in: self, runTeardown: true, synchronous: true)
         let prepared = SendableBox<RepoSession?>(nil)
         performMutation({ session in
             if wasActive, let fallback {
@@ -604,6 +608,7 @@ extension RepoTab {
             if let fallback, let next = prepared.value {
                 self.switchCheckout(to: fallback, using: next)
             }
+            WorkspaceTerminalStore.shared.closeDeck(for: canonical)
         }, onFailure: { [weak self] error in
             // A safe remove refused because the worktree has modified, staged, or untracked
             // files: ask for explicit confirmation before force-removing.

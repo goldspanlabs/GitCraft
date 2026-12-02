@@ -57,7 +57,9 @@ struct ReviewCardState: Equatable {
 
     /// The diff table's cards. A card's revision changes with anything that it shows.
     func diffCards(
-        _ entries: [ReviewCardEntry], saving: Set<String> = [],
+        _ entries: [ReviewCardEntry],
+        saving: Set<String> = [],
+        touched: Set<String> = [],
         state: (ReviewCardModel) -> AnyHashable = { _ in AnyHashable(false) }
     ) -> [DiffCard] {
         entries.map { entry in
@@ -65,6 +67,7 @@ struct ReviewCardState: Equatable {
             hasher.combine(entry.card)
             hasher.combine(isOpen(entry.card))
             hasher.combine(saving.contains(entry.card.id))
+            hasher.combine(touched.contains(entry.card.id))
             hasher.combine(state(entry.card))
             return DiffCard(id: entry.card.id, afterRow: entry.afterRow, revision: hasher.finalize())
         }
@@ -79,6 +82,8 @@ struct ReviewCommentCard: View {
     let isSaving: Bool
     /// Nil where a card takes no replies.
     var reply: ReviewCardReply? = nil
+    /// True when Git-native touch detection sees modifications to this file since the comment.
+    var isModifiedSinceComment: Bool = false
     let onToggle: () -> Void
     let onSetStatus: () -> Void
 
@@ -115,6 +120,9 @@ struct ReviewCommentCard: View {
                 pill(Self.title(of: card.severity), colour: Self.colour(of: card.severity))
                 Text(card.place).foregroundStyle(.secondary)
                 if card.isNew { pill("New", colour: .accentColor) }
+                if isModifiedSinceComment && card.resolvedBy == nil {
+                    pill("Modified since comment", colour: .orange)
+                }
                 if let note = card.note { pill(note, colour: .secondary) }
                 if let resolver = card.resolvedBy {
                     pill(resolver == .agent ? "Resolved by reviewer" : "Resolved", colour: .purple)

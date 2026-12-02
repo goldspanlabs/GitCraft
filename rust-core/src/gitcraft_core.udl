@@ -203,6 +203,53 @@ dictionary WorktreeInfo {
   u32 dirty_count;
 };
 
+dictionary WorkspaceServiceConfig {
+  string name;
+  string cmd;
+  u16? base_port;
+  u16? stride;
+  string port_env;
+  string? ready_path;
+  string? open_url;
+};
+
+dictionary WorkspaceConfig {
+  string? default_command;
+  u16 port_stride;
+  string? setup_cmd;
+  string? teardown_cmd;
+  sequence<WorkspaceServiceConfig> services;
+  boolean has_repo_config;
+  boolean has_local_override;
+  string? repo_config_hash;
+  boolean requires_trust;
+  boolean is_trusted;
+};
+
+dictionary AllocatedServicePort {
+  string service_name;
+  string port_env;
+  u16 port;
+  string? ready_path;
+  string? open_url;
+};
+
+dictionary WorkspaceInfo {
+  string path;
+  u32 slot;
+  string name;
+  string? branch;
+  string head_oid_hex;
+  boolean is_main;
+  boolean is_detached;
+  boolean is_locked;
+  string? lock_reason;
+  boolean is_prunable;
+  u32 dirty_count;
+  sequence<AllocatedServicePort> ports;
+  sequence<EnvVar> env;
+};
+
 dictionary TagInfo {
   string name;
   string full_ref;
@@ -545,6 +592,11 @@ dictionary ReviewComment {
 };
 dictionary ReviewCommentPatch { string? title; string? rationale; ReviewSeverity? severity; };
 dictionary NewReviewComment { string path; u32 line_start; u32 line_end; string body; };
+dictionary ReviewTerminalPayload {
+  string paste_text;
+  string? written_file_path;
+  u32 comment_count;
+};
 
 enum ReviewMessageRole { "User", "Agent", "System" };
 enum ReviewMessageKind {
@@ -894,6 +946,26 @@ interface RepoSession {
   [Throws=GitCraftError]
   void prune_worktrees();
 
+  // --- Workspaces (per-worktree slots, config, ports & env) ---
+
+  [Throws=GitCraftError]
+  sequence<WorkspaceInfo> list_workspaces(boolean include_dirty_counts);
+
+  [Throws=GitCraftError]
+  WorkspaceInfo get_workspace(string? worktree_path);
+
+  [Throws=GitCraftError]
+  WorkspaceConfig get_workspace_config(string? worktree_path);
+
+  [Throws=GitCraftError]
+  void trust_workspace_config(string config_hash);
+
+  [Throws=GitCraftError]
+  void revoke_workspace_config_trust();
+
+  [Throws=GitCraftError]
+  sequence<EnvVar> workspace_env(string? worktree_path);
+
   // --- Remotes & sync ---
 
   [Throws=GitCraftError]
@@ -1016,4 +1088,10 @@ interface RepoSession {
   string export_review_markdown([ByRef] string review_id, sequence<string>? comment_ids);
   [Throws=GitCraftError]
   string export_review_prompt([ByRef] string review_id, sequence<string>? comment_ids);
+  [Throws=GitCraftError]
+  ReviewTerminalPayload prepare_review_terminal_payload([ByRef] string review_id, sequence<string>? comment_ids);
+  [Throws=GitCraftError]
+  ReviewComment add_working_tree_comment([ByRef] string review_id, NewReviewComment comment);
+  [Throws=GitCraftError]
+  sequence<string> touched_review_comment_ids([ByRef] string review_id);
 };

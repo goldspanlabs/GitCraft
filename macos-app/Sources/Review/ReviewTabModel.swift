@@ -71,6 +71,8 @@ final class ReviewTabModel: ObservableObject {
     @Published private(set) var posting: Set<String> = []
     /// The review whose prompt was just copied.
     @Published private(set) var copiedID: String?
+    /// Open comment IDs whose target file has been modified since the comment was created.
+    @Published private(set) var touchedCommentIDs: Set<String> = []
     @Published var selectedPath: String?
     /// Whether the bottom pane shows the review. Diffs are only read while it does.
     @Published var isSelected = false
@@ -257,6 +259,7 @@ final class ReviewTabModel: ObservableObject {
             endSince(restoring: false)
             shownID = id
             selectedPath = nil
+            touchedCommentIDs = []
             content = .none
         }
         var all = defaults.dictionary(forKey: Self.shownKey) ?? [:]
@@ -289,6 +292,7 @@ final class ReviewTabModel: ObservableObject {
             guard asked == generation else { return }
             readFrom = from
             if content != .loaded(view) { content = .loaded(view) }
+            await refreshTouchedComments(reviewID: summary.id)
             // Whatever kept it from being made may be over.
             if case .unavailable = since { since = .off }
             if sinceWanted {
@@ -652,5 +656,79 @@ final class ReviewTabModel: ObservableObject {
             failure = error.displayMessage
         }
         await reload()
+    }
+
+    /// Refreshes Git-native "Modified since comment" touch detection for `reviewID`.
+    func refreshTouchedComments(reviewID: String? = nil) async {
+        guard let target = reviewID ?? shownID else {
+            touchedCommentIDs = []
+            return
+        }
+        let session = self.session
+        let ids = (try? await Task.detached {
+            try session.touchedReviewCommentIds(reviewId: target)
+        }.value) ?? []
+        if target == shownID {
+            touchedCommentIDs = Set(ids)
+        }
+    }
+
+    /// Prepares the Zero-MCP Send to Terminal (`⌘↩`) payload (inline for short reviews, or
+    /// `<git-common-dir>/gitcraft/reviews/<id>/open-comments.md` + 1-line instruction for larger ones).
+    func prepareTerminalPayload(commentIDs: [String]? = nil) async -> ReviewTerminalPayload? {
+        guard let id = shownID else { return nil }
+        failure = nil
+        // Ensure any in-flight comment status changes, replies, or decisions are persisted first.
+        for save in Array(saves.values) { _ = await save.result }
+        for post in Array(posts.values) { _ = await post.result }
+        if let finishing { _ = await finishing.result }
+        for decision in Array(decisions.values) { _ = await decision.result }
+        let session = self.session
+        do {
+            return try await Task.detached {
+                try session.prepareReviewTerminalPayload(reviewId: id, commentIds: commentIDs)
+            }.value
+        } catch {
+            failure = error.displayMessage
+            return nil
+        }
+    }
+
+    /// Adds a human inline comment on a working-tree file for `reviewID` (defaults to `shownID`).
+    @discardableResult
+    func addWorkingTreeComment(
+        reviewID: String? = nil,
+        path: String,
+        lineStart: UInt32 = 0,
+        lineEnd: UInt32 = 0,
+        body: String
+    ) async -> Bool {
+        guard let target = reviewID ?? shownID else { return false }
+        let session = self.session
+        let payload = NewReviewComment(path: path, lineStart: lineStart, lineEnd: lineEnd, body: body)
+        do {
+            _ = try await Task.detached {
+                try session.addWorkingTreeComment(reviewId: target, comment: payload)
+            }.value
+            await reload(force: true)
+            if target == shownID {
+                await load()
+            }
+            return true
+        } catch {
+            failure = error.displayMessage
+            return false
+        }
+    }
+
+    /// Lightweight local-review "Mark Ready" toggle (reserves the full Finish Review sheet for
+    /// GitHub PR reviews).
+    @discardableResult
+    func markLocalReady(reviewID: String? = nil) async -> Bool {
+        let saved = await finish(.approve, summary: "Marked ready", reviewID: reviewID)
+        if !saved, let err = finishFailure {
+            failure = err
+        }
+        return saved
     }
 }

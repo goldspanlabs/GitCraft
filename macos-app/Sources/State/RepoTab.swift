@@ -65,6 +65,13 @@ final class RepoTab: ObservableObject, Identifiable {
     @Published private(set) var activeCheckoutPath: String
     /// Every checkout of the repository, primary first.
     @Published private(set) var worktrees: [WorktreeInfo] = []
+    /// User-visible workspaces (worktrees paired with persistent slots, ports, and env vars).
+    @Published private(set) var workspaces: [WorkspaceInfo] = []
+    /// Live runtime UI state (attention rings, subtitles, running services, live ports) keyed by
+    /// canonical worktree path.
+    @Published var workspaceRuntimeByPath: [String: WorkspaceRuntimeState] = [:]
+    /// True when the bottom pane's `Terminal` tab is active.
+    @Published var isTerminalTabSelected = false
     /// Called after the shown checkout changes, so the window can save it for relaunch.
     var onCheckoutChanged: (() -> Void)?
     var name: String { repoPath.folderName }
@@ -728,6 +735,10 @@ final class RepoTab: ObservableObject, Identifiable {
            worktrees[index].dirtyCount != activeDirty {
             worktrees[index].dirtyCount = activeDirty
         }
+        if let index = workspaces.firstIndex(where: { $0.path == activeCheckoutPath }),
+           workspaces[index].dirtyCount != activeDirty {
+            workspaces[index].dirtyCount = activeDirty
+        }
     }
 
     func applyStatus(_ status: RepoStatus) {
@@ -762,6 +773,9 @@ final class RepoTab: ObservableObject, Identifiable {
             if selectedCommit == nil {
                 loadWorkingDiffSelection()
             }
+            if reviewTab.shownID != nil {
+                Task { await reviewTab.refreshTouchedComments() }
+            }
         })
     }
 
@@ -780,16 +794,45 @@ final class RepoTab: ObservableObject, Identifiable {
         let session = self.session
         worktreesRefreshTask = Task {
             // Non-fatal on failure: active checkout status and graph remain usable.
-            let worktreeList = try? await Task.detached {
-                try session.listWorktreesWithSiblingCounts()
+            let loaded = try? await Task.detached { () -> ([WorkspaceInfo], [String: (Bool, Bool)]) in
+                let list = try session.listWorkspaces(includeDirtyCounts: true)
+                var configMeta: [String: (Bool, Bool)] = [:]
+                for ws in list where !ws.isPrunable {
+                    if let cfg = try? session.getWorkspaceConfig(worktreePath: ws.path) {
+                        configMeta[ws.path] = (!cfg.services.isEmpty, cfg.requiresTrust)
+                    }
+                }
+                return (list, configMeta)
             }.value
             // A checkout switch already cleared the task slot for the new session.
             guard self.session === session else { return }
             worktreesRefreshTask = nil
-            if var worktreeList {
-                // The shown checkout isn't counted by the sweep: its status already says.
-                if let index = worktreeList.firstIndex(where: { $0.path == activeCheckoutPath }) {
-                    worktreeList[index].dirtyCount = UInt32(totalChangesCount)
+            if var (workspaceList, configMeta) = loaded {
+                if let index = workspaceList.firstIndex(where: { $0.path == activeCheckoutPath }),
+                   totalChangesCount > 0 || workspaceList[index].dirtyCount == 0
+                {
+                    workspaceList[index].dirtyCount = UInt32(totalChangesCount)
+                }
+                publish(workspaceList, to: \.workspaces)
+                pruneWorkspaceRuntimeState(keeping: Set(workspaceList.map(\.path)))
+                for (path, meta) in configMeta {
+                    updateRuntimeState(for: path) { state in
+                        state.hasConfiguredServices = meta.0
+                        state.requiresConfigTrust = meta.1
+                    }
+                }
+                let worktreeList = workspaceList.map { ws in
+                    WorktreeInfo(
+                        path: ws.path,
+                        branch: ws.branch,
+                        headOidHex: ws.headOidHex,
+                        isMain: ws.isMain,
+                        isDetached: ws.isDetached,
+                        isLocked: ws.isLocked,
+                        lockReason: ws.lockReason,
+                        isPrunable: ws.isPrunable,
+                        dirtyCount: ws.dirtyCount
+                    )
                 }
                 publish(worktreeList, to: \.worktrees)
             }

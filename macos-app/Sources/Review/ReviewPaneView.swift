@@ -240,6 +240,9 @@ struct ReviewPaneView: View {
                     .background(Capsule().fill(Color.primary.opacity(0.1)))
             }
             Spacer()
+            if let view, view.detail.comments.contains(where: { $0.status == .open }) {
+                sendToTerminalButton(view)
+            }
             if let view, !view.detail.comments.isEmpty || ReviewResults.currentDecision(view.detail) != nil {
                 copyButton(view)
                 copyMarkdownButton(view)
@@ -248,9 +251,13 @@ struct ReviewPaneView: View {
                 sinceButton
             }
             if let view, ReviewResults.canFinish(view.detail) {
-                Button("Finish Review…") { openFinishSheet() }
-                    .help("Say how the review went, with a few words")
-                    .accessibilityIdentifier("review-finish")
+                if view.detail.review.branchKind == .local {
+                    localMarkReadyButton(view)
+                } else {
+                    Button("Finish Review…") { openFinishSheet() }
+                        .help("Submit review decision (Approve, Request changes, or Comment)")
+                        .accessibilityIdentifier("review-finish")
+                }
             }
             if let status = runStatus, let key = runKey {
                 ReviewRunButton(
@@ -259,6 +266,10 @@ struct ReviewPaneView: View {
                     onCancel: { runner.cancel(key) })
             }
             Menu {
+                if let view, ReviewResults.canFinish(view.detail), view.detail.review.branchKind == .local {
+                    Button("Finish Review…") { openFinishSheet() }
+                        .accessibilityIdentifier("review-finish")
+                }
                 Button("Standing Instructions…") { openInstructionsSheet() }
                     .disabled(view == nil)
                     .accessibilityIdentifier("review-instructions")
@@ -328,6 +339,41 @@ struct ReviewPaneView: View {
         reviews.clearFinishFailure()
         finishReviewID = reviews.shownID
         showsFinishSheet = true
+    }
+
+    private func sendToTerminalButton(_: ReviewView) -> some View {
+        Button {
+            Task {
+                guard let payload = await reviews.prepareTerminalPayload() else { return }
+                tab.openTerminalTab()
+                let sent = WorkspaceTerminalStore.shared.sendToTerminal(
+                    payload.pasteText,
+                    for: tab.activeCheckoutPath,
+                    in: tab,
+                    pressEnter: false
+                )
+                if !sent {
+                    tab.showError(GitCraftError.Message(msg: "Could not send review comments to the workspace terminal."))
+                }
+            }
+        } label: {
+            Label("Send to Terminal", systemImage: "terminal")
+        }
+        .keyboardShortcut(.return, modifiers: .command)
+        .help("Bracketed-paste open review comments into the workspace terminal (⌘↩)")
+        .accessibilityIdentifier("review-send-to-terminal")
+    }
+
+    private func localMarkReadyButton(_ view: ReviewView) -> some View {
+        let isReady = view.detail.phase == .ready
+        return Button {
+            Task { _ = await reviews.markLocalReady(reviewID: view.detail.review.id) }
+        } label: {
+            Label(isReady ? "Ready" : "Mark Ready", systemImage: isReady ? "checkmark.circle.fill" : "checkmark.circle")
+        }
+        .disabled(reviews.isFinishing || isReady)
+        .help(isReady ? "This local review is marked ready" : "Mark this local review ready")
+        .accessibilityIdentifier("review-mark-ready")
     }
 
     private func copyButton(_ view: ReviewView) -> some View {
@@ -488,7 +534,11 @@ struct ReviewPaneView: View {
                 diffRevision: revision,
                 emptyMessage: ReviewText.emptyDiff(selectedFile),
                 cards: cardState.diffCards(
-                    focus.entries, saving: reviews.changing, state: { reply(to: $0).state })
+                    focus.entries,
+                    saving: reviews.changing,
+                    touched: reviews.touchedCommentIDs,
+                    state: { reply(to: $0).state }
+                )
                     + focus.gaps.map { DiffCard(id: $0.id, afterRow: $0.afterRow, revision: $0.hidden.count) },
                 cardView: { id in
                     if let gap = focus.gaps.first(where: { $0.id == id }) {
@@ -531,6 +581,7 @@ struct ReviewPaneView: View {
         ReviewCommentCard(
             card: card, isOpen: cardState.isOpen(card), isSaving: reviews.changing.contains(card.id),
             reply: reply(to: card),
+            isModifiedSinceComment: reviews.touchedCommentIDs.contains(card.id),
             onToggle: { cardState.toggle(card) },
             onSetStatus: {
                 Task {

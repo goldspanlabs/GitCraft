@@ -68,7 +68,9 @@ private struct ActiveTabRepositoryMenuItems: View {
     }
 
     private var canCommit: Bool {
-        tab.canCommit(autoStage: autoStageOnCommit)
+        !tab.reviewTab.isSelected
+            && !tab.isTerminalTabSelected
+            && tab.canCommit(autoStage: autoStageOnCommit)
     }
 
     private var localBranches: [BranchInfo] {

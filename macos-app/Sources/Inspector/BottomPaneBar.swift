@@ -5,12 +5,16 @@ import SwiftUI
 enum BottomPaneTab: String {
     case commit = "Commit"
     case changes = "Changes"
+    case terminal = "Terminal"
     case review = "Review"
 
-    /// The bar's tabs. None when there is nothing to switch between.
+    /// The bar's tabs. `Terminal` sits right after `Changes` for both Commit and Working Changes.
     static func tabs(singleCommit: Bool, hasReviews: Bool) -> [BottomPaneTab] {
-        if singleCommit { return hasReviews ? [.commit, .changes, .review] : [.commit, .changes] }
-        return hasReviews ? [.changes, .review] : []
+        var result: [BottomPaneTab] = singleCommit ? [.commit, .changes, .terminal] : [.changes, .terminal]
+        if hasReviews {
+            result.append(.review)
+        }
+        return result
     }
 }
 

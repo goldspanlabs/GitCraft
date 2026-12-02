@@ -68,7 +68,9 @@ impl RepoSession {
             if let Some(ref start) = start_point {
                 args.push(start.as_str());
             }
-            git_cli::mutate(&self.path, &args)
+            git_cli::mutate(&self.path, &args)?;
+            self.sync_workspace_slots();
+            Ok(())
         })
     }
 
@@ -81,9 +83,15 @@ impl RepoSession {
     pub fn remove_worktree(&self, path: String, force: bool) -> Result<(), GitCraftError> {
         self.with_mutation_lock(|| {
             let entries = worktree::list_user_entries(&self.path, &self.review_worktrees_root())?;
+            let canonical_target =
+                crate::validation::canonical_or_given(std::path::Path::new(&path));
             let target = entries
                 .iter()
-                .find(|w| w.path == path)
+                .find(|w| {
+                    w.path == path
+                        || crate::validation::canonical_or_given(std::path::Path::new(&w.path))
+                            == canonical_target
+                })
                 .ok_or_else(|| not_a_worktree(&path))?;
             if target.is_main {
                 return Err(GitCraftError::message("cannot remove the primary checkout"));
@@ -100,7 +108,9 @@ impl RepoSession {
             }
             args.push("--");
             args.push(path.as_str());
-            git_cli::mutate(&common_dir, &args)
+            git_cli::mutate(&common_dir, &args)?;
+            self.sync_workspace_slots();
+            Ok(())
         })
     }
 
@@ -128,7 +138,11 @@ impl RepoSession {
 
     /// Forgets worktrees whose folders no longer exist. Existing folders are never touched.
     pub fn prune_worktrees(&self) -> Result<(), GitCraftError> {
-        self.mutate(&["worktree", "prune"])
+        self.with_mutation_lock(|| {
+            git_cli::mutate(&self.path, &["worktree", "prune"])?;
+            self.sync_workspace_slots();
+            Ok(())
+        })
     }
 
     /// Rejects paths git does not list as a user-visible worktree of this repository.
