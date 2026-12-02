@@ -1,26 +1,31 @@
+import Foundation
 import XCTest
 @testable import GitCraft
 
 final class PreferencesTests: XCTestCase {
-    private var savedSort: Any?
+    private var suiteName: String!
+    private var defaults: UserDefaults!
 
-    override func setUp() {
-        super.setUp()
-        savedSort = UserDefaults.standard.object(forKey: CommitSortPreference.storageKey)
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        suiteName = "gitcraft-prefs-\(UUID().uuidString)"
+        defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
     }
 
     override func tearDown() {
-        UserDefaults.standard.set(savedSort, forKey: CommitSortPreference.storageKey)
+        defaults?.removePersistentDomain(forName: suiteName)
+        defaults = nil
+        suiteName = nil
         super.tearDown()
     }
 
     func testCommitsSortTopologicallyUntilAnOrderIsChosen() {
-        UserDefaults.standard.removeObject(forKey: CommitSortPreference.storageKey)
-        XCTAssertEqual(CommitSortPreference.current, .topological)
+        defaults.removeObject(forKey: CommitSortPreference.storageKey)
+        XCTAssertEqual(CommitSortPreference.current(in: defaults), .topological)
     }
 
     func testASavedSortOrderIsKept() {
-        UserDefaults.standard.set("date", forKey: CommitSortPreference.storageKey)
-        XCTAssertEqual(CommitSortPreference.current, .date)
+        defaults.set("date", forKey: CommitSortPreference.storageKey)
+        XCTAssertEqual(CommitSortPreference.current(in: defaults), .date)
     }
 }

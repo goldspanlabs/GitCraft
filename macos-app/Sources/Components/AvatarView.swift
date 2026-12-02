@@ -271,8 +271,8 @@ final class AvatarImageView: NSView {
         initialsLabel.isHidden = true
     }
 
-    func configure(name: String, email: String) {
-        let showAvatars = AvatarPreference.isEnabled()
+    func configure(name: String, email: String, defaults: UserDefaults = .standard) {
+        let showAvatars = AvatarPreference.isEnabled(defaults)
         let key = AvatarLoader.normalizedKey(for: email)
         isHidden = !showAvatars
         guard showAvatars else {

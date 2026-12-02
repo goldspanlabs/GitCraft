@@ -35,32 +35,27 @@ final class AvatarLoaderTests: XCTestCase {
     }
 
     @MainActor
-    func testAvatarImageViewRendersKnownSenderSynchronouslyAndHandlesReuse() {
-        let previous = UserDefaults.standard.object(forKey: showAvatarsStorageKey)
-        UserDefaults.standard.set(true, forKey: showAvatarsStorageKey)
-        defer {
-            if let previous {
-                UserDefaults.standard.set(previous, forKey: showAvatarsStorageKey)
-            } else {
-                UserDefaults.standard.removeObject(forKey: showAvatarsStorageKey)
-            }
-        }
+    func testAvatarImageViewRendersKnownSenderSynchronouslyAndHandlesReuse() throws {
+        let suite = "gitcraft-avatar-reuse-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: showAvatarsStorageKey)
 
         let view = AvatarImageView(frame: NSRect(x: 0, y: 0, width: 18, height: 18))
-        view.configure(name: "GitHub", email: "noreply@github.com")
+        view.configure(name: "GitHub", email: "noreply@github.com", defaults: defaults)
         XCTAssertTrue(view.hasLoadedImage)
 
         // Same author with different casing/whitespace reuses the existing image in place.
-        view.configure(name: "GitHub", email: " NoReply@GitHub.com ")
+        view.configure(name: "GitHub", email: " NoReply@GitHub.com ", defaults: defaults)
         XCTAssertTrue(view.hasLoadedImage)
 
         // Switching to an uncached email falls back to initials immediately.
-        view.configure(name: "Ada Lovelace", email: "uncached-reuse-test@example.com")
+        view.configure(name: "Ada Lovelace", email: "uncached-reuse-test@example.com", defaults: defaults)
         XCTAssertFalse(view.hasLoadedImage)
 
         // Disabling avatars hides even known-sender images.
-        UserDefaults.standard.set(false, forKey: showAvatarsStorageKey)
-        view.configure(name: "GitHub", email: "noreply@github.com")
+        defaults.set(false, forKey: showAvatarsStorageKey)
+        view.configure(name: "GitHub", email: "noreply@github.com", defaults: defaults)
         XCTAssertFalse(view.hasLoadedImage)
 
         view.clear()
@@ -135,23 +130,18 @@ final class AvatarLoaderTests: XCTestCase {
     }
 
     @MainActor
-    func testAvatarImageViewIsHiddenWhileAvatarsAreOff() {
-        let previous = UserDefaults.standard.object(forKey: showAvatarsStorageKey)
-        UserDefaults.standard.set(false, forKey: showAvatarsStorageKey)
-        defer {
-            if let previous {
-                UserDefaults.standard.set(previous, forKey: showAvatarsStorageKey)
-            } else {
-                UserDefaults.standard.removeObject(forKey: showAvatarsStorageKey)
-            }
-        }
+    func testAvatarImageViewIsHiddenWhileAvatarsAreOff() throws {
+        let suite = "gitcraft-avatar-hidden-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(false, forKey: showAvatarsStorageKey)
 
         let view = AvatarImageView(frame: NSRect(x: 0, y: 0, width: 18, height: 18))
         view.isHidden = false
-        view.configure(name: "Ada Lovelace", email: "ada@example.com")
+        view.configure(name: "Ada Lovelace", email: "ada@example.com", defaults: defaults)
         XCTAssertTrue(view.isHidden)
         view.isHidden = false
-        view.configure(name: "GitHub", email: "noreply@github.com")
+        view.configure(name: "GitHub", email: "noreply@github.com", defaults: defaults)
         XCTAssertTrue(view.isHidden)
         XCTAssertFalse(view.hasLoadedImage)
     }
