@@ -37,6 +37,46 @@ struct FixtureRepository {
     /// The untracked file `make(dirtyLinkedWorktree: true)` leaves in the linked checkout.
     var linkedScratchPath: String { (linkedPath as NSString).appendingPathComponent("scratch.txt") }
 
+    private static let templateLock = NSLock()
+    private static var templateURLs: [String: URL] = [:]
+
+    /// Clones a base fixture repository built once per process (copy-on-write on APFS),
+    /// avoiding repeated `git init`/`config`/`add`/`commit` forks across UI tests.
+    private static func cloneTemplate(
+        _ key: String,
+        to destination: URL,
+        build: (URL) throws -> Void
+    ) throws {
+        let source: URL = try templateLock.withLock {
+            if let existing = templateURLs[key], FileManager.default.fileExists(atPath: existing.path) {
+                return existing
+            }
+            let staging = FileManager.default.temporaryDirectory
+                .appendingPathComponent("gitcraft-ui-template-\(key)-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+            try build(staging)
+            templateURLs[key] = staging
+            return staging
+        }
+        try FileManager.default.createDirectory(
+            at: destination.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try FileManager.default.copyItem(at: source, to: destination)
+    }
+
+    private static func initBaseRepo(at main: URL, commit: Bool) throws {
+        try git(["init", "-b", "main"], in: main)
+        try git(["config", "user.name", "GitCraft UI Tests"], in: main)
+        try git(["config", "user.email", "ui-tests@gitcraft.local"], in: main)
+        let readme = main.appendingPathComponent("README.md")
+        try "hello\n".write(to: readme, atomically: true, encoding: .utf8)
+        if commit {
+            try git(["add", "README.md"], in: main)
+            try git(["commit", "-m", "initial"], in: main)
+        }
+    }
+
     static func make(
         stagedChange: Bool = false,
         linkedWorktree: Bool = false,
@@ -59,40 +99,57 @@ struct FixtureRepository {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("gitcraft-ui-\(UUID().uuidString)", isDirectory: true)
         let main = root.appendingPathComponent("repo", isDirectory: true)
-        try FileManager.default.createDirectory(at: main, withIntermediateDirectories: true)
-
-        try git(["init", "-b", "main"], in: main)
-        try git(["config", "user.name", "GitCraft UI Tests"], in: main)
-        try git(["config", "user.email", "ui-tests@gitcraft.local"], in: main)
         let readme = main.appendingPathComponent("README.md")
-        try "hello\n".write(to: readme, atomically: true, encoding: .utf8)
+
         if noCommits {
             // A brand-new repository: an unborn `main` and one untracked file to commit first.
+            try cloneTemplate("no-commits", to: main) { try initBaseRepo(at: $0, commit: false) }
             return FixtureRepository(root: root, mainPath: main.path)
         }
-        try git(["add", "README.md"], in: main)
-        try git(["commit", "-m", "initial"], in: main)
 
-        if twoBranches {
+        if twoBranches && !featureAhead {
             // `feature` and `main` each get one commit on top of "initial", touching different
             // files, so merging or rebasing either way is conflict-free.
-            try git(["switch", "-c", featureBranch], in: main)
-            try "feature\n".write(to: main.appendingPathComponent("feature.txt"), atomically: true, encoding: .utf8)
-            try git(["add", "feature.txt"], in: main)
-            try git(["commit", "-m", "feature work"], in: main)
-            try git(["switch", "main"], in: main)
-            try "main\n".write(to: main.appendingPathComponent("main.txt"), atomically: true, encoding: .utf8)
-            try git(["add", "main.txt"], in: main)
-            try git(["commit", "-m", "main work"], in: main)
-        }
-
-        if featureAhead {
+            try cloneTemplate("two-branches", to: main) { url in
+                try initBaseRepo(at: url, commit: true)
+                try git(["switch", "-c", featureBranch], in: url)
+                try "feature\n".write(to: url.appendingPathComponent("feature.txt"), atomically: true, encoding: .utf8)
+                try git(["add", "feature.txt"], in: url)
+                try git(["commit", "-m", "feature work"], in: url)
+                try git(["switch", "main"], in: url)
+                try "main\n".write(to: url.appendingPathComponent("main.txt"), atomically: true, encoding: .utf8)
+                try git(["add", "main.txt"], in: url)
+                try git(["commit", "-m", "main work"], in: url)
+            }
+        } else if featureAhead && !twoBranches {
             // `feature` is one commit ahead of `main`, so merging it can fast-forward.
-            try git(["switch", "-c", featureBranch], in: main)
-            try "feature\n".write(to: main.appendingPathComponent("feature.txt"), atomically: true, encoding: .utf8)
-            try git(["add", "feature.txt"], in: main)
-            try git(["commit", "-m", "feature work"], in: main)
-            try git(["switch", "main"], in: main)
+            try cloneTemplate("feature-ahead", to: main) { url in
+                try initBaseRepo(at: url, commit: true)
+                try git(["switch", "-c", featureBranch], in: url)
+                try "feature\n".write(to: url.appendingPathComponent("feature.txt"), atomically: true, encoding: .utf8)
+                try git(["add", "feature.txt"], in: url)
+                try git(["commit", "-m", "feature work"], in: url)
+                try git(["switch", "main"], in: url)
+            }
+        } else {
+            try cloneTemplate("committed", to: main) { try initBaseRepo(at: $0, commit: true) }
+            if twoBranches {
+                try git(["switch", "-c", featureBranch], in: main)
+                try "feature\n".write(to: main.appendingPathComponent("feature.txt"), atomically: true, encoding: .utf8)
+                try git(["add", "feature.txt"], in: main)
+                try git(["commit", "-m", "feature work"], in: main)
+                try git(["switch", "main"], in: main)
+                try "main\n".write(to: main.appendingPathComponent("main.txt"), atomically: true, encoding: .utf8)
+                try git(["add", "main.txt"], in: main)
+                try git(["commit", "-m", "main work"], in: main)
+            }
+            if featureAhead {
+                try git(["switch", "-c", featureBranch], in: main)
+                try "feature\n".write(to: main.appendingPathComponent("feature.txt"), atomically: true, encoding: .utf8)
+                try git(["add", "feature.txt"], in: main)
+                try git(["commit", "-m", "feature work"], in: main)
+                try git(["switch", "main"], in: main)
+            }
         }
 
         for name in extraCommits {

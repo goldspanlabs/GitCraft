@@ -172,17 +172,6 @@ jobs:
         run: brew install xcodegen
       - name: Build GitCraft.app
         run: make
-      # Exercise filesystem-specific safeguards on the actual macOS checkout volume.
-      # Reuse the release Rust artifacts produced by make.
-      - name: Run undo safety tests on macOS
-        if: needs.changes.outputs.swift_tests == 'true'
-        run: cargo test --locked --release --manifest-path rust-core/Cargo.toml --test undo_safety -- --nocapture
-      # The review store depends on file locks and renames, which behave differently on macOS
-      # than on the Linux job, and one test runs several processes against one store. These
-      # are unit tests inside the library, so they need their own filter.
-      - name: Run review store tests on macOS
-        if: needs.changes.outputs.swift_tests == 'true'
-        run: "cargo test --locked --release --manifest-path rust-core/Cargo.toml --lib -- review::"
       - name: Generate the UI test project
         run: xcodegen generate --spec project.yml --project .
         working-directory: macos-app/UITests
@@ -202,8 +191,8 @@ jobs:
           path: build/ui-test-bundle.tar.gz
           retention-days: 1
 
-  # Run Swift tests in two balanced shards alongside build-app so they don't block UI tests.
-  # --filter and --skip share the same regex, guaranteeing a complete partition of all tests.
+  # Run Swift tests and macOS-specific Rust tests on a single runner alongside build-app and
+  # the 4 UI test shards (1 + 4 = 5 macOS runners max on PRs, with zero duplicate builds).
   swift-tests:
     needs: changes
     if: needs.changes.outputs.swift_tests == 'true'
@@ -212,14 +201,6 @@ jobs:
     env:
       CARGO_PROFILE_RELEASE_LTO: "false"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - shard: review
-            args: "--filter '^GitCraftTests[.]Review'"
-          - shard: core
-            args: "--skip '^GitCraftTests[.]Review'"
     steps:
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -234,12 +215,20 @@ jobs:
         uses: actions/cache@v4
         with:
           path: macos-app/.build
-          key: ${{ runner.os }}-swift-tests-${{ matrix.shard }}-${{ hashFiles('macos-app/Package.swift', 'macos-app/Sources/**', 'macos-app/Tests/**') }}
+          key: ${{ runner.os }}-swift-tests-${{ hashFiles('macos-app/Package.swift', 'macos-app/Sources/**', 'macos-app/Tests/**') }}
           restore-keys: |
-            ${{ runner.os }}-swift-tests-${{ matrix.shard }}-
             ${{ runner.os }}-swift-tests-
-      - name: Run Swift tests (${{ matrix.shard }})
-        run: make test-swift SWIFT_TEST_ARGS="${{ matrix.args }}"
+      - name: Run Swift tests
+        run: make test-swift
+      # Exercise filesystem-specific safeguards on the actual macOS checkout volume.
+      # Reuse the release Rust artifacts produced by make test-swift.
+      - name: Run undo safety tests on macOS
+        run: cargo test --locked --release --manifest-path rust-core/Cargo.toml --test undo_safety -- --nocapture
+      # The review store depends on file locks and renames, which behave differently on macOS
+      # than on the Linux job, and one test runs several processes against one store. These
+      # are unit tests inside the library, so they need their own filter.
+      - name: Run review store tests on macOS
+        run: "cargo test --locked --release --manifest-path rust-core/Cargo.toml --lib -- review::"
 
   # The Swift tests on the oldest macOS the app supports. Left out of pull requests to stay
   # within the limit on macOS jobs running at once: next to build-app this makes two, and it

@@ -67,14 +67,50 @@ def test_counts():
     return counts
 
 
+# Measured CI durations (seconds) per UI test class, used to balance shards evenly.
+# Classes not listed here fall back to test_count * 12s.
+CLASS_WEIGHTS = {
+    "DragDropUITests": 229,
+    "ShortcutUITests": 197,
+    "WorktreeUITests": 185,
+    "RemoteUITests": 111,
+    "ConfirmationUITests": 101,
+    "AgentSettingsUITests": 79,
+    "AgentCommitMessageUITests": 72,
+    "RepositoryStateUITests": 72,
+    "RepositoryMenuUITests": 67,
+    "MergeRebaseUITests": 66,
+    "StashUITests": 66,
+    "MergeTypeUITests": 54,
+    "ConflictUITests": 49,
+    "BranchUITests": 49,
+    "DiscardAllUITests": 44,
+    "StagingUITests": 41,
+    "BranchDeleteUITests": 39,
+    "SquashUITests": 35,
+    "CommitGatingUITests": 29,
+    "IgnoreAndWatchUITests": 29,
+    "FileListKeyboardUITests": 20,
+    "RepositoryUITests": 14,
+    "FileMenuUITests": 12,
+    "GitAvailabilityUITests": 9,
+}
+
+
 def balance(classes, counts, shard_count):
-    """Greedy balance of classes over shards by test count."""
+    """Greedy balance of classes over shards by measured duration (falling back to test count)."""
+    def weight(name):
+        base = name.split("/")[0]
+        if "/" in name:
+            return max(1, round(CLASS_WEIGHTS.get(base, counts.get(base, 1) * 12) / max(counts.get(base, 1), 1)))
+        return CLASS_WEIGHTS.get(base, counts.get(base, 1) * 12)
+
     buckets = [[] for _ in range(shard_count)]
     loads = [0] * shard_count
-    for name in sorted(classes, key=lambda n: (-counts.get(n, 1), n)):
+    for name in sorted(classes, key=lambda n: (-weight(n), n)):
         target = min(range(shard_count), key=lambda i: (loads[i], i))
         buckets[target].append(name)
-        loads[target] += counts.get(name, 1)
+        loads[target] += weight(name)
     return [
         {"shard": i, "classes": " ".join(sorted(b))} for i, b in enumerate(buckets) if b
     ]
