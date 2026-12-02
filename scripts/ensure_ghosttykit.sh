@@ -11,6 +11,7 @@ set -euo pipefail
 #   scripts/ensure_ghosttykit.sh [--build] [--universal]
 
 FORCE_BUILD=0
+REQUESTED_TARGET="native"
 BUILD_ARGS=()
 
 while [[ $# -gt 0 ]]; do
@@ -19,7 +20,13 @@ while [[ $# -gt 0 ]]; do
       FORCE_BUILD=1
       shift
       ;;
-    --universal|--native)
+    --universal)
+      REQUESTED_TARGET="universal"
+      BUILD_ARGS+=("$1")
+      shift
+      ;;
+    --native)
+      REQUESTED_TARGET="native"
       BUILD_ARGS+=("$1")
       shift
       ;;
@@ -49,9 +56,10 @@ if [[ -z "${GHOSTTY_VERSION}" ]]; then
   exit 1
 fi
 
-if [[ "${FORCE_BUILD}" -eq 0 && -d "${OUT_DIR}" && -d "${RESOURCES_OUT_DIR}" ]]; then
-  if [[ -f "${RESOURCES_OUT_DIR}/.ghosttykit_stamp" ]] && grep -q "^${GHOSTTY_VERSION}-" "${RESOURCES_OUT_DIR}/.ghosttykit_stamp"; then
-    echo "==> Reusing existing GhosttyKit.xcframework (${GHOSTTY_VERSION})"
+if [[ "${FORCE_BUILD}" -eq 0 && -d "${OUT_DIR}" && -d "${RESOURCES_OUT_DIR}" && -f "${RESOURCES_OUT_DIR}/.ghosttykit_stamp" ]]; then
+  STAMP="$(cat "${RESOURCES_OUT_DIR}/.ghosttykit_stamp")"
+  if [[ "${STAMP}" == "${GHOSTTY_VERSION}-${REQUESTED_TARGET}" || "${STAMP}" == "${GHOSTTY_VERSION}-universal" || "${STAMP}" == "${GHOSTTY_VERSION}-prebuilt" ]]; then
+    echo "==> Reusing existing GhosttyKit.xcframework (${STAMP})"
     exit 0
   fi
 fi

@@ -19,6 +19,7 @@ final class GhosttyAppRuntime {
     private var configPath: String?
     private var configDirectory: URL?
     private var tickScheduled = false
+    private var pendingTeardowns: [ObjectIdentifier: (surface: ghostty_surface_t, view: GhosttyMetalSurfaceView, group: DispatchGroup)] = [:]
     private var currentColorScheme: ghostty_color_scheme_e = {
         let match = NSApp?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])
         return match == .aqua ? GHOSTTY_COLOR_SCHEME_LIGHT : GHOSTTY_COLOR_SCHEME_DARK
@@ -168,8 +169,33 @@ final class GhosttyAppRuntime {
         }
     }
 
+    func registerPendingTeardown(
+        _ surface: ghostty_surface_t,
+        view: GhosttyMetalSurfaceView,
+        group: DispatchGroup
+    ) -> ObjectIdentifier {
+        let key = ObjectIdentifier(view)
+        pendingTeardowns[key] = (surface, view, group)
+        return key
+    }
+
+    func finishPendingTeardown(_ key: ObjectIdentifier) {
+        guard let entry = pendingTeardowns.removeValue(forKey: key) else { return }
+        ghostty_surface_free(entry.surface)
+        withExtendedLifetime(entry.view) {}
+    }
+
     func shutdown() {
         NotificationCenter.default.removeObserver(self)
+        // Drain any asynchronous surface teardowns (bounded wait) before freeing `ghostty_app_t`
+        // so `ghostty_surface_free` never runs after `ghostty_app_free`.
+        let pending = pendingTeardowns
+        pendingTeardowns.removeAll()
+        for (_, entry) in pending {
+            _ = entry.group.wait(timeout: .now() + .milliseconds(350))
+            ghostty_surface_free(entry.surface)
+            withExtendedLifetime(entry.view) {}
+        }
         if let app {
             ghostty_app_free(app)
             self.app = nil
@@ -648,7 +674,7 @@ final class GhosttyAppRuntime {
         let previewString = String(decoding: bytes, as: UTF8.self)
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
-                guard let surface = view.surface else { return }
+                guard !view.isClosing, view.surface != nil else { return }
                 let alert = NSAlert()
                 alert.alertStyle = .warning
                 alert.messageText = "Unsafe Paste"
@@ -656,8 +682,11 @@ final class GhosttyAppRuntime {
                 alert.addButton(withTitle: "Paste Anyway")
                 alert.addButton(withTitle: "Cancel")
                 let response = alert.runModal()
+                // `runModal()` pumps the run loop; revalidate that the surface wasn't closed/freed
+                // while the dialog was open before touching `state` or `surface`.
+                guard !view.isClosing, let currentSurface = view.surface else { return }
                 guard response == .alertFirstButtonReturn else {
-                    ghostty_surface_deny_clipboard_request(surface, sendableState.rawValue)
+                    ghostty_surface_deny_clipboard_request(currentSurface, sendableState.rawValue)
                     return
                 }
                 "text/plain".withCString { mimePtr in
@@ -679,7 +708,7 @@ final class GhosttyAppRuntime {
                                 confirmed: true,
                                 remember: false
                             )
-                            ghostty_surface_complete_clipboard_request(surface, &complete, sendableState.rawValue)
+                            ghostty_surface_complete_clipboard_request(currentSurface, &complete, sendableState.rawValue)
                         }
                     }
                 }
@@ -739,6 +768,9 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
     }
     var isProgrammaticPaste = false
     var programmaticPasteRejected = false
+    private let createdAt = Date()
+    private var pendingStartupPastes: [(text: String, pressEnter: Bool)] = []
+    private var startupFlushTask: Task<Void, Never>?
 
     override var acceptsFirstResponder: Bool { true }
 
@@ -784,6 +816,14 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
         workspaceEnv: [EnvVar],
         initialCommand: String?
     ) {
+        // Fail closed if the workspace directory vanished or is inaccessible so Ghostty
+        // never falls back to launching a command in the app's inherited directory.
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: worktreePath, isDirectory: &isDir),
+              isDir.boolValue,
+              access(worktreePath, R_OK | X_OK) == 0
+        else { return }
+
         GhosttyAppRuntime.shared.ensureInitialized()
         guard let app = GhosttyAppRuntime.shared.app else { return }
 
@@ -914,6 +954,9 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
         paneActions = nil
         onFocusOrInput = nil
         session = nil
+        startupFlushTask?.cancel()
+        startupFlushTask = nil
+        pendingStartupPastes.removeAll()
         removeFromSuperview()
         self.surface = nil
         cachedShellPID = -1
@@ -929,18 +972,18 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
                 ghostty_surface_free(ptr)
             }
         } else {
-            // Keep `self` alive until `ghostty_surface_free` completes on the main queue so
-            // `userdata` (`Unmanaged.passUnretained(self)`) never dangles while Ghostty tears down.
-            let retainedView = self
+            // Register with GhosttyAppRuntime so `shutdown()` drains this teardown before freeing
+            // `ghostty_app_t`, and retain `self` until `ghostty_surface_free` completes.
+            let bgGroup = DispatchGroup()
+            bgGroup.enter()
+            let key = GhosttyAppRuntime.shared.registerPendingTeardown(surface, view: self, group: bgGroup)
             DispatchQueue.global(qos: .utility).async {
                 if rootPID > 0 {
                     PTYSession.terminateShellAndJobs(shellPID: rootPID, jobPGIDs: jobPGIDs, timeoutMs: timeoutMs)
                 }
+                bgGroup.leave()
                 DispatchQueue.main.async {
-                    if let ptr = sendableSurface.rawValue {
-                        ghostty_surface_free(ptr)
-                    }
-                    withExtendedLifetime(retainedView) {}
+                    GhosttyAppRuntime.shared.finishPendingTeardown(key)
                 }
             }
         }
@@ -957,7 +1000,26 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
 
     @discardableResult
     func pasteText(_ text: String, pressEnter: Bool = false) -> Bool {
-        guard let surface, !ghostty_surface_process_exited(surface) else { return false }
+        guard !isClosing, let surface, !ghostty_surface_process_exited(surface) else { return false }
+        if attemptProgrammaticPaste(text, pressEnter: pressEnter, on: surface) {
+            return true
+        }
+        // If the shell is still starting up (within 1.5s of surface creation), queue multiline
+        // pastes so they land as soon as the shell negotiates CSI ?2004h, matching PTYSession.
+        let isMultiline = text.contains("\n") || text.contains("\r")
+        if isMultiline, !pressEnter, Date().timeIntervalSince(createdAt) < 1.5 {
+            pendingStartupPastes.append((text: text, pressEnter: pressEnter))
+            scheduleStartupPasteFlush()
+            return true
+        }
+        return false
+    }
+
+    private func attemptProgrammaticPaste(
+        _ text: String,
+        pressEnter: Bool,
+        on surface: ghostty_surface_t
+    ) -> Bool {
         isProgrammaticPaste = true
         programmaticPasteRejected = false
         defer { isProgrammaticPaste = false }
@@ -974,6 +1036,29 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
             }
         }
         return true
+    }
+
+    private func scheduleStartupPasteFlush() {
+        guard startupFlushTask == nil else { return }
+        startupFlushTask = Task { @MainActor [weak self] in
+            for _ in 0..<8 {
+                try? await Task.sleep(for: .milliseconds(200))
+                guard let self, !Task.isCancelled, !self.isClosing,
+                      let surface = self.surface,
+                      !ghostty_surface_process_exited(surface)
+                else { break }
+                while let next = self.pendingStartupPastes.first {
+                    if self.attemptProgrammaticPaste(next.text, pressEnter: next.pressEnter, on: surface) {
+                        self.pendingStartupPastes.removeFirst()
+                    } else {
+                        break
+                    }
+                }
+                if self.pendingStartupPastes.isEmpty { break }
+            }
+            self?.pendingStartupPastes.removeAll()
+            self?.startupFlushTask = nil
+        }
     }
 
     func sendText(_ text: String) {

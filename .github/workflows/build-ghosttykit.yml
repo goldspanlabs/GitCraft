@@ -52,8 +52,10 @@ jobs:
           notes="Prebuilt universal (arm64 + x86_64) GhosttyKit.xcframework built from upstream Ghostty ${ver}.\n\nChecksum (\`scripts/ghosttykit-checksums.txt\`):\n\`\`\`\n${ver} ${sha}\n\`\`\`"
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" build/GhosttyKit.xcframework.tar.gz --clobber
+            gh release edit "$tag" --latest=false
           else
             gh release create "$tag" build/GhosttyKit.xcframework.tar.gz \
               --title "GhosttyKit ${ver}" \
-              --notes "$(printf '%b' "$notes")"
+              --notes "$(printf '%b' "$notes")" \
+              --latest=false
           fi
