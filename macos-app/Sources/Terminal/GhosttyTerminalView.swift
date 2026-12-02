@@ -441,9 +441,28 @@ private struct TerminalSplitPaneChrome: View {
 /// Interactive AppKit terminal surface supporting `Shift+Enter` (`ESC[13;2u`), bracketed paste,
 /// Ctrl+key combinations, right-click pane management, and live PTY resize.
 private struct TerminalPaneSurface: NSViewRepresentable {
+    private static let terminalFont = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
+    private static let containerInset = NSSize(width: 8, height: 8)
+    private static let cellWidth: CGFloat = {
+        let sample = ("MMMMMMMMMM" as NSString).size(withAttributes: [.font: terminalFont]).width / 10.0
+        return max(6.0, sample)
+    }()
+    private static let cellHeight: CGFloat = {
+        let lm = NSLayoutManager()
+        return max(12.0, lm.defaultLineHeight(for: terminalFont))
+    }()
+
     @ObservedObject var session: PTYSession
     let actions: TerminalPaneActions
     let onFocusOrInput: () -> Void
+
+    private static func gridDimensions(for contentSize: NSSize) -> (cols: UInt16, rows: UInt16) {
+        let usableWidth = max(0, contentSize.width - containerInset.width * 2 - 2)
+        let usableHeight = max(0, contentSize.height - containerInset.height * 2)
+        let cols = clampedDimension(floor(usableWidth / cellWidth), min: 20, max: 500)
+        let rows = clampedDimension(floor(usableHeight / cellHeight), min: 5, max: 200)
+        return (cols, rows)
+    }
 
     func makeNSView(context: Context) -> NSScrollView {
         let scrollView = ResizingTerminalScrollView()
@@ -453,9 +472,8 @@ private struct TerminalPaneSurface: NSViewRepresentable {
         scrollView.backgroundColor = NSColor(calibratedWhite: 0.09, alpha: 1.0)
         scrollView.onResize = { [weak session] size in
             guard let session else { return }
-            let cols = Self.clampedDimension(size.width / 7.8, min: 20, max: 500)
-            let rows = Self.clampedDimension(size.height / 16.0, min: 5, max: 200)
-            session.resize(cols: cols, rows: rows)
+            let dims = Self.gridDimensions(for: size)
+            session.resize(cols: dims.cols, rows: dims.rows)
         }
 
         let textView = InteractiveTerminalTextView()
@@ -467,12 +485,19 @@ private struct TerminalPaneSurface: NSViewRepresentable {
         textView.drawsBackground = true
         textView.backgroundColor = NSColor(calibratedWhite: 0.09, alpha: 1.0)
         textView.textColor = NSColor(calibratedWhite: 0.92, alpha: 1.0)
-        textView.font = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
-        textView.textContainerInset = NSSize(width: 8, height: 8)
+        textView.font = Self.terminalFont
+        textView.textContainerInset = Self.containerInset
         textView.autoresizingMask = [.width]
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
-        textView.textContainer?.widthTracksTextView = true
+        // TerminalScreenBuffer already wraps lines to exact PTY columns; disabling NSTextView
+        // soft-wrapping prevents phantom line wraps when wide Unicode glyphs exceed cellWidth.
+        textView.textContainer?.lineFragmentPadding = 0
+        textView.textContainer?.widthTracksTextView = false
+        textView.textContainer?.containerSize = NSSize(
+            width: CGFloat.greatestFiniteMagnitude,
+            height: CGFloat.greatestFiniteMagnitude
+        )
 
         scrollView.documentView = textView
         return scrollView
@@ -482,9 +507,8 @@ private struct TerminalPaneSurface: NSViewRepresentable {
         if let resizing = scrollView as? ResizingTerminalScrollView {
             resizing.onResize = { [weak session] size in
                 guard let session else { return }
-                let cols = Self.clampedDimension(size.width / 7.8, min: 20, max: 500)
-                let rows = Self.clampedDimension(size.height / 16.0, min: 5, max: 200)
-                session.resize(cols: cols, rows: rows)
+                let dims = Self.gridDimensions(for: size)
+                session.resize(cols: dims.cols, rows: dims.rows)
             }
         }
         guard let textView = scrollView.documentView as? InteractiveTerminalTextView else { return }
@@ -495,10 +519,8 @@ private struct TerminalPaneSurface: NSViewRepresentable {
             textView.string = session.outputBuffer
             textView.scrollToEndOfDocument(nil)
         }
-        let bounds = scrollView.contentView.bounds
-        let cols = Self.clampedDimension(bounds.width / 7.8, min: 20, max: 500)
-        let rows = Self.clampedDimension(bounds.height / 16.0, min: 5, max: 200)
-        session.resize(cols: cols, rows: rows)
+        let dims = Self.gridDimensions(for: scrollView.contentView.bounds.size)
+        session.resize(cols: dims.cols, rows: dims.rows)
     }
 
     private static func clampedDimension(_ value: CGFloat, min minVal: UInt16, max maxVal: UInt16) -> UInt16 {

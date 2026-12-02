@@ -237,4 +237,23 @@ final class WorkspaceTerminalTests: XCTestCase {
         XCTAssertEqual(termTab.primary.id, p2.id)
         XCTAssertEqual(termTab.focusedSession.id, p2.id)
     }
+
+    func testTerminalScreenBufferHandlesDeferredWrapScrollRegionsREPAndCharsets() {
+        var screen = TerminalScreenBuffer(cols: 10, rows: 5)
+
+        // Writing exactly `cols` characters followed by CRLF must advance only 1 line (VT100 xenl).
+        _ = screen.feed("----------\r\n> prompt")
+        XCTAssertEqual(screen.render(), "----------\n> prompt")
+
+        // REP (`CSI 4 b`) repeats the preceding character, and `ESC ( B` must not leak `B`.
+        screen.clear()
+        _ = screen.feed("\u{1B}(B=\u{1B}[4b")
+        XCTAssertEqual(screen.render(), "=====")
+
+        // Scroll region (`CSI 2;4 r`) keeps row 1 and row 5 fixed while rows 2..4 scroll.
+        screen.clear()
+        _ = screen.feed("HEADER\r\nL1\r\nL2\r\nL3\r\nFOOTER")
+        _ = screen.feed("\u{1B}[2;4r\u{1B}[4;1H\r\nL4")
+        XCTAssertEqual(screen.render(), "HEADER\nL2\nL3\nL4\nFOOTER")
+    }
 }
