@@ -741,6 +741,48 @@ fn listing_worktrees_does_not_run_git_in_a_review_copy() {
     );
 }
 
+#[test]
+fn listing_worktrees_skips_a_review_folder_replaced_with_a_symlink() {
+    let f = fixture();
+    let tree = f.create();
+    let review_path = tree.path().canonicalize().unwrap();
+
+    // Another repository outside the exclusion root whose `core.fsmonitor` would touch a
+    // marker file if `git status` were ever run in it.
+    let outside = tempfile::tempdir().unwrap();
+    let other_repo = outside.path().join("other");
+    let marker = outside.path().join("fsmonitor-ran");
+    fs::create_dir(&other_repo).unwrap();
+    git(&other_repo, &["init", "-q"]);
+    git(
+        &other_repo,
+        &[
+            "config",
+            "core.fsmonitor",
+            &format!("touch '{}' && true", marker.display()),
+        ],
+    );
+
+    // Replace the registered review folder with a symlink to `other_repo`.
+    fs::remove_dir_all(&review_path).unwrap();
+    std::os::unix::fs::symlink(&other_repo, &review_path).unwrap();
+
+    for listed in [
+        f.session.list_worktrees().unwrap(),
+        f.session.list_worktrees_with_sibling_counts().unwrap(),
+        f.session.list_worktree_entries().unwrap(),
+    ] {
+        assert!(
+            !listed.iter().any(|w| Path::new(&w.path) == review_path),
+            "symlinked review copy must stay excluded from worktree listings"
+        );
+    }
+    assert!(
+        !marker.exists(),
+        "git status must never run through a symlinked review folder"
+    );
+}
+
 // Git's names are bytes. Two that are not valid text must not be read as the same name.
 
 fn raw(bytes: &[u8]) -> &std::ffi::OsStr {

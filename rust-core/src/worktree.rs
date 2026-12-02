@@ -103,9 +103,15 @@ pub(crate) fn list_entries(repo: &Path) -> Result<Vec<WorktreeInfo>, GitCraftErr
     Ok(parse_porcelain(&output))
 }
 
-fn is_under_root(checkout_path: &str, root: &Path) -> bool {
-    let checkout = canonical_or_given(Path::new(checkout_path));
-    checkout.starts_with(root)
+/// True when `checkout_path` is inside the exclusion root either lexically or after
+/// resolving symlinks. Checking lexical containment first ensures that replacing a
+/// registered review folder with a symlink to another repository cannot escape exclusion
+/// and reach an unverified `git status` call.
+fn is_under_root(checkout_path: &str, raw_root: &Path, canonical_root: &Path) -> bool {
+    let checkout = Path::new(checkout_path);
+    checkout.starts_with(raw_root)
+        || checkout.starts_with(canonical_root)
+        || canonical_or_given(checkout).starts_with(canonical_root)
 }
 
 /// Lists user-visible worktree entries without querying `git status` per checkout,
@@ -114,10 +120,10 @@ pub(crate) fn list_user_entries(
     repo: &Path,
     exclude_root: &Path,
 ) -> Result<Vec<WorktreeInfo>, GitCraftError> {
-    let root = canonical_or_given(exclude_root);
+    let canonical_root = canonical_or_given(exclude_root);
     Ok(list_entries(repo)?
         .into_iter()
-        .filter(|worktree| !is_under_root(&worktree.path, &root))
+        .filter(|worktree| !is_under_root(&worktree.path, exclude_root, &canonical_root))
         .collect())
 }
 
