@@ -378,15 +378,39 @@ final class PTYSession: ObservableObject, Identifiable {
 
     nonisolated private static func collectJobProcessGroups(forShellPID pid: pid_t) -> [pid_t] {
         guard pid > 0 else { return [] }
-        let descendants = WorkspacePortDetector.descendantPIDs(of: [pid])
         var pgids: Set<pid_t> = [pid]
         let ownPGID = getpgrp()
-        for p in descendants {
+
+        // 1. Descendants by parent-PID ancestry (catches processes that called setsid() while
+        //    still children of the shell).
+        for p in WorkspacePortDetector.descendantPIDs(of: [pid]) {
             let pg = getpgid(p)
             if pg > 0 && pg != ownPGID {
                 pgids.insert(pg)
             }
         }
+
+        // 2. All live processes still belonging to the PTY's POSIX session (`sid == pid`).
+        //    Because `forkpty()` calls `setsid()`, reparented/disowned jobs (`disown; exit`)
+        //    keep `sid == pid` even after being reparented to PID 1.
+        let byteCount = proc_listallpids(nil, 0)
+        if byteCount > 0 {
+            let capacity = Int(byteCount) + 64
+            var allPIDs = [pid_t](repeating: 0, count: capacity)
+            let actualBytes = proc_listallpids(&allPIDs, Int32(capacity * MemoryLayout<pid_t>.stride))
+            if actualBytes > 0 {
+                let count = Int(actualBytes) / MemoryLayout<pid_t>.stride
+                for i in 0..<min(count, allPIDs.count) {
+                    let p = allPIDs[i]
+                    guard p > 0, getsid(p) == pid else { continue }
+                    let pg = getpgid(p)
+                    if pg > 0 && pg != ownPGID {
+                        pgids.insert(pg)
+                    }
+                }
+            }
+        }
+
         return Array(pgids)
     }
 
