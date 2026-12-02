@@ -327,6 +327,10 @@ final class WorkspaceState: ObservableObject {
         (NSApp.keyWindow?.windowController as? RepoWindowController)?.focusSearchField()
     }
 
+    func toggleBranchSwitcher() {
+        (NSApp.keyWindow?.windowController as? RepoWindowController)?.toggleBranchSwitcher()
+    }
+
     func closeActiveTab() {
         NSApp.sendAction(#selector(NSWindow.performClose(_:)), to: nil, from: nil)
     }

@@ -37,6 +37,8 @@ struct RepositoryMenuItems: View {
                 Button("Apply Latest Stash") {}
                     .keyboardShortcut("s", modifiers: [.command, .shift, .option])
                 Button("Pop Latest Stash") {}
+                Button("Switch Branch…") {}
+                    .keyboardShortcut("b", modifiers: [.command, .shift])
                 Menu("Checkout Branch") {
                     Text("No Open Repository")
                 }
@@ -122,6 +124,8 @@ private struct ActiveTabRepositoryMenuItems: View {
             .disabled(!tab.canUseLatestStash)
         Button("Pop Latest Stash") { tab.popLatestStash() }
             .disabled(!tab.canUseLatestStash)
+        Button("Switch Branch…") { WorkspaceState.shared.toggleBranchSwitcher() }
+            .keyboardShortcut("b", modifiers: [.command, .shift])
         Menu("Checkout Branch") {
             if localBranches.isEmpty {
                 Text("No Local Branches")
