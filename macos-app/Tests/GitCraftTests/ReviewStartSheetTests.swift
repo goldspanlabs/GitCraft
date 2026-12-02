@@ -146,7 +146,8 @@ final class ReviewStartSheetTests: XCTestCase {
         let review = try stand.createReview(in: tab.session)
         tab.startReviewRun(review.id, agents: try stand.agents())
         try await stand.waitFor("the agent") { stand.agentStarted }
-        XCTAssertEqual(try tab.session.listWorktreeEntries().count, 2)
+        XCTAssertEqual(stand.worktrees().count, 1)
+        XCTAssertEqual(try tab.session.listWorktreeEntries().count, 1)
 
         let opened = try RepoTab(url: stand.repo, reviewRunner: runner)
         defer { opened.stopWatcher() }
