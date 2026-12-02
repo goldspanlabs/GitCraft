@@ -285,6 +285,8 @@ private struct RepoSheets: ViewModifier {
                         config: config,
                         launchTerminalCommand: launchTerminalCommand
                     )
+                case let .renameWorkspace(mode):
+                    RenameWorkspaceSheet(tab: tab, mode: mode)
                 }
             }
             .confirmationDialog(

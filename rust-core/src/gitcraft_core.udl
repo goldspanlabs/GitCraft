@@ -244,6 +244,7 @@ dictionary WorkspaceInfo {
   string path;
   u32 slot;
   string name;
+  string? label;
   string? branch;
   string head_oid_hex;
   boolean is_main;
@@ -815,6 +816,9 @@ interface RepoSession {
   RefMove? create_branch(string branch_name, string? start_point, boolean checkout);
 
   [Throws=GitCraftError]
+  void rename_branch(string old_name, string new_name);
+
+  [Throws=GitCraftError]
   RefMove? delete_branch(string branch_name, boolean force);
 
   [Throws=GitCraftError]
@@ -941,6 +945,9 @@ interface RepoSession {
   void add_worktree(string path, string? branch_name, string? start_point, boolean detach);
 
   [Throws=GitCraftError]
+  string move_worktree(string path, string new_path);
+
+  [Throws=GitCraftError]
   void remove_worktree(string path, boolean force);
 
   [Throws=GitCraftError]
@@ -968,6 +975,9 @@ interface RepoSession {
 
   [Throws=GitCraftError]
   void revoke_workspace_config_trust();
+
+  [Throws=GitCraftError]
+  void set_workspace_label(string worktree_path, string? label);
 
   [Throws=GitCraftError]
   sequence<EnvVar> workspace_env(string? worktree_path);

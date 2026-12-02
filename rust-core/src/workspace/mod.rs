@@ -26,6 +26,7 @@ pub struct WorkspaceInfo {
     pub path: String,
     pub slot: u32,
     pub name: String,
+    pub label: Option<String>,
     pub branch: Option<String>,
     pub head_oid_hex: String,
     pub is_main: bool,
@@ -93,27 +94,40 @@ impl RepoSession {
             |worktrees, slot_map| {
                 let repo_root = repo_root_from_worktrees(&worktrees, &self.path);
 
-                let mut paired: Vec<(u32, PathBuf, BTreeMap<String, u16>, crate::WorktreeInfo)> =
-                    worktrees
-                        .into_iter()
-                        .filter_map(|wt| {
-                            let wt_canonical = canonical_or_given(Path::new(&wt.path));
-                            let key = wt_canonical.to_string_lossy().into_owned();
-                            let entry = slot_map.get(&key)?;
-                            Some((entry.slot, wt_canonical, entry.ports.clone(), wt))
+                struct PairedWorktree {
+                    slot: u32,
+                    canonical_path: PathBuf,
+                    label: Option<String>,
+                    persisted_ports: BTreeMap<String, u16>,
+                    worktree: crate::WorktreeInfo,
+                }
+
+                let mut paired: Vec<PairedWorktree> = worktrees
+                    .into_iter()
+                    .filter_map(|wt| {
+                        let wt_canonical = canonical_or_given(Path::new(&wt.path));
+                        let key = wt_canonical.to_string_lossy().into_owned();
+                        let entry = slot_map.get(&key)?;
+                        Some(PairedWorktree {
+                            slot: entry.slot,
+                            canonical_path: wt_canonical,
+                            label: entry.label.clone(),
+                            persisted_ports: entry.ports.clone(),
+                            worktree: wt,
                         })
-                        .collect();
-                paired.sort_by_key(|(slot, _, _, _)| *slot);
+                    })
+                    .collect();
+                paired.sort_by_key(|p| p.slot);
 
                 // Pre-reserve ALL valid persisted ports across every workspace before allocating
                 // any new ports so an earlier workspace/service can never steal a later one's port.
                 let mut reserved_ports: HashSet<u16> = HashSet::new();
                 let mut valid_persisted_by_path: HashMap<String, BTreeMap<String, u16>> =
                     HashMap::new();
-                for (_, wt_canonical, persisted_ports, _) in &paired {
-                    let key = wt_canonical.to_string_lossy().into_owned();
+                for item in &paired {
+                    let key = item.canonical_path.to_string_lossy().into_owned();
                     let mut claimed = BTreeMap::new();
-                    for (svc, &port) in persisted_ports {
+                    for (svc, &port) in &item.persisted_ports {
                         if port > 0 && reserved_ports.insert(port) {
                             claimed.insert(svc.clone(), port);
                         }
@@ -125,7 +139,14 @@ impl RepoSession {
                     HashMap::new();
                 let mut workspaces = Vec::with_capacity(paired.len());
 
-                for (slot, wt_canonical, persisted_ports, wt) in paired {
+                for PairedWorktree {
+                    slot,
+                    canonical_path: wt_canonical,
+                    label,
+                    persisted_ports,
+                    worktree: wt,
+                } in paired
+                {
                     let wt_path_str = wt_canonical.to_string_lossy().into_owned();
                     let is_strict = strict_target_path == Some(wt_path_str.as_str());
                     let name = workspace_name_for_path(&wt_canonical, slot);
@@ -173,6 +194,7 @@ impl RepoSession {
                         path: wt_path_str,
                         slot,
                         name,
+                        label,
                         branch: wt.branch,
                         head_oid_hex: wt.head_oid_hex,
                         is_main: wt.is_main,
@@ -223,6 +245,24 @@ impl RepoSession {
     pub fn revoke_workspace_config_trust(&self) -> Result<(), GitCraftError> {
         let repo_root = self.primary_repo_root()?;
         config::revoke_trust(Path::new(&self.common_dir), &repo_root)
+    }
+
+    /// Sets or clears a user-defined display label for `worktree_path` in `workspaces.json`.
+    /// Passing `None` or an empty/whitespace-only string clears the label back to default.
+    pub fn set_workspace_label(
+        &self,
+        worktree_path: String,
+        label: Option<String>,
+    ) -> Result<(), GitCraftError> {
+        let trimmed = label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let exclude_root = self.review_worktrees_root();
+        slots::set_label_locked(Path::new(&self.common_dir), &worktree_path, trimmed, || {
+            worktree::list_user_entries(&self.path, &exclude_root)
+        })
     }
 
     /// Computes standard workspace environment variables (including persisted collision-checked

@@ -74,6 +74,68 @@ impl RepoSession {
         })
     }
 
+    /// Moves/renames a linked worktree directory on disk using `git worktree move`, preserving
+    /// its workspace slot, allocated ports, and custom label in `workspaces.json`.
+    ///
+    /// Returns the new canonical path of the moved worktree. Refuses to move the primary
+    /// checkout, unlisted paths, locked worktrees, or onto an already-existing destination.
+    pub fn move_worktree(&self, path: String, new_path: String) -> Result<String, GitCraftError> {
+        let new_path_trimmed = new_path.trim().to_owned();
+        if new_path_trimmed.is_empty() {
+            return Err(GitCraftError::message("new worktree path cannot be empty"));
+        }
+        if std::path::Path::new(&new_path_trimmed).exists() {
+            return Err(GitCraftError::message(format!(
+                "destination already exists: {new_path_trimmed}"
+            )));
+        }
+        self.with_mutation_lock(|| {
+            let entries = worktree::list_user_entries(&self.path, &self.review_worktrees_root())?;
+            let canonical_target =
+                crate::validation::canonical_or_given(std::path::Path::new(&path));
+            let target = entries
+                .iter()
+                .find(|w| {
+                    w.path == path
+                        || crate::validation::canonical_or_given(std::path::Path::new(&w.path))
+                            == canonical_target
+                })
+                .ok_or_else(|| not_a_worktree(&path))?;
+            if target.is_main {
+                return Err(GitCraftError::message(
+                    "cannot rename or move the primary checkout folder",
+                ));
+            }
+            if target.is_locked {
+                return Err(GitCraftError::message(
+                    "worktree is locked; unlock it before renaming",
+                ));
+            }
+            let common_dir = self.sync_repo.to_thread_local().common_dir().to_owned();
+            git_cli::mutate(
+                &common_dir,
+                &[
+                    "worktree",
+                    "move",
+                    "--",
+                    target.path.as_str(),
+                    new_path_trimmed.as_str(),
+                ],
+            )?;
+            let new_canonical =
+                crate::validation::canonical_or_given(std::path::Path::new(&new_path_trimmed))
+                    .to_string_lossy()
+                    .into_owned();
+            let _ = crate::workspace::slots::migrate_path_locked(
+                &common_dir,
+                &target.path,
+                &new_canonical,
+            );
+            self.sync_workspace_slots();
+            Ok(new_canonical)
+        })
+    }
+
     /// Removes a linked worktree from disk and unregisters it from git.
     ///
     /// Refuses to remove the primary checkout, unlisted paths, or locked worktrees.

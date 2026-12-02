@@ -199,4 +199,42 @@ final class WorkspaceTerminalTests: XCTestCase {
         tab.clearTerminalAttention(for: temp.path)
         XCTAssertEqual(tab.runtimeState(for: temp.path).attention, .idle)
     }
+
+    func testSplitPaneTreeSupportsArbitraryNestedSplitsSwapAndCollapse() {
+        let p1 = PTYSession(worktreePath: "/tmp", title: "Shell")
+        let p2 = PTYSession(worktreePath: "/tmp", title: "Shell 2")
+        let p3 = PTYSession(worktreePath: "/tmp", title: "Shell 3")
+        let termTab = WorkspaceTerminalTab(title: "Shell", primary: p1)
+
+        XCTAssertFalse(termTab.isSplit)
+        XCTAssertFalse(termTab.closePane(p1.id))
+
+        // Split right -> 2 panes, focus moves to p2.
+        XCTAssertTrue(termTab.splitPane(p1.id, axis: .horizontal, with: p2))
+        XCTAssertEqual(termTab.paneCount, 2)
+        XCTAssertEqual(termTab.focusedSession.id, p2.id)
+
+        // Split down on p2 -> 3 panes (nested horizontal + vertical), focus moves to p3.
+        XCTAssertTrue(termTab.splitPane(p2.id, axis: .vertical, with: p3))
+        XCTAssertEqual(termTab.paneCount, 3)
+        XCTAssertEqual(termTab.activeSessions.map(\.id), [p1.id, p2.id, p3.id])
+        XCTAssertEqual(termTab.focusedSession.id, p3.id)
+
+        // Swap p3 with its sibling p2 while preserving focus on p3.
+        termTab.swapSibling(of: p3.id)
+        XCTAssertEqual(termTab.activeSessions.map(\.id), [p1.id, p3.id, p2.id])
+        XCTAssertEqual(termTab.focusedSession.id, p3.id)
+
+        // Closing p1 collapses the outer split so p3 and p2 remain.
+        XCTAssertTrue(termTab.closePane(p1.id))
+        XCTAssertEqual(termTab.paneCount, 2)
+        XCTAssertEqual(termTab.activeSessions.map(\.id), [p3.id, p2.id])
+        XCTAssertEqual(termTab.focusedSession.id, p3.id)
+
+        // Closing focused p3 collapses back to single pane p2 and moves focus to p2.
+        XCTAssertTrue(termTab.closePane(p3.id))
+        XCTAssertFalse(termTab.isSplit)
+        XCTAssertEqual(termTab.primary.id, p2.id)
+        XCTAssertEqual(termTab.focusedSession.id, p2.id)
+    }
 }

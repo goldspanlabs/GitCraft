@@ -27,6 +27,7 @@ struct WorkspacesSidebarView: View {
                 path: wt.path,
                 slot: wt.isMain ? 0 : UInt32(index),
                 name: wt.path.folderName,
+                label: nil,
                 branch: wt.branch,
                 headOidHex: wt.headOidHex,
                 isMain: wt.isMain,
@@ -141,6 +142,28 @@ struct WorkspacesSidebarView: View {
             Button("Copy Path") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(workspace.path, forType: .string)
+            }
+
+            Divider()
+            Menu("Rename") {
+                Button("Rename Label…") {
+                    tab.activeSheet = .renameWorkspace(.label(workspace))
+                }
+                .disabled(tab.isBusy)
+
+                if let branch = workspace.branch, !branch.isEmpty {
+                    Button("Rename Branch…") {
+                        tab.activeSheet = .renameWorkspace(.branch(workspace, currentBranch: branch))
+                    }
+                    .disabled(tab.isBusy)
+                }
+
+                if !workspace.isMain {
+                    Button("Rename Folder…") {
+                        tab.activeSheet = .renameWorkspace(.folder(workspace))
+                    }
+                    .disabled(tab.isBusy || workspace.isLocked)
+                }
             }
         }
 

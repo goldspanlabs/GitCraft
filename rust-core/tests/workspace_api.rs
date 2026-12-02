@@ -288,3 +288,82 @@ open_url = "http://localhost:{{port}}/app"
 
     drop(occupied_listener);
 }
+
+#[test]
+fn workspace_rename_label_branch_and_worktree_folder() {
+    let repo = repo_with_commit();
+
+    let session = RepoSession::open(repo.path()).unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let wt1 = parent.path().join("wt-alpha");
+    let wt1_renamed = parent.path().join("wt-beta");
+
+    session
+        .add_worktree(
+            wt1.to_string_lossy().into_owned(),
+            Some("feat/old".into()),
+            None,
+            false,
+        )
+        .unwrap();
+
+    // 1. Set and clear workspace labels (persisted in workspaces.json).
+    let main_path = canonical(repo.path());
+    let wt1_path = canonical(&wt1);
+    session
+        .set_workspace_label(main_path.clone(), Some("Main Dev".into()))
+        .unwrap();
+    session
+        .set_workspace_label(wt1_path.clone(), Some("Auth Work".into()))
+        .unwrap();
+
+    let workspaces = session.list_workspaces(false).unwrap();
+    assert_eq!(workspaces[0].label.as_deref(), Some("Main Dev"));
+    assert_eq!(workspaces[1].label.as_deref(), Some("Auth Work"));
+    assert_eq!(workspaces[1].slot, 1);
+
+    // Clearing via whitespace-only string resets label to None.
+    session
+        .set_workspace_label(main_path.clone(), Some("   ".into()))
+        .unwrap();
+    let workspaces = session.list_workspaces(false).unwrap();
+    assert_eq!(workspaces[0].label, None);
+    assert_eq!(workspaces[1].label.as_deref(), Some("Auth Work"));
+
+    // 2. Rename the branch checked out inside the linked worktree.
+    session
+        .rename_branch("feat/old".into(), "feat/new".into())
+        .unwrap();
+    let workspaces = session.list_workspaces(false).unwrap();
+    assert_eq!(workspaces[1].branch.as_deref(), Some("feat/new"));
+    assert_eq!(workspaces[1].slot, 1);
+    assert_eq!(workspaces[1].label.as_deref(), Some("Auth Work"));
+
+    // 3. Move/rename the linked worktree folder on disk — preserves slot and custom label.
+    let moved_path = session
+        .move_worktree(wt1_path.clone(), wt1_renamed.to_string_lossy().into_owned())
+        .unwrap();
+    assert_eq!(moved_path, canonical(&wt1_renamed));
+    assert!(!wt1.exists());
+    assert!(wt1_renamed.exists());
+
+    let workspaces = session.list_workspaces(false).unwrap();
+    assert_eq!(workspaces.len(), 2);
+    assert_eq!(workspaces[1].path, moved_path);
+    assert_eq!(workspaces[1].slot, 1);
+    assert_eq!(workspaces[1].branch.as_deref(), Some("feat/new"));
+    assert_eq!(workspaces[1].label.as_deref(), Some("Auth Work"));
+
+    // Moving the primary checkout is rejected.
+    let bad_main_dest = parent.path().join("cannot-move-main");
+    assert!(session
+        .move_worktree(main_path, bad_main_dest.to_string_lossy().into_owned())
+        .is_err());
+
+    // Moving a locked linked worktree is rejected.
+    session.lock_worktree(moved_path.clone(), None).unwrap();
+    let bad_locked_dest = parent.path().join("cannot-move-locked");
+    assert!(session
+        .move_worktree(moved_path, bad_locked_dest.to_string_lossy().into_owned())
+        .is_err());
+}

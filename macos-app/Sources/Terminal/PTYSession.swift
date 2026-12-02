@@ -321,6 +321,15 @@ final class PTYSession: ObservableObject, Identifiable {
         }
     }
 
+    /// Clears the terminal screen buffer and prompts an interactive shell to redraw its prompt.
+    func clearScreen() {
+        screenBuffer.clear()
+        outputBuffer = screenBuffer.render()
+        if isRunning {
+            write(Data([0x0C])) // Ctrl+L
+        }
+    }
+
     /// Terminates the shell AND every foreground/background job process group spawned inside this
     /// terminal before closing the master FD, waiting for group disappearance + `SIGKILL` escalation.
     func terminate(synchronous: Bool = false) {

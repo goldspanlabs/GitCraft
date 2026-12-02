@@ -34,6 +34,7 @@ extension RepoTab {
         case editRemote(RemoteInfo)
         case startReview(branch: ReviewRefChoice)
         case trustWorkspaceConfig(worktreePath: String, config: WorkspaceConfig, launchTerminalCommand: Bool)
+        case renameWorkspace(WorkspaceRenameMode)
 
         var id: String {
             switch self {
@@ -56,6 +57,8 @@ extension RepoTab {
                 return "review-\(ReviewPreferences.name(of: branch.kind))-\(branch.name)"
             case let .trustWorkspaceConfig(worktreePath, config, launchTerminal):
                 return "trust-\(worktreePath)-\(config.repoConfigHash ?? "none")-\(launchTerminal)"
+            case let .renameWorkspace(mode):
+                return mode.id
             }
         }
     }

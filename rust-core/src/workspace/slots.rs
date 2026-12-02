@@ -28,6 +28,8 @@ pub struct SlotAssignment {
     pub path: String,
     pub slot: u32,
     pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ports: BTreeMap<String, u16>,
 }
@@ -94,6 +96,78 @@ where
     }
 
     Ok(result)
+}
+
+/// Sets or clears the user-defined label for `worktree_path` in `workspaces.json` under the
+/// advisory workspace lock, reconciling against `list_worktrees` first so new worktrees are present.
+pub fn set_label_locked<F>(
+    common_dir: &Path,
+    worktree_path: &str,
+    label: Option<String>,
+    list_worktrees: F,
+) -> Result<(), GitCraftError>
+where
+    F: FnOnce() -> Result<Vec<WorktreeInfo>, GitCraftError>,
+{
+    let _lock = acquire_workspace_lock(common_dir)?;
+    let worktrees = list_worktrees()?;
+    let path = workspaces_file_path(common_dir);
+    let (existing_opt, file_existed) = read_existing_file(&path)?;
+    let existing = existing_opt.unwrap_or(WorkspacesFile {
+        schema_version: WORKSPACES_SCHEMA_VERSION,
+        workspaces: Vec::new(),
+    });
+    let mut updated = compute_reconciled(&existing, &worktrees);
+    let target_key = canonical_path_string(worktree_path);
+    let entry = updated
+        .workspaces
+        .iter_mut()
+        .find(|e| canonical_path_string(&e.path) == target_key)
+        .ok_or_else(|| {
+            GitCraftError::message(format!(
+                "{worktree_path} is not a workspace of this repository"
+            ))
+        })?;
+    entry.label = label;
+    if !file_existed || updated != existing {
+        let bytes = serde_json::to_vec_pretty(&updated).map_err(GitCraftError::from_display)?;
+        write_atomic(&path, &bytes)?;
+    }
+    Ok(())
+}
+
+/// Updates a moved linked worktree's path key in `workspaces.json` so its slot, allocated ports,
+/// and custom label survive `git worktree move`.
+pub fn migrate_path_locked(
+    common_dir: &Path,
+    old_path: &str,
+    new_path: &str,
+) -> Result<(), GitCraftError> {
+    let _lock = acquire_workspace_lock(common_dir)?;
+    let path = workspaces_file_path(common_dir);
+    let (existing_opt, file_existed) = read_existing_file(&path)?;
+    let Some(existing) = existing_opt else {
+        return Ok(());
+    };
+    let old_key = canonical_path_string(old_path);
+    let new_key = canonical_path_string(new_path);
+    if old_key == new_key {
+        return Ok(());
+    }
+    let mut updated = existing.clone();
+    let mut migrated = false;
+    for entry in &mut updated.workspaces {
+        if canonical_path_string(&entry.path) == old_key {
+            entry.path = new_key.clone();
+            migrated = true;
+            break;
+        }
+    }
+    if migrated && (!file_existed || updated != existing) {
+        let bytes = serde_json::to_vec_pretty(&updated).map_err(GitCraftError::from_display)?;
+        write_atomic(&path, &bytes)?;
+    }
+    Ok(())
 }
 
 /// Reconciles `<common_dir>/gitcraft/workspaces.json` against a worktree list produced while
@@ -171,6 +245,7 @@ fn compute_reconciled(existing: &WorkspacesFile, worktrees: &[WorktreeInfo]) -> 
                 path: key,
                 slot: 0,
                 created_at_ms: prev.map(|e| e.created_at_ms).unwrap_or(now),
+                label: prev.and_then(|e| e.label.clone()),
                 ports: prev.map(|e| e.ports.clone()).unwrap_or_default(),
             });
             continue;
@@ -182,6 +257,7 @@ fn compute_reconciled(existing: &WorkspacesFile, worktrees: &[WorktreeInfo]) -> 
                     path: key,
                     slot: prev.slot,
                     created_at_ms: prev.created_at_ms,
+                    label: prev.label.clone(),
                     ports: prev.ports.clone(),
                 });
                 continue;
@@ -198,6 +274,7 @@ fn compute_reconciled(existing: &WorkspacesFile, worktrees: &[WorktreeInfo]) -> 
             path: key,
             slot,
             created_at_ms: now,
+            label: None,
             ports: BTreeMap::new(),
         });
     }

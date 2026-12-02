@@ -39,6 +39,9 @@ struct WorkspaceCardView: View {
         if let sub = runtime.subtitle, !sub.isEmpty {
             return sub
         }
+        if let label = workspace.label, !label.isEmpty {
+            return label
+        }
         return workspace.isMain ? "main checkout" : "slot \(workspace.slot)"
     }
 
@@ -103,13 +106,13 @@ struct WorkspaceCardView: View {
         .background(
             RoundedRectangle(cornerRadius: 7)
                 .fill(cardBackground)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    if !workspace.isPrunable {
-                        onSelect()
-                    }
-                }
         )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if !workspace.isPrunable {
+                onSelect()
+            }
+        }
         .onHover { isHovered = $0 }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("workspace-card-\(workspace.slot)")

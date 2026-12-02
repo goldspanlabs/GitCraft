@@ -42,7 +42,7 @@ private struct WorkspaceTerminalDeckView: View {
             subTabBar
             Divider()
             if let current = deck.selectedTab {
-                WorkspaceTerminalTabContent(tab: tab, terminalTab: current)
+                WorkspaceTerminalTabContent(tab: tab, deck: deck, terminalTab: current)
             } else {
                 Text("No active terminal")
                     .font(.caption)
@@ -50,6 +50,33 @@ private struct WorkspaceTerminalDeckView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+    }
+
+    private func addNewTab() {
+        let targetTab = tab
+        let env = WorkspaceTerminalStore.shared.workspaceEnv(for: deck.worktreePath, in: targetTab)
+        deck.addTab(
+            workspaceEnv: env,
+            onOSCEvent: { [weak targetTab] event in
+                targetTab?.handleTerminalOSCEvent(event, for: deck.worktreePath)
+            }
+        )
+        WorkspaceServiceRunner.shared.ensurePortPolling(for: deck.worktreePath, in: targetTab)
+    }
+
+    private func splitFocusedPane(in tabID: UUID, axis: TerminalSplitAxis) {
+        let targetTab = tab
+        let env = WorkspaceTerminalStore.shared.workspaceEnv(for: deck.worktreePath, in: targetTab)
+        deck.splitPane(
+            nil,
+            in: tabID,
+            axis: axis,
+            workspaceEnv: env,
+            onOSCEvent: { [weak targetTab] event in
+                targetTab?.handleTerminalOSCEvent(event, for: deck.worktreePath)
+            }
+        )
+        WorkspaceServiceRunner.shared.ensurePortPolling(for: deck.worktreePath, in: targetTab)
     }
 
     private var subTabBar: some View {
@@ -86,19 +113,25 @@ private struct WorkspaceTerminalDeckView: View {
                     RoundedRectangle(cornerRadius: 4)
                         .fill(isSelected ? Color.primary.opacity(0.1) : Color.clear)
                 )
+                .contextMenu {
+                    Button("Split Right") {
+                        deck.selectedTabID = item.id
+                        splitFocusedPane(in: item.id, axis: .horizontal)
+                    }
+                    Button("Split Down") {
+                        deck.selectedTabID = item.id
+                        splitFocusedPane(in: item.id, axis: .vertical)
+                    }
+                    if deck.tabs.count > 1 {
+                        Divider()
+                        Button("Close Tab", role: .destructive) {
+                            deck.closeTab(item.id)
+                        }
+                    }
+                }
             }
 
-            Button {
-                let targetTab = tab
-                let env = WorkspaceTerminalStore.shared.workspaceEnv(for: deck.worktreePath, in: targetTab)
-                deck.addTab(
-                    workspaceEnv: env,
-                    onOSCEvent: { [weak targetTab] event in
-                        targetTab?.handleTerminalOSCEvent(event, for: deck.worktreePath)
-                    }
-                )
-                WorkspaceServiceRunner.shared.ensurePortPolling(for: deck.worktreePath, in: targetTab)
-            } label: {
+            Button(action: addNewTab) {
                 Image(systemName: "plus")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
@@ -112,27 +145,14 @@ private struct WorkspaceTerminalDeckView: View {
             Spacer()
 
             if let selected = deck.selectedTab {
-                Button {
-                    let targetTab = tab
-                    let env = WorkspaceTerminalStore.shared.workspaceEnv(for: deck.worktreePath, in: targetTab)
-                    deck.toggleSplit(
-                        for: selected.id,
-                        workspaceEnv: env,
-                        onOSCEvent: { [weak targetTab] event in
-                            targetTab?.handleTerminalOSCEvent(event, for: deck.worktreePath)
-                        }
-                    )
-                    WorkspaceServiceRunner.shared.ensurePortPolling(for: deck.worktreePath, in: targetTab)
-                } label: {
-                    Image(systemName: selected.split == nil ? "rectangle.split.2x1" : "rectangle")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 22, height: 20)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help(selected.split == nil ? "Split terminal" : "Close split terminal")
-                .accessibilityLabel(selected.split == nil ? "Split Terminal" : "Close Split")
+                WorkspaceTerminalSplitToolbar(
+                    terminalTab: selected,
+                    canCloseFocusedPane: deck.canClosePane(in: selected.id),
+                    onSplitRight: { splitFocusedPane(in: selected.id, axis: .horizontal) },
+                    onSplitDown: { splitFocusedPane(in: selected.id, axis: .vertical) },
+                    onSwapPanes: { selected.swapSibling() },
+                    onCloseFocusedPane: { deck.closePane(selected.focusedSession.id, in: selected.id) }
+                )
             }
 
             #if canImport(GhosttyKit)
@@ -148,35 +168,281 @@ private struct WorkspaceTerminalDeckView: View {
     }
 }
 
-private struct WorkspaceTerminalTabContent: View {
-    @ObservedObject var tab: RepoTab
+private struct WorkspaceTerminalSplitToolbar: View {
     @ObservedObject var terminalTab: WorkspaceTerminalTab
+    let canCloseFocusedPane: Bool
+    let onSplitRight: () -> Void
+    let onSplitDown: () -> Void
+    let onSwapPanes: () -> Void
+    let onCloseFocusedPane: () -> Void
 
     var body: some View {
-        if let split = terminalTab.split {
-            HSplitView {
-                TerminalPaneSurface(session: terminalTab.primary) {
-                    terminalTab.focusedSessionID = terminalTab.primary.id
-                    tab.clearTerminalAttention(for: terminalTab.primary.worktreePath)
-                }
-                TerminalPaneSurface(session: split) {
-                    terminalTab.focusedSessionID = split.id
-                    tab.clearTerminalAttention(for: split.worktreePath)
-                }
+        HStack(spacing: 2) {
+            Button(action: onSplitRight) {
+                Image(systemName: "rectangle.split.2x1")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 20)
+                    .contentShape(Rectangle())
             }
-        } else {
-            TerminalPaneSurface(session: terminalTab.primary) {
-                terminalTab.focusedSessionID = terminalTab.primary.id
-                tab.clearTerminalAttention(for: terminalTab.primary.worktreePath)
+            .buttonStyle(.plain)
+            .help("Split focused pane right")
+            .accessibilityLabel("Split Terminal Right")
+
+            Button(action: onSplitDown) {
+                Image(systemName: "rectangle.split.1x2")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Split focused pane down")
+            .accessibilityLabel("Split Terminal Down")
+
+            if terminalTab.isSplit {
+                Button(action: onSwapPanes) {
+                    Image(systemName: "arrow.left.arrow.right")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 20)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Swap focused pane with sibling")
+                .accessibilityLabel("Swap Split Panes")
+
+                Button(action: onCloseFocusedPane) {
+                    Image(systemName: "xmark.rectangle")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 20)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canCloseFocusedPane)
+                .help("Close focused pane")
+                .accessibilityLabel("Close Focused Pane")
+            }
+        }
+    }
+}
+
+private struct TerminalPaneActions {
+    let isSplit: Bool
+    let canClosePane: Bool
+    let onSplitRight: () -> Void
+    let onSplitDown: () -> Void
+    let onSwapPanes: () -> Void
+    let onClosePane: () -> Void
+    let onNewTab: () -> Void
+    let onRestartPane: () -> Void
+}
+
+private struct WorkspaceTerminalTabContent: View {
+    @ObservedObject var tab: RepoTab
+    @ObservedObject var deck: WorkspaceTerminalDeck
+    @ObservedObject var terminalTab: WorkspaceTerminalTab
+
+    private func paneActions(for session: PTYSession) -> TerminalPaneActions {
+        let targetTab = tab
+        let worktreePath = deck.worktreePath
+        let tabID = terminalTab.id
+        let sessionID = session.id
+        return TerminalPaneActions(
+            isSplit: terminalTab.isSplit,
+            canClosePane: deck.canClosePane(in: tabID),
+            onSplitRight: { [weak targetTab] in
+                guard let targetTab else { return }
+                let env = WorkspaceTerminalStore.shared.workspaceEnv(for: worktreePath, in: targetTab)
+                deck.splitPane(sessionID, in: tabID, axis: .horizontal, workspaceEnv: env) { [weak targetTab] event in
+                    targetTab?.handleTerminalOSCEvent(event, for: worktreePath)
+                }
+                WorkspaceServiceRunner.shared.ensurePortPolling(for: worktreePath, in: targetTab)
+            },
+            onSplitDown: { [weak targetTab] in
+                guard let targetTab else { return }
+                let env = WorkspaceTerminalStore.shared.workspaceEnv(for: worktreePath, in: targetTab)
+                deck.splitPane(sessionID, in: tabID, axis: .vertical, workspaceEnv: env) { [weak targetTab] event in
+                    targetTab?.handleTerminalOSCEvent(event, for: worktreePath)
+                }
+                WorkspaceServiceRunner.shared.ensurePortPolling(for: worktreePath, in: targetTab)
+            },
+            onSwapPanes: {
+                terminalTab.swapSibling(of: sessionID)
+            },
+            onClosePane: {
+                deck.closePane(sessionID, in: tabID)
+            },
+            onNewTab: { [weak targetTab] in
+                guard let targetTab else { return }
+                let env = WorkspaceTerminalStore.shared.workspaceEnv(for: worktreePath, in: targetTab)
+                deck.addTab(workspaceEnv: env) { [weak targetTab] event in
+                    targetTab?.handleTerminalOSCEvent(event, for: worktreePath)
+                }
+                WorkspaceServiceRunner.shared.ensurePortPolling(for: worktreePath, in: targetTab)
+            },
+            onRestartPane: { [weak targetTab] in
+                guard let targetTab else { return }
+                let env = WorkspaceTerminalStore.shared.workspaceEnv(for: worktreePath, in: targetTab)
+                deck.restartPane(sessionID, in: tabID, workspaceEnv: env) { [weak targetTab] event in
+                    targetTab?.handleTerminalOSCEvent(event, for: worktreePath)
+                }
+                WorkspaceServiceRunner.shared.ensurePortPolling(for: worktreePath, in: targetTab)
+            }
+        )
+    }
+
+    var body: some View {
+        TerminalSplitTreeView(
+            node: terminalTab.root,
+            isSplit: terminalTab.isSplit,
+            focusedSessionID: terminalTab.focusedSessionID,
+            actionsForSession: paneActions(for:),
+            onFocusSession: { session in
+                terminalTab.focusedSessionID = session.id
+                tab.clearTerminalAttention(for: session.worktreePath)
+            }
+        )
+    }
+}
+
+private struct TerminalSplitTreeView: View {
+    let node: TerminalSplitNode
+    let isSplit: Bool
+    let focusedSessionID: UUID
+    let actionsForSession: (PTYSession) -> TerminalPaneActions
+    let onFocusSession: (PTYSession) -> Void
+
+    var body: some View {
+        switch node {
+        case let .leaf(session):
+            if isSplit {
+                TerminalSplitPaneChrome(
+                    session: session,
+                    isFocused: focusedSessionID == session.id,
+                    actions: actionsForSession(session),
+                    onFocusOrInput: { onFocusSession(session) }
+                )
+                .id(session.id)
+            } else {
+                TerminalPaneSurface(
+                    session: session,
+                    actions: actionsForSession(session),
+                    onFocusOrInput: { onFocusSession(session) }
+                )
+                .id(session.id)
+            }
+        case let .split(id, axis, first, second):
+            if axis == .horizontal {
+                HSplitView {
+                    TerminalSplitTreeView(
+                        node: first,
+                        isSplit: isSplit,
+                        focusedSessionID: focusedSessionID,
+                        actionsForSession: actionsForSession,
+                        onFocusSession: onFocusSession
+                    )
+                    .frame(minWidth: 140)
+                    TerminalSplitTreeView(
+                        node: second,
+                        isSplit: isSplit,
+                        focusedSessionID: focusedSessionID,
+                        actionsForSession: actionsForSession,
+                        onFocusSession: onFocusSession
+                    )
+                    .frame(minWidth: 140)
+                }
+                .id(id)
+            } else {
+                VSplitView {
+                    TerminalSplitTreeView(
+                        node: first,
+                        isSplit: isSplit,
+                        focusedSessionID: focusedSessionID,
+                        actionsForSession: actionsForSession,
+                        onFocusSession: onFocusSession
+                    )
+                    .frame(minHeight: 70)
+                    TerminalSplitTreeView(
+                        node: second,
+                        isSplit: isSplit,
+                        focusedSessionID: focusedSessionID,
+                        actionsForSession: actionsForSession,
+                        onFocusSession: onFocusSession
+                    )
+                    .frame(minHeight: 70)
+                }
+                .id(id)
+            }
+        }
+    }
+}
+
+private struct TerminalSplitPaneChrome: View {
+    @ObservedObject var session: PTYSession
+    let isFocused: Bool
+    let actions: TerminalPaneActions
+    let onFocusOrInput: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(isFocused ? Color.accentColor : Color.secondary.opacity(0.4))
+                    .frame(width: 6, height: 6)
+
+                Text(session.title)
+                    .font(.system(size: 10.5, weight: isFocused ? .semibold : .regular))
+                    .foregroundStyle(isFocused ? Color.white.opacity(0.9) : Color.white.opacity(0.55))
+                    .lineLimit(1)
+
+                if !session.isRunning {
+                    Text("Exited")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(Color.orange)
+                }
+
+                Spacer(minLength: 4)
+
+                Button(action: actions.onClosePane) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.6))
+                        .frame(width: 16, height: 16)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Close pane")
+                .accessibilityLabel("Close Pane")
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 20)
+            .background(Color(nsColor: NSColor(calibratedWhite: isFocused ? 0.14 : 0.11, alpha: 1.0)))
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onFocusOrInput)
+
+            TerminalPaneSurface(
+                session: session,
+                actions: actions,
+                onFocusOrInput: onFocusOrInput
+            )
+        }
+        .overlay(alignment: .top) {
+            if isFocused {
+                Rectangle()
+                    .fill(Color.accentColor.opacity(0.85))
+                    .frame(height: 1.5)
             }
         }
     }
 }
 
 /// Interactive AppKit terminal surface supporting `Shift+Enter` (`ESC[13;2u`), bracketed paste,
-/// Ctrl+key combinations, and live PTY resize.
+/// Ctrl+key combinations, right-click pane management, and live PTY resize.
 private struct TerminalPaneSurface: NSViewRepresentable {
     @ObservedObject var session: PTYSession
+    let actions: TerminalPaneActions
     let onFocusOrInput: () -> Void
 
     func makeNSView(context: Context) -> NSScrollView {
@@ -194,6 +460,7 @@ private struct TerminalPaneSurface: NSViewRepresentable {
 
         let textView = InteractiveTerminalTextView()
         textView.session = session
+        textView.paneActions = actions
         textView.onFocusOrInput = onFocusOrInput
         textView.isEditable = false
         textView.isSelectable = true
@@ -222,6 +489,7 @@ private struct TerminalPaneSurface: NSViewRepresentable {
         }
         guard let textView = scrollView.documentView as? InteractiveTerminalTextView else { return }
         textView.session = session
+        textView.paneActions = actions
         textView.onFocusOrInput = onFocusOrInput
         if textView.string != session.outputBuffer {
             textView.string = session.outputBuffer
@@ -251,6 +519,7 @@ private final class ResizingTerminalScrollView: NSScrollView {
 
 private final class InteractiveTerminalTextView: NSTextView {
     weak var session: PTYSession?
+    var paneActions: TerminalPaneActions?
     var onFocusOrInput: (() -> Void)?
 
     override var acceptsFirstResponder: Bool { true }
@@ -264,6 +533,91 @@ private final class InteractiveTerminalTextView: NSTextView {
         window?.makeFirstResponder(self)
         onFocusOrInput?()
         super.mouseDown(with: event)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        window?.makeFirstResponder(self)
+        onFocusOrInput?()
+
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        let copyItem = NSMenuItem(title: "Copy", action: #selector(copy(_:)), keyEquivalent: "")
+        copyItem.target = self
+        copyItem.isEnabled = selectedRange().length > 0
+        menu.addItem(copyItem)
+
+        let pasteItem = NSMenuItem(title: "Paste", action: #selector(paste(_:)), keyEquivalent: "")
+        pasteItem.target = self
+        pasteItem.isEnabled = NSPasteboard.general.string(forType: .string)?.isEmpty == false
+        menu.addItem(pasteItem)
+
+        let clearItem = NSMenuItem(title: "Clear", action: #selector(handleClearTerminal), keyEquivalent: "")
+        clearItem.target = self
+        menu.addItem(clearItem)
+
+        if let actions = paneActions {
+            menu.addItem(.separator())
+
+            let splitRightItem = NSMenuItem(title: "Split Right", action: #selector(handleSplitRight), keyEquivalent: "")
+            splitRightItem.target = self
+            menu.addItem(splitRightItem)
+
+            let splitDownItem = NSMenuItem(title: "Split Down", action: #selector(handleSplitDown), keyEquivalent: "")
+            splitDownItem.target = self
+            menu.addItem(splitDownItem)
+
+            if actions.isSplit {
+                let swapItem = NSMenuItem(title: "Swap Panes", action: #selector(handleSwapPanes), keyEquivalent: "")
+                swapItem.target = self
+                menu.addItem(swapItem)
+            }
+
+            let closeItem = NSMenuItem(title: "Close Pane", action: #selector(handleClosePane), keyEquivalent: "")
+            closeItem.target = self
+            closeItem.isEnabled = actions.canClosePane
+            menu.addItem(closeItem)
+
+            menu.addItem(.separator())
+
+            let newTabItem = NSMenuItem(title: "New Terminal Tab", action: #selector(handleNewTab), keyEquivalent: "")
+            newTabItem.target = self
+            menu.addItem(newTabItem)
+
+            let restartItem = NSMenuItem(title: "Restart Session", action: #selector(handleRestartPane), keyEquivalent: "")
+            restartItem.target = self
+            menu.addItem(restartItem)
+        }
+
+        return menu
+    }
+
+    @objc private func handleClearTerminal() {
+        session?.clearScreen()
+    }
+
+    @objc private func handleSplitRight() {
+        paneActions?.onSplitRight()
+    }
+
+    @objc private func handleSplitDown() {
+        paneActions?.onSplitDown()
+    }
+
+    @objc private func handleSwapPanes() {
+        paneActions?.onSwapPanes()
+    }
+
+    @objc private func handleClosePane() {
+        paneActions?.onClosePane()
+    }
+
+    @objc private func handleNewTab() {
+        paneActions?.onNewTab()
+    }
+
+    @objc private func handleRestartPane() {
+        paneActions?.onRestartPane()
     }
 
     override func paste(_: Any?) {

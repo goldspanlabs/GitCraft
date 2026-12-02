@@ -57,6 +57,12 @@ struct TerminalScreenBuffer {
         cursorCol = min(cursorCol, cols - 1)
     }
 
+    mutating func clear() {
+        grid = Self.blankGrid(rows: rows, cols: cols)
+        cursorRow = 0
+        cursorCol = 0
+    }
+
     /// Feeds decoded UTF-8 text into the terminal emulator. Returns any reply payloads (such as
     /// DSR `CSI 6n` cursor position reports) that should be written back to the PTY.
     mutating func feed(_ text: String) -> [Data] {

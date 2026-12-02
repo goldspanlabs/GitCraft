@@ -61,6 +61,7 @@ final class WorkspacesSidebarTests: XCTestCase {
             path: canonical,
             slot: 0,
             name: temp.lastPathComponent,
+            label: nil,
             branch: "main",
             headOidHex: "",
             isMain: true,

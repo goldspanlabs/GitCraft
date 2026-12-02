@@ -205,6 +205,19 @@ impl RepoSession {
         })
     }
 
+    /// Renames a local branch from `old_name` to `new_name` using `git branch -m`.
+    /// Works even when `old_name` is checked out in the primary or a linked worktree.
+    pub fn rename_branch(&self, old_name: String, new_name: String) -> Result<(), GitCraftError> {
+        let old_name = validate_ref_arg(&old_name)?;
+        let new_name = validate_ref_arg(&new_name)?;
+        if old_name == new_name {
+            return Ok(());
+        }
+        self.with_mutation_lock(|| {
+            git_cli::mutate(&self.path, &["branch", "-m", "--", &old_name, &new_name])
+        })
+    }
+
     pub fn delete_branch(
         &self,
         branch_name: String,
