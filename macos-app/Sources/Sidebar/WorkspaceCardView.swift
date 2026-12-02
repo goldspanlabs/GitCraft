@@ -5,8 +5,8 @@ import SwiftUI
 ///
 /// Line 1: Left attention ring (`◉` waiting for input, `◌` working/progress) + branch title +
 /// right-aligned non-zero pills (dirty count, open review comments / Ready).
-/// Line 2: Muted subtitle (active process / notification snippet), clickable live port pills
-/// (`🟢:3002`), and `▶`/`■` service toggle when services are configured.
+/// Line 2: Muted subtitle (active process / notification snippet) and `▶`/`■` service toggle
+/// when services are configured.
 struct WorkspaceCardView: View {
     let workspace: WorkspaceInfo
     let defaultLabel: String
@@ -16,7 +16,6 @@ struct WorkspaceCardView: View {
     let reviewBadge: WorkspaceReviewBadge?
     let onSelect: () -> Void
     let onToggleServices: (() -> Void)?
-    let onOpenPort: (URL) -> Void
 
     @State private var isHovered = false
 
@@ -78,10 +77,6 @@ struct WorkspaceCardView: View {
                         .truncationMode(.tail)
 
                     Spacer(minLength: 4)
-
-                    ForEach(runtime.livePorts) { live in
-                        portPill(live)
-                    }
 
                     if runtime.hasConfiguredServices || runtime.isRunningServices, let onToggleServices {
                         Button(action: onToggleServices) {
@@ -183,27 +178,5 @@ struct WorkspaceCardView: View {
                 .background(Capsule().fill(Color.green.opacity(0.14)))
                 .help("Review ready")
         }
-    }
-
-    private func portPill(_ live: LiveServicePort) -> some View {
-        Button {
-            if let url = live.url {
-                onOpenPort(url)
-            }
-        } label: {
-            HStack(spacing: 3) {
-                Circle()
-                    .fill(Color.green)
-                    .frame(width: 5, height: 5)
-                Text(":\(live.port)")
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.primary)
-            }
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1)
-            .background(Capsule().fill(Color.green.opacity(0.14)))
-        }
-        .buttonStyle(.plain)
-        .help(live.url?.absoluteString ?? "\(live.serviceName) on port \(live.port)")
     }
 }
