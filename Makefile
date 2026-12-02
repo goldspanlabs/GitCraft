@@ -32,7 +32,7 @@ swift: rust bindings
 	cd "$(APP_DIR)" && swift build -c release $(SWIFT_FLAGS)
 
 test-swift: rust bindings
-	cd "$(APP_DIR)" && swift test --parallel $(SWIFT_FLAGS)
+	cd "$(APP_DIR)" && swift test --parallel $(SWIFT_FLAGS) $(SWIFT_TEST_ARGS)
 
 ui-tests: bundle
 	cd $(APP_DIR)/UITests && xcodegen generate --spec project.yml --project .
