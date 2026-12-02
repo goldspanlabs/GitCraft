@@ -19,15 +19,23 @@ final class ReviewStartModelTests: XCTestCase {
     private let main = ReviewRefChoice(name: "main", kind: .local)
     private let older = ReviewRefChoice(name: "older", kind: .local)
 
+    private static let repoTemplate = CachedRepoTemplate("review-start-repo") { url in
+        try makeTestRepository(at: url)
+        try git(["branch", "older"], in: url)
+        try "alpha\n".write(to: url.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
+        try git(["add", "a.txt"], in: url)
+        try git(["commit", "-m", "a.txt"], in: url)
+        try git(["switch", "-c", "topic"], in: url)
+        try "bravo\n".write(to: url.appendingPathComponent("b.txt"), atomically: true, encoding: .utf8)
+        try git(["add", "b.txt"], in: url)
+        try git(["commit", "-m", "b.txt"], in: url)
+        try git(["switch", "main"], in: url)
+    }
+
     /// `topic` is one commit ahead of `main`, which is one ahead of `older`.
     override func setUpWithError() throws {
         root = temporaryFolderURL("review-start")
-        repo = try makeTestRepository(at: root.appendingPathComponent("repo", isDirectory: true))
-        try git(["branch", "older"], in: repo)
-        try commit("a.txt", "alpha\n")
-        try git(["switch", "-c", "topic"], in: repo)
-        try commit("b.txt", "bravo\n")
-        try git(["switch", "main"], in: repo)
+        repo = try Self.repoTemplate.clone(to: root.appendingPathComponent("repo", isDirectory: true))
         session = try RepoSession(path: repo.path)
         defaults = UserDefaults(suiteName: suite)
     }
@@ -305,7 +313,12 @@ final class ReviewStartModelTests: XCTestCase {
 
     func testALargeDiffIsNotedAndAVeryLargeOneNeedsConfirmation() async throws {
         try git(["switch", "topic"], in: repo)
-        for index in 0..<45 { try commit("many-\(index).txt", "x\n") }
+        for index in 0..<45 {
+            try "x\n".write(
+                to: repo.appendingPathComponent("many-\(index).txt"), atomically: true, encoding: .utf8)
+        }
+        try git(["add", "."], in: repo)
+        try git(["commit", "-m", "large"], in: repo)
         let agents = try agents()
         let large = await loaded(agents)
         XCTAssertEqual(large.notes, ["This is a large diff, so the review may take longer and miss things."])

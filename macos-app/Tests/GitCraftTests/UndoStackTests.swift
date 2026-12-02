@@ -7,14 +7,18 @@ final class UndoStackTests: XCTestCase {
     private var root: URL!
     private var repo: URL!
 
+    private static let repoTemplate = CachedRepoTemplate("gitcraft-undo-repo") { url in
+        try makeTestRepository(at: url)
+        try git(["checkout", "-q", "-b", "other"], in: url)
+        try "picked\n".write(to: url.appendingPathComponent("picked.txt"), atomically: true, encoding: .utf8)
+        try git(["add", "picked.txt"], in: url)
+        try git(["commit", "-q", "-m", "pick me"], in: url)
+        try git(["checkout", "-q", "main"], in: url)
+    }
+
     override func setUpWithError() throws {
         root = temporaryFolderURL("gitcraft-undo-test")
-        repo = try makeTestRepository(at: root.appendingPathComponent("repo", isDirectory: true))
-        try git(["checkout", "-q", "-b", "other"], in: repo)
-        try "picked\n".write(to: repo.appendingPathComponent("picked.txt"), atomically: true, encoding: .utf8)
-        try git(["add", "picked.txt"], in: repo)
-        try git(["commit", "-q", "-m", "pick me"], in: repo)
-        try git(["checkout", "-q", "main"], in: repo)
+        repo = try Self.repoTemplate.clone(to: root.appendingPathComponent("repo", isDirectory: true))
     }
 
     override func tearDownWithError() throws {

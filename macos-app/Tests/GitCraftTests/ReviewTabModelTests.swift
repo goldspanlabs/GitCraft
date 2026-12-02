@@ -26,16 +26,20 @@ final class ReviewTabModelTests: XCTestCase {
     private let topic = ReviewRefChoice(name: "topic", kind: .local)
     private let other = ReviewRefChoice(name: "other", kind: .local)
 
+    private static let repoTemplate = CachedRepoTemplate("review-tab-repo") { url in
+        try makeTestRepository(at: url)
+        for (branch, file) in [("topic", "b.txt"), ("other", "c.txt")] {
+            try git(["switch", "-c", branch, "main"], in: url)
+            try "\(branch)\n".write(to: url.appendingPathComponent(file), atomically: true, encoding: .utf8)
+            try git(["add", file], in: url)
+            try git(["commit", "-m", branch], in: url)
+        }
+        try git(["switch", "main"], in: url)
+    }
+
     override func setUpWithError() throws {
         root = temporaryFolderURL("review-tab")
-        repo = try makeTestRepository(at: root.appendingPathComponent("repo", isDirectory: true))
-        for (branch, file) in [("topic", "b.txt"), ("other", "c.txt")] {
-            try git(["switch", "-c", branch, "main"], in: repo)
-            try "\(branch)\n".write(to: repo.appendingPathComponent(file), atomically: true, encoding: .utf8)
-            try git(["add", file], in: repo)
-            try git(["commit", "-m", branch], in: repo)
-        }
-        try git(["switch", "main"], in: repo)
+        repo = try Self.repoTemplate.clone(to: root.appendingPathComponent("repo", isDirectory: true))
         session = try RepoSession(path: repo.path)
         defaults = UserDefaults(suiteName: suite)
     }
