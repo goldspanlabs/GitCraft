@@ -106,6 +106,7 @@ pub fn presets() -> Vec<CommitMessagePreset> {
 }
 
 /// The preset with this id.
+#[cfg(test)]
 pub fn preset(id: &str) -> Option<CommitMessagePreset> {
     presets().into_iter().find(|preset| preset.id == id)
 }

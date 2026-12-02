@@ -71,6 +71,8 @@ pub struct CommandSpec {
 pub enum LineEvent {
     /// What the agent is doing now, for example "Reading auth.swift".
     Activity(String),
+    /// Streaming token usage reported mid-run (currently exercised by runner tests).
+    #[cfg_attr(not(test), allow(dead_code))]
     Usage {
         input_tokens: Option<u64>,
         output_tokens: Option<u64>,
@@ -109,11 +111,6 @@ pub trait Adapter: Send + Sync {
     /// error says why not, for the user.
     fn supports(&self, _task: AgentTaskKind, _version: Option<&str>) -> Result<(), String> {
         Ok(())
-    }
-
-    /// What a review run lets the agent do, for the run's start note.
-    fn review_tools_note(&self) -> &str {
-        ""
     }
 
     /// The command for `request`. `work_dir` is a new, empty folder for the run's own files.

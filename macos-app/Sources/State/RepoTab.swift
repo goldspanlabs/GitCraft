@@ -306,7 +306,7 @@ final class RepoTab: ObservableObject, Identifiable {
         // Metadata-only lookup avoids running `git status` per checkout on the main actor;
         // `refresh()` fills in dirty counts asynchronously.
         let listed = (try? session.listWorktreeEntries()) ?? []
-        self.worktrees = Self.withoutReviewCopies(listed, commonDir: self.commonDir)
+        self.worktrees = listed
         // Git lists the primary checkout first, so a tab opened on a linked worktree still
         // names the repository after its main folder.
         self.repoPath = listed.first?.path ?? canonical
@@ -787,7 +787,6 @@ final class RepoTab: ObservableObject, Identifiable {
             guard self.session === session else { return }
             worktreesRefreshTask = nil
             if var worktreeList {
-                worktreeList = Self.withoutReviewCopies(worktreeList, commonDir: commonDir)
                 // The shown checkout isn't counted by the sweep: its status already says.
                 if let index = worktreeList.firstIndex(where: { $0.path == activeCheckoutPath }) {
                     worktreeList[index].dirtyCount = UInt32(totalChangesCount)

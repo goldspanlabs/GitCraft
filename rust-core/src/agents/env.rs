@@ -92,10 +92,12 @@ impl std::fmt::Debug for ChildEnv {
 }
 
 impl ChildEnv {
+    #[cfg(test)]
     pub fn get(&self, name: &str) -> Option<&OsStr> {
         self.vars.get(name).map(OsString::as_os_str)
     }
 
+    #[cfg(test)]
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.vars.keys().map(String::as_str)
     }

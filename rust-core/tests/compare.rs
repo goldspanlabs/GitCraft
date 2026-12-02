@@ -37,7 +37,7 @@ fn branch_compare_uses_fork_point_and_pins_file_versions() {
         .unwrap();
     assert_eq!(result.merge_base_oid, fork);
     assert_eq!(result.base_oid, main);
-    assert_eq!(result.head_oid, topic);
+    assert_eq!(result.head_oid.as_deref(), Some(topic.as_str()));
     assert_eq!((result.ahead, result.behind), (1, 1));
     assert_eq!(
         files(&result),
@@ -53,20 +53,20 @@ fn branch_compare_uses_fork_point_and_pins_file_versions() {
     run_git(dir, &["branch", "-f", "topic", "main"]);
     let rename = result.files.iter().find(|file| file.status == "R").unwrap();
     let rename_diff = session
-        .get_compare_diff(fork.clone(), topic.clone(), rename.clone())
+        .get_compare_diff(fork.clone(), Some(topic.clone()), rename.clone())
         .unwrap();
     assert!(rename_diff
         .iter()
         .any(|row| row.text == "rename to new α [name].txt"));
     let pair = session
-        .get_compare_file_contents(fork.clone(), topic.clone(), rename.clone())
+        .get_compare_file_contents(fork.clone(), Some(topic.clone()), rename.clone())
         .unwrap();
     assert_eq!(pair.old_content.as_deref(), Some("alpha\n"));
     assert_eq!(pair.new_content, pair.old_content);
 
     let modified = result.files.iter().find(|file| file.status == "M").unwrap();
     let rows = session
-        .get_compare_diff(fork, topic, modified.clone())
+        .get_compare_diff(fork, Some(topic), modified.clone())
         .unwrap();
     assert!(rows
         .iter()

@@ -85,10 +85,6 @@ impl Adapter for ClaudeCodeAdapter {
         })
     }
 
-    fn review_tools_note(&self) -> &str {
-        "May read, list, and search files in the review's copy of the code. Nothing else."
-    }
-
     fn parse_line(&self, line: &str) -> Vec<LineEvent> {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
             return Vec::new();

@@ -3,25 +3,7 @@
 
 use std::path::Path;
 
-use crate::{git_cli, validation::canonical_or_given, GitCraftError};
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorktreeInfo {
-    /// Absolute path of the checkout's working directory.
-    pub path: String,
-    /// Short branch name (`main`, not `refs/heads/main`), or `None` when detached.
-    pub branch: Option<String>,
-    pub head_oid_hex: String,
-    /// The primary checkout that owns `.git/`. It is always listed first by git.
-    pub is_main: bool,
-    pub is_detached: bool,
-    pub is_locked: bool,
-    pub lock_reason: Option<String>,
-    /// The folder is gone, so git can prune this entry.
-    pub is_prunable: bool,
-    /// Number of entries in `git status` for this checkout. Zero when the folder is missing.
-    pub dirty_count: u32,
-}
+use crate::{git_cli, validation::canonical_or_given, GitCraftError, WorktreeInfo};
 
 /// One record of `git worktree list --porcelain -z`, before the checkout-level fields are
 /// filled in. Bare entries are dropped because GitCraft only opens non-bare repositories.
@@ -114,38 +96,67 @@ fn dirty_count(checkout: &Path) -> u32 {
     .unwrap_or(0)
 }
 
-/// Lists worktree entries from `git worktree list --porcelain -z` without querying
-/// per-checkout `git status`.
+/// Lists all worktree entries from `git worktree list --porcelain -z` without querying
+/// per-checkout `git status`, including internal review worktrees.
 pub(crate) fn list_entries(repo: &Path) -> Result<Vec<WorktreeInfo>, GitCraftError> {
     let output = git_cli::run(repo, &["worktree", "list", "--porcelain", "-z"])?;
     Ok(parse_porcelain(&output))
 }
 
-pub(crate) fn contains_path(repo: &Path, path: &str) -> Result<bool, GitCraftError> {
-    Ok(list_entries(repo)?
-        .iter()
-        .any(|worktree| worktree.path == path))
+/// True when `checkout_path` is inside the exclusion root either lexically or after
+/// resolving symlinks. Checking lexical containment first ensures that replacing a
+/// registered review folder with a symlink to another repository cannot escape exclusion
+/// and reach an unverified `git status` call.
+fn is_under_root(checkout_path: &str, raw_root: &Path, canonical_root: &Path) -> bool {
+    let checkout = Path::new(checkout_path);
+    checkout.starts_with(raw_root)
+        || checkout.starts_with(canonical_root)
+        || canonical_or_given(checkout).starts_with(canonical_root)
 }
 
-/// Lists worktrees with their dirty counts. The checkout at `skip` is not queried and keeps a
-/// count of zero, and neither is one under `untouched`: a review's copy of the code, where an
-/// agent works and where Git is run only after its checks (`verify_review_worktree`).
+/// Lists user-visible worktree entries without querying `git status` per checkout,
+/// excluding internal review copies under `exclude_root`.
+pub(crate) fn list_user_entries(
+    repo: &Path,
+    exclude_root: &Path,
+) -> Result<Vec<WorktreeInfo>, GitCraftError> {
+    let canonical_root = canonical_or_given(exclude_root);
+    Ok(list_entries(repo)?
+        .into_iter()
+        .filter(|worktree| !is_under_root(&worktree.path, exclude_root, &canonical_root))
+        .collect())
+}
+
+pub(crate) fn contains_path(
+    repo: &Path,
+    path: &str,
+    exclude_root: Option<&Path>,
+) -> Result<bool, GitCraftError> {
+    let entries = match exclude_root {
+        Some(root) => list_user_entries(repo, root)?,
+        None => list_entries(repo)?,
+    };
+    Ok(entries.iter().any(|worktree| worktree.path == path))
+}
+
+/// Lists user-visible worktrees with their dirty counts. The checkout at `skip` is not
+/// queried and keeps a count of zero. Checkouts under `exclude_root` (a review's copy of
+/// the code, where an agent works and Git is run only after `verify_review_worktree`) are
+/// omitted before any status query runs.
 pub(crate) fn list(
     repo: &Path,
     skip: Option<&Path>,
-    untouched: Option<&Path>,
+    exclude_root: Option<&Path>,
 ) -> Result<Vec<WorktreeInfo>, GitCraftError> {
-    let mut worktrees = list_entries(repo)?;
+    let mut worktrees = match exclude_root {
+        Some(root) => list_user_entries(repo, root)?,
+        None => list_entries(repo)?,
+    };
     // Git lists resolved paths, so the skipped one is compared in the same form.
     let skip = skip.map(canonical_or_given);
     let fill_dirty = |worktree: &mut WorktreeInfo| {
         let checkout = Path::new(&worktree.path);
-        let untouched = untouched.is_some_and(|root| checkout.starts_with(root));
-        if !worktree.is_prunable
-            && !untouched
-            && Some(checkout) != skip.as_deref()
-            && checkout.is_dir()
-        {
+        if !worktree.is_prunable && Some(checkout) != skip.as_deref() && checkout.is_dir() {
             worktree.dirty_count = dirty_count(checkout);
         }
     };

@@ -145,11 +145,6 @@ impl Adapter for CodexAdapter {
         Err("Codex cannot review safely with this version. Update it to 0.171.0 or later.".into())
     }
 
-    fn review_tools_note(&self) -> &str {
-        "May run commands that read the review's copy of the code and system files. It cannot \
-         write or reach the network."
-    }
-
     fn parse_line(&self, line: &str) -> Vec<LineEvent> {
         serde_json::from_str::<serde_json::Value>(line)
             .ok()

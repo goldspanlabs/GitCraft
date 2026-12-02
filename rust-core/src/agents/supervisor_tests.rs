@@ -10,7 +10,7 @@ use std::{
 };
 
 use super::{
-    adapters::{Adapter, AdapterRegistry, BuiltinAdapters, CommandSpec, Finished, LineEvent},
+    adapters::{Adapter, AdapterRegistry, CommandSpec, Finished, LineEvent},
     quick::test_support::{wait_until_gone, write_script},
     AgentAdapter, AgentError, AgentSupervisor, AgentTaskKind, EnvSource, EnvVar, RunEventKind,
     RunRequest, RunSnapshot, RunState, SupervisorLimits,

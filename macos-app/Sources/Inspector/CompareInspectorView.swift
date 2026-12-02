@@ -8,7 +8,8 @@ struct CompareInspectorView: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 if case .loaded(let summary) = tab.compareState {
-                    let destination = summary.headOid == "WORKTREE"
+                    let isWorkingTree = summary.headOid == nil
+                    let destination = isWorkingTree
                         ? "Working Tree" : Self.branchName(summary.targetRef)
                     Text("merge-base \(summary.mergeBaseOid.prefix(7)) → \(destination)")
                         .font(.headline)
@@ -17,7 +18,7 @@ struct CompareInspectorView: View {
                     Text("\(summary.ahead) ahead · \(summary.behind) behind")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
-                        .help(summary.headOid == "WORKTREE"
+                        .help(isWorkingTree
                               ? "HEAD relative to \(Self.branchName(summary.targetRef))"
                               : "Branch relative to HEAD")
                 } else {
@@ -92,7 +93,7 @@ struct CompareInspectorView: View {
                 markdownPreviewState: tab.compareMarkdownState,
                 repoRootPath: tab.activeCheckoutPath,
                 previewSession: tab.session,
-                previewCommitOid: summary.headOid == "WORKTREE" ? nil : summary.headOid,
+                previewCommitOid: summary.headOid,
                 previewBaseOid: summary.mergeBaseOid,
                 onToggleMarkdownPreview: { tab.toggleCompareMarkdown() }
             )

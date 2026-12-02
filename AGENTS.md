@@ -7,15 +7,15 @@ Guidance for coding agents working in this repository.
 GitCraft is a native macOS Git client. Git work happens in a Rust core; the UI is SwiftUI/AppKit.
 
 - `rust-core/` — Rust library (`gitcraft_core`). Git operations live here.
-  - `src/lib.rs`, `models.rs`, `status.rs`, `validation.rs`, `git_cli.rs`, `diff.rs`, `highlight.rs`, `watcher.rs` — core session, FFI models, CLI wrapper, status, diff, syntax highlighting, and watcher.
-  - `src/ops/` — mutating Git operations (`branches.rs`, `working.rs`, `sync.rs`, `tags_stash.rs`).
+  - `src/lib.rs`, `models.rs`, `status.rs`, `validation.rs`, `git_cli.rs`, `diff.rs`, `compare.rs`, `markdown.rs`, `worktree.rs`, `commit_message.rs`, `highlight.rs`, `watcher.rs` — core session, FFI models, CLI wrapper, status, diff/compare, Markdown rendering, worktrees, syntax highlighting, and watcher.
+  - `src/ops/` — mutating Git operations (`branches.rs`, `working.rs`, `sync.rs`, `force_push.rs`, `tags_stash.rs`, `worktrees.rs`, `squash.rs`, `reorder.rs`, `ignored_paths.rs`, `repo.rs`). All mutations serialize through `RepoSession::with_mutation_lock` (keyed by canonical `common_dir`).
   - `src/graph/` — commit graph traversal, lane layout, ref/branch/tag queries, and commit detail (`mod.rs`, `lanes.rs`, `refs.rs`, `detail.rs`).
-  - `src/gitcraft_core.udl` — UniFFI interface definition. The Swift bindings are generated from it.
+  - `src/gitcraft_core.udl` — UniFFI interface definition (`RepoSession` grouped by domain, plus `AgentSupervisor`). The Swift bindings are generated from it.
   - `src/bin/uniffi-bindgen` — binary used to generate the bindings.
-  - `src/review/` — branch reviews: the data model and file store, prompts and parsing, the review worktree and its safety checks, run lifecycle, exports. `src/agents/` runs the agent programs.
+  - `src/review/` — branch reviews: the data model and file store, prompts and parsing, the review worktree and its safety checks, run lifecycle, exports, and FFI adapters (`interface.rs`). `src/agents/` runs the agent programs (decoupled from repositories via `AgentSupervisor`).
   - `tests/` — Rust integration tests (with shared helpers in `tests/common/mod.rs`).
 - `macos-app/` — Swift package for the app.
-  - `Sources/` — UI and state organized by feature (`App/`, `State/`, `Graph/`, `Sidebar/`, `Inspector/`, `Sheets/`, `Components/`, `Settings/`, `Agents/`, `Review/`).
+  - `Sources/` — UI and state organized by feature (`App/`, `State/`, `Graph/`, `Sidebar/`, `Inspector/`, `Sheets/`, `Components/`, `Settings/`, `GitHub/`, `Agents/`, `Review/`). Background FFI work runs via `RepoTab.performMutation` / `RepoTab.loadInBackground`; undoable actions register via `UndoStep` in `State/Undo.swift`.
   - `Sources/Generated/` — **generated, gitignored. Do not edit or commit.** Regenerate with `make bindings`.
   - `Tests/` — Swift unit tests. `UITests/` — XcodeGen project for UI tests.
 - `.githooks/` — local git hooks (see below).

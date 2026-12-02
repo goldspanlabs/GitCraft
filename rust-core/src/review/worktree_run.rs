@@ -646,7 +646,7 @@ impl RepoSession {
             Err(err) => return Err(err.into()),
         }
         // One whose folder is gone is still registered with Git.
-        for checkout in self.list_worktree_entries()? {
+        for checkout in crate::worktree::list_entries(&self.path)? {
             let path = Path::new(&checkout.path);
             if path.parent() == Some(root.as_path()) {
                 found.extend(path.file_name().map(OsString::from));
@@ -673,7 +673,7 @@ impl RepoSession {
         let path_text = path.to_string_lossy().into_owned();
         let common_dir = PathBuf::from(self.common_dir());
         self.with_mutation_lock(|| {
-            if !crate::worktree::contains_path(&common_dir, &path_text)? {
+            if !crate::worktree::contains_path(&common_dir, &path_text, None)? {
                 return match fs::remove_dir_all(&path) {
                     Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err.into()),
                     _ => Ok(()),

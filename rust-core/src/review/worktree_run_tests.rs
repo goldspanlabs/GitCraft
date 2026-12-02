@@ -110,7 +110,7 @@ fn the_worktree_is_detached_at_the_head_locked_and_under_the_git_directory() {
         fs::read_to_string(tree.path().join("b.txt")).unwrap(),
         "bravo\n"
     );
-    let listed = f.session.list_worktree_entries().unwrap();
+    let listed = crate::worktree::list_entries(f.path()).unwrap();
     let entry = listed.iter().find(|w| !w.is_main).unwrap();
     assert!(entry.is_detached && entry.is_locked);
     assert_eq!(entry.lock_reason.as_deref(), Some(LOCK_REASON));
@@ -575,7 +575,7 @@ fn a_replaced_git_file_is_tampering_and_no_git_command_follows_it() {
     assert!(!ran.exists());
     f.session.remove_review_worktree(tree).unwrap();
     assert!(!ran.exists());
-    assert_eq!(f.session.list_worktree_entries().unwrap().len(), 1);
+    assert_eq!(crate::worktree::list_entries(f.path()).unwrap().len(), 1);
 }
 
 #[test]
@@ -591,7 +591,7 @@ fn a_worktree_that_is_gone_or_replaced_by_a_link_is_tampering() {
     f.session.remove_review_worktree(tree).unwrap();
     assert!(outside.path().join("precious.txt").exists());
     assert!(fs::symlink_metadata(&path).is_err());
-    assert_eq!(f.session.list_worktree_entries().unwrap().len(), 1);
+    assert_eq!(crate::worktree::list_entries(f.path()).unwrap().len(), 1);
 }
 
 #[test]
@@ -602,7 +602,7 @@ fn removing_a_changed_worktree_takes_it_and_its_registration_away() {
     put(tree.path(), "new.txt", "x");
     f.session.remove_review_worktree(tree).unwrap();
     assert!(!path.exists());
-    assert_eq!(f.session.list_worktree_entries().unwrap().len(), 1);
+    assert_eq!(crate::worktree::list_entries(f.path()).unwrap().len(), 1);
 }
 
 #[test]
@@ -715,21 +715,72 @@ fn listing_worktrees_does_not_run_git_in_a_review_copy() {
     put(tree.path(), "scratch.txt", "the agent's file\n");
     put(tree.path(), "b.txt", "changed by the agent\n");
 
+    let review_path = tree.path().canonicalize().unwrap();
+    let linked_path = linked.canonicalize().unwrap();
     for listed in [
         f.session.list_worktrees().unwrap(),
         f.session.list_worktrees_with_sibling_counts().unwrap(),
     ] {
-        let review = listed
-            .iter()
-            .find(|w| Path::new(&w.path) == tree.path().canonicalize().unwrap())
-            .expect("the copy is still listed, for the app to filter out");
-        assert_eq!(review.dirty_count, 0, "Git was run in the review copy");
+        assert!(
+            !listed.iter().any(|w| Path::new(&w.path) == review_path),
+            "internal review copy must be filtered out by the core"
+        );
         let mine = listed
             .iter()
-            .find(|w| Path::new(&w.path) == linked.canonicalize().unwrap())
+            .find(|w| Path::new(&w.path) == linked_path)
             .unwrap();
         assert!(mine.dirty_count > 0, "the user's worktree is still counted");
     }
+    assert!(
+        !f.session
+            .list_worktree_entries()
+            .unwrap()
+            .iter()
+            .any(|w| Path::new(&w.path) == review_path),
+        "internal review copy must be filtered out of entry listings too"
+    );
+}
+
+#[test]
+fn listing_worktrees_skips_a_review_folder_replaced_with_a_symlink() {
+    let f = fixture();
+    let tree = f.create();
+    let review_path = tree.path().canonicalize().unwrap();
+
+    // Another repository outside the exclusion root whose `core.fsmonitor` would touch a
+    // marker file if `git status` were ever run in it.
+    let outside = tempfile::tempdir().unwrap();
+    let other_repo = outside.path().join("other");
+    let marker = outside.path().join("fsmonitor-ran");
+    fs::create_dir(&other_repo).unwrap();
+    git(&other_repo, &["init", "-q"]);
+    git(
+        &other_repo,
+        &[
+            "config",
+            "core.fsmonitor",
+            &format!("touch '{}' && true", marker.display()),
+        ],
+    );
+
+    // Replace the registered review folder with a symlink to `other_repo`.
+    fs::remove_dir_all(&review_path).unwrap();
+    std::os::unix::fs::symlink(&other_repo, &review_path).unwrap();
+
+    for listed in [
+        f.session.list_worktrees().unwrap(),
+        f.session.list_worktrees_with_sibling_counts().unwrap(),
+        f.session.list_worktree_entries().unwrap(),
+    ] {
+        assert!(
+            !listed.iter().any(|w| Path::new(&w.path) == review_path),
+            "symlinked review copy must stay excluded from worktree listings"
+        );
+    }
+    assert!(
+        !marker.exists(),
+        "git status must never run through a symlinked review folder"
+    );
 }
 
 // Git's names are bytes. Two that are not valid text must not be read as the same name.
