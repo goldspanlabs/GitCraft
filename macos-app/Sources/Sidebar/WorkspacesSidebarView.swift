@@ -52,6 +52,7 @@ struct WorkspacesSidebarView: View {
                         let isSelected = workspace.path == tab.activeCheckoutPath
                         WorkspaceCardView(
                             workspace: workspace,
+                            defaultLabel: tab.defaultWorkspaceLabel(for: workspace),
                             isSelected: isSelected,
                             attention: tab.effectiveAttention(for: workspace),
                             runtime: tab.runtimeState(for: workspace.path),

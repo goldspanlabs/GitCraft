@@ -64,7 +64,7 @@ struct RenameWorkspaceSheet: View {
     private var subtitle: String {
         switch mode {
         case let .label(ws):
-            let fallback = ws.isMain ? "main checkout" : "slot \(ws.slot)"
+            let fallback = tab.defaultWorkspaceLabel(for: ws)
             return "Set a custom label shown below the branch name. Leave blank to restore “\(fallback)”."
         case let .branch(_, current):
             return "Renames local branch “\(current)” in place using git branch -m."
@@ -178,7 +178,7 @@ struct RenameWorkspaceSheet: View {
     private var fieldPlaceholder: String {
         switch mode {
         case let .label(ws):
-            return ws.isMain ? "main checkout" : "slot \(ws.slot)"
+            return tab.defaultWorkspaceLabel(for: ws)
         case .branch:
             return "new-branch-name"
         case .folder:

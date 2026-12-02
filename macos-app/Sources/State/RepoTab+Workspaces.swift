@@ -77,6 +77,26 @@ extension RepoTab {
         workspaces.first { $0.path == activeCheckoutPath }
     }
 
+    /// Best-effort default branch name for this repository (`main` or `master`).
+    var defaultMainBranchName: String? {
+        let localNames = Set(branches.filter { !$0.isRemote }.map(\.name))
+        if localNames.contains("main") { return "main" }
+        if localNames.contains("master") { return "master" }
+        let remoteNames = Set(branches.filter(\.isRemote).map(\.name))
+        if remoteNames.contains("origin/main") { return "main" }
+        if remoteNames.contains("origin/master") { return "master" }
+        return nil
+    }
+
+    /// Default label shown when a workspace has no user-defined custom label.
+    /// For the primary checkout (`slot 0`), defaults to the repo's main branch name.
+    func defaultWorkspaceLabel(for workspace: WorkspaceInfo) -> String {
+        guard workspace.isMain else {
+            return "slot \(workspace.slot)"
+        }
+        return defaultMainBranchName ?? workspace.branch ?? "main checkout"
+    }
+
     /// Returns a review badge for `workspace` only when there are open review comments or a
     /// completed review with zero open comments (Ready).
     func reviewBadge(for workspace: WorkspaceInfo) -> WorkspaceReviewBadge? {

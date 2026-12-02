@@ -9,6 +9,7 @@ import SwiftUI
 /// (`🟢:3002`), and `▶`/`■` service toggle when services are configured.
 struct WorkspaceCardView: View {
     let workspace: WorkspaceInfo
+    let defaultLabel: String
     let isSelected: Bool
     let attention: WorkspaceAttentionState
     let runtime: WorkspaceRuntimeState
@@ -42,7 +43,7 @@ struct WorkspaceCardView: View {
         if let label = workspace.label, !label.isEmpty {
             return label
         }
-        return workspace.isMain ? "main checkout" : "slot \(workspace.slot)"
+        return defaultLabel
     }
 
     var body: some View {
