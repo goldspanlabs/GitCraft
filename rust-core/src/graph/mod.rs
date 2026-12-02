@@ -83,6 +83,97 @@ pub(crate) type SharedGraphCache = Mutex<GraphCache>;
 
 type WalkStep = Result<(gix::ObjectId, CommitParents), GitCraftError>;
 
+struct TopoNode {
+    oid: gix::ObjectId,
+    parents: CommitParents,
+    commit_time: i64,
+}
+
+/// Topological commit iterator that keeps a merge commit's first-parent history directly
+/// underneath it before walking merged-in side branches.
+struct FirstParentTopoIter {
+    nodes: Vec<TopoNode>,
+    oid_to_idx: HashMap<gix::ObjectId, usize>,
+    indegrees: Vec<u32>,
+    stack: Vec<usize>,
+}
+
+impl FirstParentTopoIter {
+    fn new(
+        repo: &gix::Repository,
+        tips: Vec<gix::ObjectId>,
+        hidden: Vec<gix::ObjectId>,
+    ) -> Result<Self, GitCraftError> {
+        let walk = repo
+            .rev_walk(tips)
+            .with_hidden(hidden)
+            .sorting(gix::revision::walk::Sorting::ByCommitTime(
+                gix::traverse::commit::simple::CommitTimeOrder::NewestFirst,
+            ))
+            .all()
+            .map_err(GitCraftError::from_display)?;
+
+        let mut nodes = Vec::new();
+        let mut oid_to_idx = HashMap::new();
+        for entry in walk {
+            let info = entry.map_err(GitCraftError::from_display)?;
+            let idx = nodes.len();
+            oid_to_idx.insert(info.id, idx);
+            nodes.push(TopoNode {
+                oid: info.id,
+                parents: CommitParents::from_iter(info.parent_ids),
+                commit_time: info.commit_time.unwrap_or(0),
+            });
+        }
+
+        let mut indegrees = vec![0u32; nodes.len()];
+        for node in &nodes {
+            for &parent_oid in node.parents.iter() {
+                if let Some(&parent_idx) = oid_to_idx.get(&parent_oid) {
+                    indegrees[parent_idx] += 1;
+                }
+            }
+        }
+
+        let mut stack: Vec<usize> = (0..nodes.len()).filter(|&i| indegrees[i] == 0).collect();
+        // Sort ascending so the newest tip sits at the end (top of the LIFO stack).
+        stack.sort_by_key(|&i| (nodes[i].commit_time, std::cmp::Reverse(i)));
+
+        Ok(Self {
+            nodes,
+            oid_to_idx,
+            indegrees,
+            stack,
+        })
+    }
+}
+
+impl Iterator for FirstParentTopoIter {
+    type Item = WalkStep;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let idx = self.stack.pop()?;
+        let oid = self.nodes[idx].oid;
+        let parents = std::mem::replace(
+            &mut self.nodes[idx].parents,
+            CommitParents::from_iter(std::iter::empty()),
+        );
+
+        // Push newly-ready parents in reverse order so parents[0] sits on top of the LIFO
+        // stack and is walked immediately next.
+        for &parent_oid in parents.iter().rev() {
+            if let Some(&parent_idx) = self.oid_to_idx.get(&parent_oid) {
+                self.indegrees[parent_idx] -= 1;
+                if self.indegrees[parent_idx] == 0 {
+                    self.stack.push(parent_idx);
+                }
+            }
+        }
+
+        Some(Ok((oid, parents)))
+    }
+}
+
 fn start_walk<'repo>(
     repo: &'repo gix::Repository,
     tips: Vec<gix::ObjectId>,
@@ -105,23 +196,7 @@ fn start_walk<'repo>(
                     .map_err(GitCraftError::from_display)
             })))
         }
-        CommitSort::Topological => {
-            // Like `git log --topo-order`: a parent never appears before its children and
-            // commits of one line of history are not interleaved with another's.
-            let commit_graph = repo.commit_graph_if_enabled().ok().flatten();
-            let topo =
-                gix::traverse::commit::topo::Builder::from_iters(&repo.objects, tips, Some(hidden))
-                    .with_commit_graph(commit_graph)
-                    .sorting(gix::traverse::commit::topo::Sorting::TopoOrder)
-                    .parents(gix::traverse::commit::Parents::All)
-                    .build()
-                    .map_err(GitCraftError::from_display)?;
-            Ok(Box::new(topo.map(|entry| {
-                entry
-                    .map(|info| (info.id, CommitParents::from_iter(info.parent_ids)))
-                    .map_err(GitCraftError::from_display)
-            })))
-        }
+        CommitSort::Topological => Ok(Box::new(FirstParentTopoIter::new(repo, tips, hidden)?)),
     }
 }
 
@@ -1106,6 +1181,84 @@ mod tests {
         let tags = list_tags(&sync_repo).unwrap();
         assert_eq!(tags.len(), 1);
         assert_eq!(tags[0].name, "v0.1.0");
+    }
+
+    #[test]
+    fn topological_sort_keeps_first_parent_branch_above_merged_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+
+        let run_git = |args: &[&str], ts: i64| {
+            let date = format!("{ts} +0000");
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(p)
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+                .env("GIT_AUTHOR_DATE", &date)
+                .env("GIT_COMMITTER_DATE", &date)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&["init", "-b", "main"], 1_700_000_000);
+        std::fs::write(p.join("base.txt"), "base\n").unwrap();
+        run_git(&["add", "."], 1_700_000_000);
+        run_git(&["commit", "-m", "Base commit"], 1_700_000_001);
+
+        run_git(&["checkout", "-b", "feature"], 1_700_000_001);
+        std::fs::write(p.join("f1.txt"), "1\n").unwrap();
+        run_git(&["add", "."], 1_700_000_001);
+        run_git(&["commit", "-m", "Feature 1"], 1_700_000_002);
+        std::fs::write(p.join("f2.txt"), "2\n").unwrap();
+        run_git(&["add", "."], 1_700_000_002);
+        run_git(&["commit", "-m", "Feature 2"], 1_700_000_003);
+
+        // Newer commits on main merged into feature.
+        run_git(&["checkout", "main"], 1_700_000_003);
+        std::fs::write(p.join("m1.txt"), "1\n").unwrap();
+        run_git(&["add", "."], 1_700_000_003);
+        run_git(&["commit", "-m", "Main 1"], 1_700_000_004);
+        std::fs::write(p.join("m2.txt"), "2\n").unwrap();
+        run_git(&["add", "."], 1_700_000_004);
+        run_git(&["commit", "-m", "Main 2"], 1_700_000_005);
+
+        run_git(&["checkout", "feature"], 1_700_000_005);
+        run_git(
+            &["merge", "--no-ff", "main", "-m", "Merge main into feature"],
+            1_700_000_006,
+        );
+
+        let sync_repo = gix::ThreadSafeRepository::open(p).unwrap();
+        let rows = get_commit_graph(
+            &sync_repo,
+            &SharedGraphCache::default(),
+            0,
+            50,
+            None,
+            CommitSort::Topological,
+        )
+        .unwrap();
+        let summaries: Vec<&str> = rows.iter().map(|r| r.summary.as_str()).collect();
+        assert_eq!(
+            summaries,
+            [
+                "Merge main into feature",
+                "Feature 2",
+                "Feature 1",
+                "Main 2",
+                "Main 1",
+                "Base commit",
+            ]
+        );
     }
 
     #[test]
