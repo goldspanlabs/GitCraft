@@ -268,4 +268,89 @@ final class WorkspaceTerminalTests: XCTestCase {
         let dirty = "hello\u{04}\u{03}\u{1B}[31m world\u{7F}\u{9B}201~ café"
         XCTAssertEqual(PTYSession.sanitizeRawSingleLinePaste(dirty), "hello[31m world201~ café")
     }
+
+    func testTerminalDropHandlerShellEscapesPaths() {
+        XCTAssertEqual(
+            TerminalDropHandler.shellEscapePath("/Users/alice/repo/main.swift"),
+            "/Users/alice/repo/main.swift"
+        )
+        XCTAssertEqual(
+            TerminalDropHandler.shellEscapePath("/Users/alice/Desktop/Screenshot 2026 (1).png"),
+            "/Users/alice/Desktop/Screenshot\\ 2026\\ \\(1\\).png"
+        )
+        XCTAssertEqual(
+            TerminalDropHandler.shellEscapePath("/tmp/café 🎨/a'b\"c&d.txt"),
+            "/tmp/café\\ 🎨/a\\'b\\\"c\\&d.txt"
+        )
+        XCTAssertEqual(
+            TerminalDropHandler.shellEscapePath("/tmp/line1\nline2"),
+            "$'/tmp/line1\\nline2'"
+        )
+        XCTAssertEqual(
+            TerminalDropHandler.shellEscapePath("/tmp/nel\u{0085}file"),
+            "$'/tmp/nel\\xc2\\x85file'"
+        )
+    }
+
+    func testTerminalDropHandlerExtractsFileURLsAndPrefersThemOverImageData() throws {
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gitcraft-drop-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let fileA = URL(fileURLWithPath: "/tmp/first file.png")
+        let fileB = URL(fileURLWithPath: "/tmp/second.txt")
+        pb.clearContents()
+        pb.writeObjects([fileA as NSURL, fileB as NSURL])
+        pb.setData(Data([0x89, 0x50, 0x4E, 0x47]), forType: .png)
+
+        XCTAssertTrue(TerminalDropHandler.canAcceptDrag(from: pb))
+        let extracted = TerminalDropHandler.extractDropText(from: pb, tempDirectory: tempDir)
+        XCTAssertEqual(extracted, "/tmp/first\\ file.png /tmp/second.txt ")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempDir.path))
+    }
+
+    func testTerminalDropHandlerMaterializesRawImageDataToTempFile() throws {
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gitcraft-drop-img-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let image = NSImage(size: NSSize(width: 2, height: 2))
+        image.lockFocus()
+        NSColor.red.setFill()
+        NSRect(x: 0, y: 0, width: 2, height: 2).fill()
+        image.unlockFocus()
+        let tiffData = try XCTUnwrap(image.tiffRepresentation)
+
+        pb.clearContents()
+        pb.setData(tiffData, forType: .tiff)
+
+        XCTAssertTrue(TerminalDropHandler.canAcceptDrag(from: pb))
+        let extracted = try XCTUnwrap(
+            TerminalDropHandler.extractDropText(from: pb, tempDirectory: tempDir)
+        )
+        XCTAssertTrue(extracted.hasSuffix(".png "))
+        let droppedPath = String(extracted.dropLast())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: droppedPath))
+    }
+
+    func testTerminalDropHandlerExtractsURLsTextAndRejectsInternalGitDrags() {
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+
+        pb.clearContents()
+        pb.setString("echo hello", forType: .string)
+        XCTAssertTrue(TerminalDropHandler.canAcceptDrag(from: pb))
+        XCTAssertEqual(TerminalDropHandler.extractDropText(from: pb), "echo hello")
+
+        pb.clearContents()
+        pb.setData(Data("{}".utf8), forType: GitDragPayload.pasteboardType)
+        XCTAssertFalse(TerminalDropHandler.canAcceptDrag(from: pb))
+        XCTAssertNil(TerminalDropHandler.extractDropText(from: pb))
+    }
 }

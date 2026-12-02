@@ -832,6 +832,7 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
     private let createdAt = Date()
     private var pendingStartupPastes: [(text: String, pressEnter: Bool)] = []
     private var startupFlushTask: Task<Void, Never>?
+    private var dropHighlightOverlay: TerminalDropHighlightOverlay?
 
     override var acceptsFirstResponder: Bool { true }
 
@@ -851,6 +852,7 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
             workspaceEnv: workspaceEnv,
             initialCommand: initialCommand
         )
+        registerForDraggedTypes(TerminalDropHandler.supportedPasteboardTypes)
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(windowDidChangeScreen(_:)),
@@ -1643,6 +1645,65 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
         }
         scrollMods |= (momentum << 1)
         ghostty_surface_mouse_scroll(surface, x, y, scrollMods)
+    }
+
+    // MARK: - Drag & Drop
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard TerminalDropHandler.canAcceptDrag(from: sender.draggingPasteboard) else {
+            setDropHighlightVisible(false)
+            return []
+        }
+        setDropHighlightVisible(true)
+        return .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard TerminalDropHandler.canAcceptDrag(from: sender.draggingPasteboard) else {
+            setDropHighlightVisible(false)
+            return []
+        }
+        setDropHighlightVisible(true)
+        return .copy
+    }
+
+    override func draggingExited(_: NSDraggingInfo?) {
+        setDropHighlightVisible(false)
+    }
+
+    override func draggingEnded(_: NSDraggingInfo) {
+        setDropHighlightVisible(false)
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        TerminalDropHandler.canAcceptDrag(from: sender.draggingPasteboard)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        setDropHighlightVisible(false)
+        guard let text = TerminalDropHandler.extractDropText(from: sender.draggingPasteboard),
+              !text.isEmpty
+        else { return false }
+
+        window?.makeFirstResponder(self)
+        onFocusOrInput?()
+        return pasteText(text, pressEnter: false)
+    }
+
+    private func setDropHighlightVisible(_ visible: Bool) {
+        if visible {
+            if let overlay = dropHighlightOverlay {
+                overlay.frame = bounds
+                overlay.isHidden = false
+            } else {
+                let overlay = TerminalDropHighlightOverlay(frame: bounds)
+                addSubview(overlay)
+                dropHighlightOverlay = overlay
+            }
+        } else {
+            dropHighlightOverlay?.removeFromSuperview()
+            dropHighlightOverlay = nil
+        }
     }
 
     // MARK: - Context Menu
