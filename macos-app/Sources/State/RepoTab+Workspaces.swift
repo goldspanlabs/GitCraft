@@ -247,8 +247,20 @@ extension RepoTab {
             // Execute prepared service teardown BEFORE the throwing branch rename so a failed
             // rename can never leave services stuck in `.stopping`.
             stopCleanup?()
+            // Fail fast before mutating Git refs if the destination folder already exists.
+            if FileManager.default.fileExists(atPath: newPath) {
+                throw GitCraftError.Message(msg: "Destination folder already exists: \(newPath)")
+            }
             try session.renameBranch(oldName: oldName, newName: newName)
-            let movedPath = try session.moveWorktree(path: oldPath, newPath: newPath)
+            let movedPath: String
+            do {
+                movedPath = try session.moveWorktree(path: oldPath, newPath: newPath)
+            } catch {
+                // Roll back the branch rename (and its local review branch sync) so a failed
+                // worktree move never leaves partially committed state behind.
+                try? session.renameBranch(oldName: newName, newName: oldName)
+                throw error
+            }
             movedPathBox.value = movedPath
             if wasActive {
                 nextSessionBox.value = try RepoSession(path: movedPath)

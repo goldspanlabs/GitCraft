@@ -138,8 +138,10 @@ final class PTYSession: ObservableObject, Identifiable {
                 let forked = forkpty(&master, nil, nil, &ws)
                 if forked == 0 {
                     // Strictly async-signal-safe path in child process.
-                    if let cWorktree {
-                        _ = chdir(cWorktree)
+                    // Fail immediately if the workspace directory vanished or is inaccessible so
+                    // we never execute a trusted command in the app's inherited working directory.
+                    guard let cWorktree, chdir(cWorktree) == 0 else {
+                        _exit(126)
                     }
                     if let cShell, let argvBase = argvBuf.baseAddress, let envpBase = envpBuf.baseAddress {
                         execve(cShell, argvBase, envpBase)

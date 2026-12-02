@@ -367,7 +367,7 @@ struct ReviewPaneView: View {
                     )
                     return
                 }
-                guard let payload = await reviews.prepareTerminalPayload() else { return }
+                guard let payload = await reviews.prepareTerminalPayload(reviewID: reviewID) else { return }
                 if tab.activeCheckoutPath != targetPath {
                     tab.switchCheckout(to: targetPath)
                 }

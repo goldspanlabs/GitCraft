@@ -699,8 +699,8 @@ final class ReviewTabModel: ObservableObject {
 
     /// Prepares the Zero-MCP Send to Terminal (`⌘↩`) payload (inline for short reviews, or
     /// `<git-common-dir>/gitcraft/reviews/<id>/open-comments.md` + 1-line instruction for larger ones).
-    func prepareTerminalPayload(commentIDs: [String]? = nil) async -> ReviewTerminalPayload? {
-        guard let id = shownID else { return nil }
+    func prepareTerminalPayload(reviewID: String? = nil, commentIDs: [String]? = nil) async -> ReviewTerminalPayload? {
+        guard let id = reviewID ?? shownID else { return nil }
         failure = nil
         // Ensure any in-flight comment status changes, replies, or decisions are persisted first.
         for save in Array(saves.values) { _ = await save.result }
