@@ -128,7 +128,7 @@ struct RenameWorkspaceSheet: View {
                 TextField(fieldPlaceholder, text: $inputText)
                     .textFieldStyle(.roundedBorder)
                     .focused($isFocused)
-                    .frame(width: 380)
+                    .frame(minWidth: 380, maxWidth: .infinity)
                     .onChange(of: inputText) { _, newValue in
                         if case .branch = mode,
                            let replacement = BranchSpaceReplacement.current.replacement,
@@ -154,7 +154,7 @@ struct RenameWorkspaceSheet: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
                             .truncationMode(.middle)
-                            .frame(width: 380, alignment: .leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
 
@@ -165,9 +165,10 @@ struct RenameWorkspaceSheet: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                         .truncationMode(.middle)
-                        .frame(width: 380, alignment: .leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .onAppear {
             isFocused = true
