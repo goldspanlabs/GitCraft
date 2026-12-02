@@ -176,6 +176,7 @@ final class RepoTab: ObservableObject, Identifiable {
     /// Mirrors `reviewTab.hasReviews`, for the views that only need to know there is a tab.
     @Published private(set) var hasReviews = false
     private var reviewsObserver: AnyCancellable?
+    private var reviewScopeObserver: AnyCancellable?
     /// Which of a single commit's two views the bottom pane shows.
     @Published var commitPane = BottomPaneTab.changes
     /// Whether the draft has no summary to commit, the one thing about the message that the
@@ -326,6 +327,13 @@ final class RepoTab: ObservableObject, Identifiable {
             .map { !$0.isEmpty }
             .removeDuplicates()
             .sink { [weak self] in self?.hasReviews = $0 }
+        // Each workspace shows only its own reviews: the published values are the new ones.
+        reviewScopeObserver = Publishers.CombineLatest3($activeCheckoutPath, $currentBranch, $worktrees)
+            .map { checkout, branch, worktrees in
+                RepoTab.reviewScope(checkout: checkout, branch: branch, worktrees: worktrees)
+            }
+            .removeDuplicates()
+            .sink { [weak self] in self?.reviewTab.setScope($0) }
         // Copies of the code left by reviews cancelled as the app last quit. Removing them
         // can take long, so nothing waits for it.
         Task.detached(priority: .utility) {

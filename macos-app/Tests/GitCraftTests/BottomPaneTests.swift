@@ -158,6 +158,7 @@ final class BottomPaneTests: XCTestCase {
             base: ReviewRefChoice(name: "main", kind: .local),
             settings: tab.session.readReview(reviewId: older).review.settings)
         await tab.reviewTab.reload()
+        tab.reviewTab.claim(newer.id)
 
         _ = try await openingShownReview {
             await tab.reviewTab.show(newer.id)
@@ -192,7 +193,7 @@ final class BottomPaneTests: XCTestCase {
         try await waitFor("the review") { reopened.hasReviews }
     }
 
-    func testSwitchingCheckoutKeepsTheReviews() async throws {
+    func testSwitchingCheckoutScopesTheReviewTabToItsWorkspace() async throws {
         let linked = root.appendingPathComponent("linked", isDirectory: true)
         try git(["worktree", "add", "-q", "--detach", linked.path], in: repo)
         tab.reviewTab.isSelected = true
@@ -200,12 +201,11 @@ final class BottomPaneTests: XCTestCase {
 
         tab.switchCheckout(to: linked.path)
         XCTAssertFalse(tab.session === before)
-        try await waitFor("the review in the other checkout") {
-            if case .loaded = tab.reviewTab.content { return true }
-            return false
-        }
+        XCTAssertFalse(tab.hasReviews)
+        XCTAssertFalse(tab.reviewTab.isSelected)
 
+        tab.switchCheckout(to: repo.path)
+        try await waitFor("the review in the original checkout") { tab.hasReviews }
         XCTAssertTrue(tab.hasReviews)
-        XCTAssertTrue(tab.reviewTab.isSelected)
     }
 }

@@ -38,9 +38,14 @@ final class ReviewTabModel: ObservableObject {
 
     /// The review shown last, for each repository.
     static let shownKey = "shownReviews"
+    /// For each repository, the checkout each review was opened from, by review, when that
+    /// was not the checkout's own branch.
+    static let originsKey = "reviewOrigins"
 
-    /// The saved reviews, newest first.
+    /// The saved reviews this checkout shows, newest first.
     @Published private(set) var summaries: [ReviewSummary] = []
+    /// All of the repository's saved reviews, whichever checkout they belong to, newest first.
+    @Published private(set) var allSummaries: [ReviewSummary] = []
     @Published private(set) var shownID: String?
     @Published private(set) var content = Content.none
     /// Why the last change was refused.
@@ -82,6 +87,8 @@ final class ReviewTabModel: ObservableObject {
     /// over from something chosen since.
     private(set) var navigation = 0
 
+    /// Which reviews `summaries` holds. Nil holds them all.
+    private(set) var scope: ReviewScope?
     private var session: RepoSession
     private let defaults: UserDefaults
     private let loader: Loader
@@ -180,6 +187,81 @@ final class ReviewTabModel: ObservableObject {
         content = .none
     }
 
+    /// Shows only the reviews of `scope`, the workspace and branch the tab is on.
+    func setScope(_ scope: ReviewScope?) {
+        guard scope != self.scope else { return }
+        self.scope = scope
+        beginNavigation()
+        // At once, so that another workspace's review never shows while the list is read again.
+        if applyScope(), isSelected {
+            // The shown review may be another one now.
+            Task { await load() }
+        }
+    }
+
+    /// The workspace and branch each review was opened from, for this repository.
+    private var origins: [String: ReviewOrigin] {
+        let raw = defaults.dictionary(forKey: Self.originsKey)?[session.commonDir()]
+            as? [String: [String: String]] ?? [:]
+        var parsed: [String: ReviewOrigin] = [:]
+        for (id, entry) in raw {
+            if let origin = ReviewOrigin(dictionary: entry) {
+                parsed[id] = origin
+            }
+        }
+        return parsed
+    }
+
+    private func setOrigins(_ origins: [String: ReviewOrigin]) {
+        var all = defaults.dictionary(forKey: Self.originsKey) ?? [:]
+        all[session.commonDir()] = origins.isEmpty ? nil : origins.mapValues(\.dictionary)
+        defaults.set(all, forKey: Self.originsKey)
+    }
+
+    /// Makes a review opened here belong to this workspace and branch, unless it is of the branch
+    /// checked out here, which it already belongs to.
+    func claim(_ id: String) {
+        guard let scope, let summary = allSummaries.first(where: { $0.id == id }) else { return }
+        guard !scope.isOnBranch(summary) else { return }
+        var origins = self.origins
+        let origin = ReviewOrigin(checkout: scope.checkout, branch: scope.branch)
+        guard origins[id] != origin else { return }
+        origins[id] = origin
+        setOrigins(origins)
+        _ = applyScope()
+    }
+
+    /// Narrows the list to the scope and picks what shows from it. False when nothing does.
+    private func applyScope() -> Bool {
+        let origins = self.origins
+        let scoped = scope.map { scope in allSummaries.filter { scope.includes($0, origins: origins) } }
+            ?? allSummaries
+        if scoped != summaries { summaries = scoped }
+        guard !scoped.isEmpty else {
+            endSince(restoring: false)
+            generation += 1
+            readFrom = nil
+            if shownID != nil { shownID = nil }
+            if selectedPath != nil { selectedPath = nil }
+            if content != .none { content = .none }
+            if isSelected { isSelected = false }
+            return false
+        }
+        let remembered = defaults.dictionary(forKey: Self.shownKey)?[session.commonDir()] as? String
+        let next = [shownID, remembered].compactMap { $0 }.first { id in
+            scoped.contains { $0.id == id }
+        } ?? scoped[0].id
+        if next != shownID {
+            endSince(restoring: false)
+            generation += 1
+            shownID = next
+            selectedPath = nil
+            touchedCommentIDs = []
+            content = .none
+        }
+        return true
+    }
+
     /// Reads which reviews there are, and the shown one while the tab is selected, if it or
     /// its branch changed since it was last read. `force` reads it whatever the records say.
     func reload(branchTips: [String: String]? = nil, force: Bool = false) async {
@@ -209,10 +291,12 @@ final class ReviewTabModel: ObservableObject {
         guard let listed else { return }
         // One that cannot be listed is looked for again at the next reload.
         let left = await Task.detached(operation: { try? session.abandonedReviewWorktrees() }).value
-        // Nothing is awaited from here until the shown review is chosen, so the list is never
-        // seen without it.
-        if listed != summaries { summaries = listed }
+        if listed != allSummaries { allSummaries = listed }
         if let left, left != leftovers { leftovers = left }
+        // Forget where deleted reviews were opened from.
+        let origins = self.origins
+        let kept = origins.filter { id, _ in listed.contains { $0.id == id } }
+        if kept.count != origins.count { setOrigins(kept) }
         // Refresh authoritative `.ready` phases for active reviews independently of whether the
         // review pane is currently open, so Ready badges survive relaunch and clear if a branch moves.
         let candidateIDs = listed
@@ -228,27 +312,9 @@ final class ReviewTabModel: ObservableObject {
             return ready
         }.value
         if refreshedReady != readyReviewIDs { readyReviewIDs = refreshedReady }
-        guard !listed.isEmpty else {
-            endSince(restoring: false)
-            generation += 1
-            readFrom = nil
-            if shownID != nil { shownID = nil }
-            if selectedPath != nil { selectedPath = nil }
-            if content != .none { content = .none }
-            if isSelected { isSelected = false }
-            return
-        }
-        let remembered = defaults.dictionary(forKey: Self.shownKey)?[session.commonDir()] as? String
-        let next = [shownID, remembered].compactMap { $0 }.first { id in
-            listed.contains { $0.id == id }
-        } ?? listed[0].id
-        if next != shownID {
-            endSince(restoring: false)
-            generation += 1
-            shownID = next
-            selectedPath = nil
-            content = .none
-        }
+        // The list and the shown review change in one step, so the list is never seen
+        // without it.
+        guard applyScope() else { return }
         let force = forced
         forced = false
         guard isSelected else {

@@ -101,7 +101,7 @@ extension RepoTab {
     /// completed review with zero open comments (Ready).
     func reviewBadge(for workspace: WorkspaceInfo) -> WorkspaceReviewBadge? {
         guard let branch = workspace.branch, !branch.isEmpty else { return nil }
-        guard let summary = reviewTab.summaries.first(where: {
+        guard let summary = reviewTab.allSummaries.first(where: {
             $0.state == .active && $0.branch == branch
         }) else {
             return nil
@@ -119,7 +119,7 @@ extension RepoTab {
     func hasActiveReviewRun(for workspace: WorkspaceInfo) -> Bool {
         guard let branch = workspace.branch, !branch.isEmpty else { return false }
         let matchingIDs = Set(
-            reviewTab.summaries
+            reviewTab.allSummaries
                 .filter { $0.state == .active && $0.branch == branch }
                 .map(\.id)
         )
