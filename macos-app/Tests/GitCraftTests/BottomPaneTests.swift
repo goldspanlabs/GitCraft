@@ -49,11 +49,27 @@ final class BottomPaneTests: XCTestCase {
     }
 
     func testTheBarsTabs() {
-        XCTAssertEqual(BottomPaneTab.tabs(singleCommit: false, hasReviews: false), [])
-        XCTAssertEqual(BottomPaneTab.tabs(singleCommit: true, hasReviews: false), [.commit, .changes])
         XCTAssertEqual(
-            BottomPaneTab.tabs(singleCommit: true, hasReviews: true), [.commit, .changes, .review])
-        XCTAssertEqual(BottomPaneTab.tabs(singleCommit: false, hasReviews: true), [.changes, .review])
+            BottomPaneTab.tabs(context: .workingChanges, hasReviews: false),
+            [.changes, .terminal]
+        )
+        XCTAssertEqual(
+            BottomPaneTab.tabs(context: .workingChanges, hasReviews: true),
+            [.changes, .terminal, .review]
+        )
+        XCTAssertEqual(
+            BottomPaneTab.tabs(context: .singleCommit, hasReviews: false),
+            [.commit, .changes]
+        )
+        XCTAssertEqual(
+            BottomPaneTab.tabs(context: .singleCommit, hasReviews: true),
+            [.commit, .changes, .review]
+        )
+        XCTAssertEqual(BottomPaneTab.tabs(context: .other, hasReviews: false), [])
+        XCTAssertEqual(
+            BottomPaneTab.tabs(context: .other, hasReviews: true),
+            [.changes, .review]
+        )
     }
 
     func testTheViewMenuCanResizeAnyPaneThatHasATabBar() async throws {
@@ -62,9 +78,11 @@ final class BottomPaneTests: XCTestCase {
 
         await tab.reviewTab.delete(try XCTUnwrap(tab.reviewTab.shownID))
 
-        XCTAssertFalse(tab.canResizeBottomPanel, "Working Changes, with none")
+        XCTAssertTrue(tab.canResizeBottomPanel, "Working Changes always has a tab bar")
         tab.selectCommitFromTable(tab.commits[0])
         XCTAssertTrue(tab.canResizeBottomPanel, "a commit")
+        tab.selectCommitsFromTable(tab.commits)
+        XCTAssertFalse(tab.canResizeBottomPanel, "several commits, with no review")
     }
 
     func testChoosingInTheGraphLeavesTheReviewPane() async throws {

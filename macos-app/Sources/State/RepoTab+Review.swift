@@ -26,14 +26,15 @@ extension RepoTab {
         guard asked == reviewTab.navigation, reviewTab.hasReviews else { return }
         defaults.set(false, forKey: BottomPanelDefaults.collapsedKey)
         defaults.set(true, forKey: BottomPanelDefaults.maximizedKey)
+        leaveTerminalTab()
         reviewTab.isSelected = true
         await reviewTab.show(id)
     }
 
     /// Whether the bottom pane can be collapsed or maximized: where it has a tab bar to restore
-    /// it from, which is a selected commit's, or any view once there is a review.
+    /// it from (Working Changes, a selected commit, or any view once there is a review).
     var canResizeBottomPanel: Bool {
-        selectedCommit != nil || hasReviews
+        (!compareState.isActive && selectedCommits.isEmpty) || hasReviews
     }
 
     /// The sidebar's entry for `branch`. Nil with AI features off.

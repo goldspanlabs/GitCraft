@@ -38,36 +38,46 @@ struct InspectorView: View {
         _reviews = ObservedObject(wrappedValue: tab.reviewTab)
     }
 
+    private var paneContext: BottomPaneContext {
+        if tab.compareState.isActive || !tab.selectedCommits.isEmpty {
+            return .other
+        }
+        return tab.selectedCommit == nil ? .workingChanges : .singleCommit
+    }
+
     private var isSingleCommit: Bool {
-        !tab.compareState.isActive && tab.selectedCommits.isEmpty && tab.selectedCommit != nil
+        paneContext == .singleCommit
+    }
+
+    private var isWorkingChanges: Bool {
+        paneContext == .workingChanges
     }
 
     private var tabs: [BottomPaneTab] {
-        BottomPaneTab.tabs(singleCommit: isSingleCommit, hasReviews: reviews.hasReviews)
+        BottomPaneTab.tabs(context: paneContext, hasReviews: reviews.hasReviews)
     }
 
     private var selection: Binding<BottomPaneTab> {
         Binding(
             get: {
                 if reviews.isSelected && reviews.hasReviews { return .review }
-                if tab.isTerminalTabSelected { return .terminal }
+                if tab.isTerminalTabSelected && isWorkingChanges { return .terminal }
                 return isSingleCommit ? tab.commitPane : .changes
             },
             set: { chosen in
                 switch chosen {
                 case .review:
-                    tab.isTerminalTabSelected = false
-                    tab.terminalFocusToken = nil
+                    tab.leaveTerminalTab()
                     reviews.beginNavigation()
                     reviews.isSelected = true
                 case .terminal:
+                    guard isWorkingChanges else { return }
                     reviews.leave()
                     tab.isTerminalTabSelected = true
                     tab.requestTerminalFocus()
                 case .commit, .changes:
                     reviews.leave()
-                    tab.isTerminalTabSelected = false
-                    tab.terminalFocusToken = nil
+                    tab.leaveTerminalTab()
                     if isSingleCommit { tab.commitPane = chosen }
                 }
             })
@@ -81,7 +91,7 @@ struct InspectorView: View {
             }
             if reviews.isSelected && reviews.hasReviews {
                 ReviewPaneView(tab: tab)
-            } else if tab.isTerminalTabSelected {
+            } else if tab.isTerminalTabSelected && isWorkingChanges {
                 GhosttyTerminalView(tab: tab)
             } else {
                 selectionView

@@ -24,6 +24,7 @@ extension RepoTab {
         selectedCommits = rows
         guard !isSameSelection else { return }
         reviewTab.leave()
+        leaveTerminalTab()
         selectedCommit = nil
         commitDetail = nil
         loadedDetailOid = nil

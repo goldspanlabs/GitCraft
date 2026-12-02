@@ -1,5 +1,12 @@
 import SwiftUI
 
+/// Which inspector selection drives the bottom pane's tab bar.
+enum BottomPaneContext: Equatable {
+    case workingChanges
+    case singleCommit
+    case other
+}
+
 /// The views the bottom pane can show. Which are offered depends on what is selected, and on
 /// whether the repository has a review.
 enum BottomPaneTab: String {
@@ -8,9 +15,18 @@ enum BottomPaneTab: String {
     case terminal = "Terminal"
     case review = "Review"
 
-    /// The bar's tabs. `Terminal` sits right after `Changes` for both Commit and Working Changes.
-    static func tabs(singleCommit: Bool, hasReviews: Bool) -> [BottomPaneTab] {
-        var result: [BottomPaneTab] = singleCommit ? [.commit, .changes, .terminal] : [.changes, .terminal]
+    /// The bar's tabs. `Terminal` is offered only for Working Changes; single commits offer
+    /// `Commit` and `Changes`; compare/multi-commit only show a bar when a review exists.
+    static func tabs(context: BottomPaneContext, hasReviews: Bool) -> [BottomPaneTab] {
+        var result: [BottomPaneTab]
+        switch context {
+        case .workingChanges:
+            result = [.changes, .terminal]
+        case .singleCommit:
+            result = [.commit, .changes]
+        case .other:
+            result = hasReviews ? [.changes] : []
+        }
         if hasReviews {
             result.append(.review)
         }

@@ -225,6 +225,7 @@ extension RepoTab {
     /// Shows a commit the person asked for from outside the graph.
     func scrollToCommit(oidHex: String) {
         reviewTab.leave()
+        leaveTerminalTab()
         showCommit(oidHex: oidHex)
     }
 
@@ -389,6 +390,7 @@ extension RepoTab {
         // after a reload, leaves the pane alone.
         if commit?.oidHex != selectedCommit?.oidHex || !selectedCommits.isEmpty {
             reviewTab.leave()
+            leaveTerminalTab()
         }
         selectCommit(commit)
     }

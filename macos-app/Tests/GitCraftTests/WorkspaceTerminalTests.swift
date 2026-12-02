@@ -5,23 +5,75 @@ import XCTest
 
 @MainActor
 final class WorkspaceTerminalTests: XCTestCase {
-    func testBottomPaneTabsAlwaysPlaceTerminalRightAfterChanges() {
+    func testBottomPaneTabsShowTerminalOnlyForWorkingChanges() {
         XCTAssertEqual(
-            BottomPaneTab.tabs(singleCommit: false, hasReviews: false),
+            BottomPaneTab.tabs(context: .workingChanges, hasReviews: false),
             [.changes, .terminal]
         )
         XCTAssertEqual(
-            BottomPaneTab.tabs(singleCommit: false, hasReviews: true),
+            BottomPaneTab.tabs(context: .workingChanges, hasReviews: true),
             [.changes, .terminal, .review]
         )
         XCTAssertEqual(
-            BottomPaneTab.tabs(singleCommit: true, hasReviews: false),
-            [.commit, .changes, .terminal]
+            BottomPaneTab.tabs(context: .singleCommit, hasReviews: false),
+            [.commit, .changes]
         )
         XCTAssertEqual(
-            BottomPaneTab.tabs(singleCommit: true, hasReviews: true),
-            [.commit, .changes, .terminal, .review]
+            BottomPaneTab.tabs(context: .singleCommit, hasReviews: true),
+            [.commit, .changes, .review]
         )
+        XCTAssertEqual(
+            BottomPaneTab.tabs(context: .other, hasReviews: false),
+            []
+        )
+        XCTAssertEqual(
+            BottomPaneTab.tabs(context: .other, hasReviews: true),
+            [.changes, .review]
+        )
+    }
+
+    func testTerminalSelectionClearsOnCommitOrCompareAndOpenTerminalReturnsToWorkingChanges() async throws {
+        let dir = temporaryFolderURL("terminal-tab-selection")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        try makeTestRepository(at: dir)
+        try "second\n".write(to: dir.appendingPathComponent("b.txt"), atomically: true, encoding: .utf8)
+        try git(["add", "b.txt"], in: dir)
+        try git(["commit", "-m", "Second commit"], in: dir)
+
+        let tab = try RepoTab(url: dir)
+        tab.refresh()
+        let deadline = Date().addingTimeInterval(10)
+        while tab.commits.count < 2 && Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let commits = tab.commits
+        XCTAssertGreaterThanOrEqual(commits.count, 2)
+
+        tab.openTerminalTab()
+        XCTAssertTrue(tab.isTerminalTabSelected)
+
+        tab.selectCommitFromTable(commits[0])
+        XCTAssertFalse(tab.isTerminalTabSelected)
+        XCTAssertNil(tab.terminalFocusToken)
+
+        tab.openTerminalTab()
+        XCTAssertTrue(tab.isTerminalTabSelected)
+        XCTAssertNil(tab.selectedCommit)
+
+        tab.selectCommitsFromTable(Array(commits.prefix(2)))
+        XCTAssertFalse(tab.isTerminalTabSelected)
+
+        tab.openTerminalTab()
+        XCTAssertTrue(tab.isTerminalTabSelected)
+        XCTAssertTrue(tab.selectedCommits.isEmpty)
+
+        tab.startCompare(.branch("HEAD"))
+        XCTAssertFalse(tab.isTerminalTabSelected)
+
+        tab.openTerminalTab()
+        XCTAssertTrue(tab.isTerminalTabSelected)
+        XCTAssertFalse(tab.compareState.isActive)
     }
 
     func testOSCParserHandlesNotificationsProgressAndCWDAcrossSplitChunks() {

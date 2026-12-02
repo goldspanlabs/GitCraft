@@ -159,11 +159,25 @@ extension RepoTab {
     }
 
     /// Opens the bottom pane's `Terminal` tab (uncollapsing the bottom pane if needed).
+    /// Because `Terminal` only lives under Working Changes, any commit or compare selection is
+    /// cleared first so the tab is visible.
     func openTerminalTab(defaults: UserDefaults = .standard) {
+        if compareState.isActive {
+            closeCompare()
+        }
+        if selectedCommit != nil || !selectedCommits.isEmpty {
+            selectCommit(nil)
+        }
         reviewTab.leave()
         isTerminalTabSelected = true
         requestTerminalFocus()
         defaults.set(false, forKey: BottomPanelDefaults.collapsedKey)
+    }
+
+    /// Leaves the `Terminal` tab without touching other bottom-pane selections.
+    func leaveTerminalTab() {
+        isTerminalTabSelected = false
+        terminalFocusToken = nil
     }
 
     /// Requests AppKit keyboard focus for the active workspace's focused terminal pane.
