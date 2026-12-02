@@ -16,9 +16,13 @@ final class GhosttyAppRuntime {
 
     private(set) var app: ghostty_app_t?
     private var config: ghostty_config_t?
+    private var configPath: String?
     private var configDirectory: URL?
     private var tickScheduled = false
-    private var currentColorScheme: ghostty_color_scheme_e = GHOSTTY_COLOR_SCHEME_DARK
+    private var currentColorScheme: ghostty_color_scheme_e = {
+        let match = NSApp?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])
+        return match == .aqua ? GHOSTTY_COLOR_SCHEME_LIGHT : GHOSTTY_COLOR_SCHEME_DARK
+    }()
 
     /// True when running under XCTest so headless unit tests don't spin up Metal/GPU pipelines.
     static var isRunningTests: Bool {
@@ -42,6 +46,7 @@ final class GhosttyAppRuntime {
 
         guard let cfg = ghostty_config_new() else { return }
         if let configPath = writeDefaultConfigFiles() {
+            self.configPath = configPath
             configPath.withCString { cPath in
                 ghostty_config_load_file(cfg, cPath)
             }
@@ -131,6 +136,35 @@ final class GhosttyAppRuntime {
         currentColorScheme = mapped
         if let app {
             ghostty_app_set_color_scheme(app, mapped)
+        }
+    }
+
+    func reloadConfig(soft: Bool, surface: ghostty_surface_t? = nil) {
+        guard let app else { return }
+        let targetConfig: ghostty_config_t?
+        if soft {
+            targetConfig = config
+        } else if let newCfg = ghostty_config_new() {
+            if let configPath {
+                configPath.withCString { cPath in
+                    ghostty_config_load_file(newCfg, cPath)
+                }
+            }
+            ghostty_config_finalize(newCfg)
+            if let old = config {
+                ghostty_config_free(old)
+            }
+            config = newCfg
+            targetConfig = newCfg
+        } else {
+            targetConfig = config
+        }
+
+        guard let targetConfig else { return }
+        if let surface {
+            ghostty_surface_update_config(surface, targetConfig)
+        } else {
+            ghostty_app_update_config(app, targetConfig)
         }
     }
 
@@ -425,6 +459,24 @@ final class GhosttyAppRuntime {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     view.handleMouseShape(shape)
+                }
+            }
+            return true
+
+        case GHOSTTY_ACTION_RELOAD_CONFIG:
+            let reload = action.action.reload_config
+            let surfacePtr = (target.tag == GHOSTTY_TARGET_SURFACE)
+                ? UncheckedSendablePointer(rawValue: target.target.surface)
+                : UncheckedSendablePointer(rawValue: nil)
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    GhosttyAppRuntime.shared.reloadConfig(soft: reload.soft, surface: surfacePtr.rawValue)
+                }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        GhosttyAppRuntime.shared.reloadConfig(soft: reload.soft, surface: surfacePtr.rawValue)
+                    }
                 }
             }
             return true
