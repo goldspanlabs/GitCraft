@@ -261,6 +261,7 @@ jobs:
         run: make test-swift RUST_PROFILE=debug
 
   ui-tests:
+    name: ui-tests (${{ matrix.shard }})
     needs: [changes, build-app]
     if: needs.changes.outputs.ui_matrix != '[]'
     runs-on: macos-latest
