@@ -7,14 +7,18 @@ final class BottomPaneTests: XCTestCase {
     private var repo: URL!
     private var tab: RepoTab!
 
+    private static let repoTemplate = CachedRepoTemplate("bottom-pane-repo") { url in
+        try makeTestRepository(at: url)
+        try git(["switch", "-c", "topic"], in: url)
+        try "bravo\n".write(to: url.appendingPathComponent("b.txt"), atomically: true, encoding: .utf8)
+        try git(["add", "b.txt"], in: url)
+        try git(["commit", "-m", "topic"], in: url)
+    }
+
     override func setUp() async throws {
         root = temporaryFolderURL("bottom-pane")
-        repo = try makeTestRepository(at: root.appendingPathComponent("repo", isDirectory: true))
-        try git(["switch", "-c", "topic"], in: repo)
-        try "bravo\n".write(to: repo.appendingPathComponent("b.txt"), atomically: true, encoding: .utf8)
-        try git(["add", "b.txt"], in: repo)
-        try git(["commit", "-m", "topic"], in: repo)
         // `topic` stays checked out, so that the graph has both commits.
+        repo = try Self.repoTemplate.clone(to: root.appendingPathComponent("repo", isDirectory: true))
         tab = try RepoTab(url: repo)
         _ = try tab.session.createReview(
             branch: ReviewRefChoice(name: "topic", kind: .local),
@@ -38,7 +42,7 @@ final class BottomPaneTests: XCTestCase {
         let deadline = Date().addingTimeInterval(20)
         while Date() < deadline {
             if condition() { return }
-            try await Task.sleep(nanoseconds: 20_000_000)
+            try await Task.sleep(nanoseconds: 10_000_000)
         }
         XCTFail("timed out waiting for \(what)")
         throw CancellationError()

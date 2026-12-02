@@ -263,6 +263,14 @@ final class AgentModel: ObservableObject {
         return probe(for: adapter)
     }
 
+    /// Stores a precomputed probe matching the current choice. If the choice or profile
+    /// environment later changes, `invalidateStaleProbes()` clears it as usual.
+    func seedProbe(_ probe: AgentProbe) {
+        let key = AgentSettings.key(for: probe.adapter)
+        probes[key] = probe
+        probeInputsUsed[key] = probeInputs(for: probe.adapter)
+    }
+
     // MARK: Runs
 
     /// The model and effort the saved tier runs, using what the last check listed.

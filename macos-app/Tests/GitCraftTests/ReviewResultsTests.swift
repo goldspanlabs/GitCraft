@@ -3,19 +3,22 @@ import XCTest
 
 @MainActor
 final class ReviewResultsTests: XCTestCase {
-    private var stand: ReviewAgentStandIn!
+    private static var cachedBase: ReviewView?
     /// A real view, whose files, runs, and comments each test replaces.
     private var base: ReviewView!
 
     override func setUp() async throws {
-        stand = try ReviewAgentStandIn()
+        if let cached = Self.cachedBase {
+            base = cached
+            return
+        }
+        let stand = try ReviewAgentStandIn()
+        defer { stand.remove() }
         let session = try RepoSession(path: stand.repo.path)
         let review = try stand.createReview(in: session)
-        base = try session.reviewView(reviewId: review.id)
-    }
-
-    override func tearDown() async throws {
-        stand.remove()
+        let built = try session.reviewView(reviewId: review.id)
+        Self.cachedBase = built
+        base = built
     }
 
     private func row(_ kind: String, _ text: String, line: UInt32? = nil) -> ReviewDiffRow {

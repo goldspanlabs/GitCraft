@@ -15,10 +15,15 @@ final class CommitMessageGenerationTests: XCTestCase {
     private var pidFile: URL { root.appendingPathComponent("agent.pid") }
     private var sent: URL { root.appendingPathComponent("sent") }
 
+    private static let repoTemplate = CachedRepoTemplate("agent-tab-repo") { url in
+        try makeTestRepository(at: url)
+        try "one\n".write(to: url.appendingPathComponent("notes.txt"), atomically: true, encoding: .utf8)
+        try git(["add", "notes.txt"], in: url)
+    }
+
     override func setUpWithError() throws {
         root = temporaryFolderURL("agent-tab")
-        repo = try makeTestRepository(at: root.appendingPathComponent("repo", isDirectory: true))
-        try stage("notes.txt", "one\n")
+        repo = try Self.repoTemplate.clone(to: root.appendingPathComponent("repo", isDirectory: true))
     }
 
     override func tearDownWithError() throws {
@@ -43,7 +48,7 @@ final class CommitMessageGenerationTests: XCTestCase {
           *)
             echo $$ > '\(pidFile.path)'
             cat > '\(sent.path)'
-            while [ ! -f '\(go.path)' ]; do sleep 0.05; done
+            while [ ! -f '\(go.path)' ]; do sleep 0.01; done
             \(answer)
             ;;
         esac
@@ -56,6 +61,16 @@ final class CommitMessageGenerationTests: XCTestCase {
             settings.enabled = true
             settings.setChoice(AgentChoice(customPath: script.path), for: .claudeCode)
         }
+        model.seedProbe(AgentProbe(
+            adapter: .claudeCode,
+            binaryPath: script.path,
+            foundVia: .customPath,
+            version: "9.9.9 (stand-in)",
+            auth: .ready,
+            authDetail: nil,
+            problem: nil,
+            models: []
+        ))
         return model
     }
 
@@ -70,7 +85,7 @@ final class CommitMessageGenerationTests: XCTestCase {
         let deadline = Date().addingTimeInterval(20)
         while Date() < deadline {
             if condition() { return }
-            try await Task.sleep(nanoseconds: 20_000_000)
+            try await Task.sleep(nanoseconds: 10_000_000)
         }
         XCTFail("timed out waiting for \(what)")
         throw CancellationError()
