@@ -350,6 +350,38 @@ final class WorkspaceTerminalTests: XCTestCase {
         )
         XCTAssertEqual(backToFirstTextView.session?.id, firstShellTab.focusedSession.id)
         XCTAssertNil(tab.terminalFocusToken)
+
+        // Canceling a queued focus request before the main-queue callback runs must not steal focus.
+        window.makeFirstResponder(nil)
+        tab.requestTerminalFocus()
+        tab.terminalFocusToken = nil
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertFalse(window.firstResponder is InteractiveTerminalTextView)
+
+        // Detaching a view with a pending focus request cancels it so re-attaching won't steal focus.
+        let plainWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 200, height: 100),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        plainWindow.isReleasedWhenClosed = false
+        plainWindow.orderFront(nil)
+        defer { plainWindow.close() }
+
+        let detachedView = InteractiveTerminalTextView()
+        let staleToken = UUID()
+        var claimCalls = 0
+        detachedView.requestFocus(token: staleToken) { _ in
+            claimCalls += 1
+            return true
+        }
+        plainWindow.contentView?.addSubview(detachedView)
+        detachedView.removeFromSuperview()
+        plainWindow.makeFirstResponder(nil)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(claimCalls, 0)
+        XCTAssertFalse(plainWindow.firstResponder === detachedView)
     }
 
     private func waitForTerminalFirstResponder(

@@ -314,8 +314,14 @@ private struct WorkspaceTerminalTabContent: View {
                 terminalTab.focusedSessionID = session.id
                 tab.clearTerminalAttention(for: session.worktreePath)
             },
-            onConsumeFocusToken: { token in
-                tab.consumeTerminalFocus(token)
+            onClaimFocusToken: { token, session in
+                guard tab.isTerminalTabSelected,
+                      deck.selectedTab?.id == terminalTab.id,
+                      terminalTab.focusedSession.id == session.id
+                else {
+                    return false
+                }
+                return tab.consumeTerminalFocus(token)
             }
         )
     }
@@ -328,7 +334,7 @@ private struct TerminalSplitTreeView: View {
     let focusToken: UUID?
     let actionsForSession: (PTYSession) -> TerminalPaneActions
     let onFocusSession: (PTYSession) -> Void
-    let onConsumeFocusToken: (UUID) -> Void
+    let onClaimFocusToken: (UUID, PTYSession) -> Bool
 
     var body: some View {
         switch node {
@@ -342,7 +348,7 @@ private struct TerminalSplitTreeView: View {
                     focusToken: paneFocusToken,
                     actions: actionsForSession(session),
                     onFocusOrInput: { onFocusSession(session) },
-                    onConsumeFocusToken: onConsumeFocusToken
+                    onClaimFocusToken: { token in onClaimFocusToken(token, session) }
                 )
                 .id(session.id)
             } else {
@@ -351,7 +357,7 @@ private struct TerminalSplitTreeView: View {
                     focusToken: paneFocusToken,
                     actions: actionsForSession(session),
                     onFocusOrInput: { onFocusSession(session) },
-                    onConsumeFocusToken: onConsumeFocusToken
+                    onClaimFocusToken: { token in onClaimFocusToken(token, session) }
                 )
                 .id(session.id)
             }
@@ -365,7 +371,7 @@ private struct TerminalSplitTreeView: View {
                         focusToken: focusToken,
                         actionsForSession: actionsForSession,
                         onFocusSession: onFocusSession,
-                        onConsumeFocusToken: onConsumeFocusToken
+                        onClaimFocusToken: onClaimFocusToken
                     )
                     .frame(minWidth: 140)
                     TerminalSplitTreeView(
@@ -375,7 +381,7 @@ private struct TerminalSplitTreeView: View {
                         focusToken: focusToken,
                         actionsForSession: actionsForSession,
                         onFocusSession: onFocusSession,
-                        onConsumeFocusToken: onConsumeFocusToken
+                        onClaimFocusToken: onClaimFocusToken
                     )
                     .frame(minWidth: 140)
                 }
@@ -389,7 +395,7 @@ private struct TerminalSplitTreeView: View {
                         focusToken: focusToken,
                         actionsForSession: actionsForSession,
                         onFocusSession: onFocusSession,
-                        onConsumeFocusToken: onConsumeFocusToken
+                        onClaimFocusToken: onClaimFocusToken
                     )
                     .frame(minHeight: 70)
                     TerminalSplitTreeView(
@@ -399,7 +405,7 @@ private struct TerminalSplitTreeView: View {
                         focusToken: focusToken,
                         actionsForSession: actionsForSession,
                         onFocusSession: onFocusSession,
-                        onConsumeFocusToken: onConsumeFocusToken
+                        onClaimFocusToken: onClaimFocusToken
                     )
                     .frame(minHeight: 70)
                 }
@@ -415,7 +421,7 @@ private struct TerminalSplitPaneChrome: View {
     let focusToken: UUID?
     let actions: TerminalPaneActions
     let onFocusOrInput: () -> Void
-    let onConsumeFocusToken: (UUID) -> Void
+    let onClaimFocusToken: (UUID) -> Bool
     @Environment(\.colorScheme) private var colorScheme
 
     private var headerBackground: Color {
@@ -467,7 +473,7 @@ private struct TerminalSplitPaneChrome: View {
                 focusToken: focusToken,
                 actions: actions,
                 onFocusOrInput: onFocusOrInput,
-                onConsumeFocusToken: onConsumeFocusToken
+                onClaimFocusToken: onClaimFocusToken
             )
         }
         .overlay(alignment: .top) {
@@ -487,7 +493,7 @@ private struct TerminalPaneSurfaceHost: View {
     let focusToken: UUID?
     let actions: TerminalPaneActions
     let onFocusOrInput: () -> Void
-    let onConsumeFocusToken: (UUID) -> Void
+    let onClaimFocusToken: (UUID) -> Bool
 
     var body: some View {
         #if canImport(GhosttyKit)
@@ -498,7 +504,7 @@ private struct TerminalPaneSurfaceHost: View {
                 focusToken: focusToken,
                 actions: actions,
                 onFocusOrInput: onFocusOrInput,
-                onConsumeFocusToken: onConsumeFocusToken
+                onClaimFocusToken: onClaimFocusToken
             )
         } else {
             TerminalPaneSurface(
@@ -506,7 +512,7 @@ private struct TerminalPaneSurfaceHost: View {
                 focusToken: focusToken,
                 actions: actions,
                 onFocusOrInput: onFocusOrInput,
-                onConsumeFocusToken: onConsumeFocusToken
+                onClaimFocusToken: onClaimFocusToken
             )
         }
         #else
@@ -515,7 +521,7 @@ private struct TerminalPaneSurfaceHost: View {
             focusToken: focusToken,
             actions: actions,
             onFocusOrInput: onFocusOrInput,
-            onConsumeFocusToken: onConsumeFocusToken
+            onClaimFocusToken: onClaimFocusToken
         )
         #endif
     }
@@ -539,7 +545,7 @@ private struct TerminalPaneSurface: NSViewRepresentable {
     let focusToken: UUID?
     let actions: TerminalPaneActions
     let onFocusOrInput: () -> Void
-    let onConsumeFocusToken: (UUID) -> Void
+    let onClaimFocusToken: (UUID) -> Bool
     @Environment(\.colorScheme) private var colorScheme
 
     private var backgroundNSColor: NSColor {
@@ -599,7 +605,9 @@ private struct TerminalPaneSurface: NSViewRepresentable {
 
         scrollView.documentView = textView
         if let focusToken {
-            textView.requestFocus(token: focusToken, onConsume: onConsumeFocusToken)
+            textView.requestFocus(token: focusToken, onClaim: onClaimFocusToken)
+        } else {
+            textView.cancelPendingFocus()
         }
         return scrollView
     }
@@ -626,7 +634,9 @@ private struct TerminalPaneSurface: NSViewRepresentable {
         let dims = Self.gridDimensions(for: scrollView.contentView.bounds.size)
         session.resize(cols: dims.cols, rows: dims.rows)
         if let focusToken {
-            textView.requestFocus(token: focusToken, onConsume: onConsumeFocusToken)
+            textView.requestFocus(token: focusToken, onClaim: onClaimFocusToken)
+        } else {
+            textView.cancelPendingFocus()
         }
     }
 
@@ -651,14 +661,14 @@ final class InteractiveTerminalTextView: NSTextView {
     var paneActions: TerminalPaneActions?
     var onFocusOrInput: (() -> Void)?
     private var pendingFocusToken: UUID?
-    private var pendingFocusConsume: ((UUID) -> Void)?
+    private var pendingFocusClaim: ((UUID) -> Bool)?
 
     override var acceptsFirstResponder: Bool { true }
 
-    func requestFocus(token: UUID, onConsume: @escaping (UUID) -> Void) {
+    func requestFocus(token: UUID, onClaim: @escaping (UUID) -> Bool) {
         guard pendingFocusToken != token else { return }
         pendingFocusToken = token
-        pendingFocusConsume = onConsume
+        pendingFocusClaim = onClaim
         if window != nil {
             DispatchQueue.main.async { [weak self] in
                 self?.applyPendingFocusIfAttached()
@@ -666,9 +676,16 @@ final class InteractiveTerminalTextView: NSTextView {
         }
     }
 
+    func cancelPendingFocus() {
+        pendingFocusToken = nil
+        pendingFocusClaim = nil
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil, pendingFocusToken != nil {
+        if window == nil {
+            cancelPendingFocus()
+        } else if pendingFocusToken != nil {
             DispatchQueue.main.async { [weak self] in
                 self?.applyPendingFocusIfAttached()
             }
@@ -677,13 +694,13 @@ final class InteractiveTerminalTextView: NSTextView {
 
     private func applyPendingFocusIfAttached() {
         guard let token = pendingFocusToken, let window, !isHiddenOrHasHiddenAncestor else { return }
-        let consume = pendingFocusConsume
+        let claim = pendingFocusClaim
         pendingFocusToken = nil
-        pendingFocusConsume = nil
+        pendingFocusClaim = nil
+        guard claim?(token) == true else { return }
         if window.firstResponder !== self {
             _ = window.makeFirstResponder(self)
         }
-        consume?(token)
     }
 
     override func becomeFirstResponder() -> Bool {
