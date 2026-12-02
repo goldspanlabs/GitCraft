@@ -61,7 +61,7 @@ final class PTYSession: ObservableObject, Identifiable {
     var childPID: pid_t {
         #if canImport(GhosttyKit)
         if let surfaceView = ghosttySurfaceView {
-            return surfaceView.foregroundPID
+            return surfaceView.shellPID
         }
         #endif
         return rawChildPID
@@ -433,7 +433,7 @@ final class PTYSession: ObservableObject, Identifiable {
         }
     }
 
-    nonisolated private static func collectJobProcessGroups(forShellPID pid: pid_t) -> [pid_t] {
+    nonisolated static func collectJobProcessGroups(forShellPID pid: pid_t) -> [pid_t] {
         guard pid > 0 else { return [] }
         var pgids: Set<pid_t> = [pid]
         let ownPGID = getpgrp()
@@ -471,7 +471,7 @@ final class PTYSession: ObservableObject, Identifiable {
         return Array(pgids)
     }
 
-    nonisolated private static func terminateShellAndJobs(
+    nonisolated static func terminateShellAndJobs(
         shellPID: pid_t,
         jobPGIDs: [pid_t],
         timeoutMs: Int

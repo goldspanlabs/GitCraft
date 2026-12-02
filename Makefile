@@ -77,6 +77,12 @@ bundle: swift
 	fi
 	cp $(APP_DIR)/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-Light-1024.png $(APP)/Contents/Resources/AppIcon-Light.png
 	cp $(APP_DIR)/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-Dark-1024.png $(APP)/Contents/Resources/AppIcon-Dark.png
+	@if [ -d "$(APP_DIR)/Frameworks/GhosttyKitResources/terminfo" ]; then \
+		cp -R "$(APP_DIR)/Frameworks/GhosttyKitResources/terminfo" "$(APP)/Contents/Resources/"; \
+	fi
+	@if [ -d "$(APP_DIR)/Frameworks/GhosttyKitResources/ghostty" ]; then \
+		cp -R "$(APP_DIR)/Frameworks/GhosttyKitResources/ghostty" "$(APP)/Contents/Resources/"; \
+	fi
 	python3 scripts/generate_licenses.py --manifest-path $(RUST_DIR)/Cargo.toml --output $(APP)/Contents/Resources/THIRD_PARTY_LICENSES.txt
 	codesign --force --deep --sign - $(APP)
 

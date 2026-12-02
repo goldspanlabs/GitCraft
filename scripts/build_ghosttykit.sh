@@ -45,8 +45,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+if [[ -n "${ARCHIVE_PATH}" && "${ARCHIVE_PATH}" != /* ]]; then
+  ARCHIVE_PATH="${PWD}/${ARCHIVE_PATH}"
+fi
 CACHE_DIR="${ROOT_DIR}/build/ghosttykit-cache"
 OUT_DIR="${ROOT_DIR}/macos-app/Frameworks/GhosttyKit.xcframework"
+RESOURCES_OUT_DIR="${ROOT_DIR}/macos-app/Frameworks/GhosttyKitResources"
 GHOSTTY_SRC="${CACHE_DIR}/ghostty-${GHOSTTY_VERSION}"
 
 mkdir -p "${CACHE_DIR}"
@@ -132,10 +136,26 @@ while IFS= read -r -d '' archive; do
   "${XCODE_RANLIB}" "${archive}"
 done < <(find "${TMP_OUT}" -name "*.a" -print0)
 
-printf '%s\n' "${GHOSTTY_VERSION}-${XCFRAMEWORK_TARGET}" > "${TMP_OUT}/.ghosttykit_stamp"
+# Package Ghostty runtime resources (shell-integration + terminfo) alongside the XCFramework
+# (outside the .xcframework bundle so Xcode's ProcessXCFramework signature check stays valid).
+SHARE_DIR="${GHOSTTY_SRC}/zig-out/share"
+if [[ -d "${SHARE_DIR}/ghostty/shell-integration" || -d "${SHARE_DIR}/terminfo" ]]; then
+  TMP_RES="${RESOURCES_OUT_DIR}.tmp.$$"
+  rm -rf "${TMP_RES}"
+  mkdir -p "${TMP_RES}/ghostty"
+  if [[ -d "${SHARE_DIR}/ghostty/shell-integration" ]]; then
+    cp -R "${SHARE_DIR}/ghostty/shell-integration" "${TMP_RES}/ghostty/"
+  fi
+  if [[ -d "${SHARE_DIR}/terminfo" ]]; then
+    cp -R "${SHARE_DIR}/terminfo" "${TMP_RES}/"
+  fi
+  rm -rf "${RESOURCES_OUT_DIR}"
+  mv "${TMP_RES}" "${RESOURCES_OUT_DIR}"
+fi
 
 rm -rf "${OUT_DIR}"
 mv "${TMP_OUT}" "${OUT_DIR}"
+printf '%s\n' "${GHOSTTY_VERSION}-${XCFRAMEWORK_TARGET}" > "${RESOURCES_OUT_DIR}/.ghosttykit_stamp"
 
 echo "==> Installed GhosttyKit.xcframework to ${OUT_DIR}"
 du -sh "${OUT_DIR}"
@@ -145,7 +165,11 @@ if [[ -n "${ARCHIVE_PATH}" ]]; then
   rm -f "${ARCHIVE_PATH}"
   (
     cd "$(dirname "${OUT_DIR}")"
-    COPYFILE_DISABLE=1 tar -czf "${ARCHIVE_PATH}" "GhosttyKit.xcframework"
+    ARCHIVE_ITEMS=("GhosttyKit.xcframework")
+    if [[ -d "GhosttyKitResources" ]]; then
+      ARCHIVE_ITEMS+=("GhosttyKitResources")
+    fi
+    COPYFILE_DISABLE=1 tar -czf "${ARCHIVE_PATH}" "${ARCHIVE_ITEMS[@]}"
   )
   echo "==> Archive written to ${ARCHIVE_PATH}"
   shasum -a 256 "${ARCHIVE_PATH}"

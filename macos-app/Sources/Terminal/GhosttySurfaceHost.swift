@@ -37,6 +37,7 @@ final class GhosttyAppRuntime {
     func ensureInitialized() {
         guard app == nil, !Self.isRunningTests else { return }
 
+        configureResourcesEnvironmentIfNeeded()
         _ = ghostty_init(UInt(CommandLine.argc), CommandLine.unsafeArgv)
 
         guard let cfg = ghostty_config_new() else { return }
@@ -164,6 +165,20 @@ final class GhosttyAppRuntime {
     @objc private func keyboardSelectionDidChange() {
         if let app {
             ghostty_app_keyboard_changed(app)
+        }
+    }
+
+    private func configureResourcesEnvironmentIfNeeded() {
+        let fm = FileManager.default
+        if let bundleRes = Bundle.main.resourceURL {
+            let ghosttyDir = bundleRes.appendingPathComponent("ghostty", isDirectory: true)
+            let terminfoDir = bundleRes.appendingPathComponent("terminfo", isDirectory: true)
+            if fm.fileExists(atPath: ghosttyDir.appendingPathComponent("shell-integration").path) {
+                setenv("GHOSTTY_RESOURCES_DIR", ghosttyDir.path, 0)
+            }
+            if fm.fileExists(atPath: terminfoDir.appendingPathComponent("78/xterm-ghostty").path) {
+                setenv("TERMINFO_DIRS", terminfoDir.path, 0)
+            }
         }
     }
 
@@ -550,37 +565,70 @@ final class GhosttyAppRuntime {
         }
 
         let sendableState = UncheckedSendablePointer(rawValue: state)
+
+        // If this confirmation came synchronously on the main thread from a programmatic paste
+        // (e.g. Send to Terminal), reject it immediately rather than auto-approving unsafe
+        // multiline or control-delimited pastes.
+        if Thread.isMainThread, MainActor.assumeIsolated({ view.isProgrammaticPaste }) {
+            MainActor.assumeIsolated {
+                view.programmaticPasteRejected = true
+                if let surface = view.surface {
+                    ghostty_surface_deny_clipboard_request(surface, sendableState.rawValue)
+                }
+            }
+            return
+        }
+
+        // Only interactive user paste requests can prompt for confirmation; deny unsolicited
+        // OSC 52 / Kitty clipboard reads from terminal programs.
+        guard request == GHOSTTY_CLIPBOARD_REQUEST_PASTE, let bytes = copiedText else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if let surface = view.surface {
+                        ghostty_surface_deny_clipboard_request(surface, sendableState.rawValue)
+                    }
+                }
+            }
+            return
+        }
+
+        let previewString = String(decoding: bytes, as: UTF8.self)
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
                 guard let surface = view.surface else { return }
-                // Allow explicit user-initiated paste (Cmd+V / Send to Terminal), but deny
-                // unsolicited OSC 52 / Kitty clipboard reads from terminal programs.
-                if request == GHOSTTY_CLIPBOARD_REQUEST_PASTE, let bytes = copiedText {
-                    "text/plain".withCString { mimePtr in
-                        bytes.withUnsafeBufferPointer { buf in
-                            let dataPtr = buf.baseAddress.map {
-                                UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self)
-                            }
-                            let content = ghostty_clipboard_content_s(
-                                mime: mimePtr,
-                                data: dataPtr,
-                                len: buf.count
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Unsafe Paste"
+                alert.informativeText = "This text contains newlines or escape sequences while bracketed paste mode is disabled, which may execute commands in your shell.\n\n\(previewString.prefix(240))"
+                alert.addButton(withTitle: "Paste Anyway")
+                alert.addButton(withTitle: "Cancel")
+                let response = alert.runModal()
+                guard response == .alertFirstButtonReturn else {
+                    ghostty_surface_deny_clipboard_request(surface, sendableState.rawValue)
+                    return
+                }
+                "text/plain".withCString { mimePtr in
+                    bytes.withUnsafeBufferPointer { buf in
+                        let dataPtr = buf.baseAddress.map {
+                            UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self)
+                        }
+                        let content = ghostty_clipboard_content_s(
+                            mime: mimePtr,
+                            data: dataPtr,
+                            len: buf.count
+                        )
+                        withUnsafePointer(to: content) { contentPtr in
+                            var complete = ghostty_clipboard_complete_s(
+                                contents: contentPtr,
+                                contents_len: 1,
+                                available: nil,
+                                available_len: 0,
+                                confirmed: true,
+                                remember: false
                             )
-                            withUnsafePointer(to: content) { contentPtr in
-                                var complete = ghostty_clipboard_complete_s(
-                                    contents: contentPtr,
-                                    contents_len: 1,
-                                    available: nil,
-                                    available_len: 0,
-                                    confirmed: true,
-                                    remember: false
-                                )
-                                ghostty_surface_complete_clipboard_request(surface, &complete, sendableState.rawValue)
-                            }
+                            ghostty_surface_complete_clipboard_request(surface, &complete, sendableState.rawValue)
                         }
                     }
-                } else {
-                    ghostty_surface_deny_clipboard_request(surface, sendableState.rawValue)
                 }
             }
         }
@@ -628,6 +676,9 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
     private var keyTextAccumulator: [String]?
     private var isFocused = false
     private var activeCursor: NSCursor = .iBeam
+    private var cachedShellPID: pid_t = -1
+    var isProgrammaticPaste = false
+    var programmaticPasteRejected = false
 
     override var acceptsFirstResponder: Bool { true }
 
@@ -735,34 +786,88 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
 
     // MARK: - Lifecycle & Teardown
 
-    func terminate(synchronous: Bool = false) {
-        guard let surface else { return }
-        // Proactively signal the surface's foreground process group before freeing the surface
-        // so background jobs and coding agents don't linger after pane/workspace close or quit.
-        let fgPid = pid_t(ghostty_surface_foreground_pid(surface))
-        if fgPid > 0 {
-            let pgid = getpgid(fgPid)
-            if pgid > 0 {
-                _ = kill(-pgid, SIGTERM)
-            } else {
-                _ = kill(fgPid, SIGTERM)
-            }
-            if synchronous {
-                usleep(50_000)
-                if pgid > 0 {
-                    _ = kill(-pgid, SIGKILL)
-                } else {
-                    _ = kill(fgPid, SIGKILL)
+    /// Stable shell/session leader PID for this surface's PTY (never shifts with foreground jobs),
+    /// resolved via `tcgetsid` on the surface's TTY device.
+    var shellPID: pid_t {
+        if cachedShellPID > 0 && kill(cachedShellPID, 0) == 0 {
+            return cachedShellPID
+        }
+        guard let surface else { return -1 }
+        let tty = ghostty_surface_tty_name(surface)
+        defer { ghostty_string_free(tty) }
+        if let ptr = tty.ptr, tty.len > 0 {
+            let ttyPath = String(
+                bytes: UnsafeBufferPointer(
+                    start: UnsafeRawPointer(ptr).assumingMemoryBound(to: UInt8.self),
+                    count: Int(tty.len)
+                ),
+                encoding: .utf8
+            )
+            if let ttyPath {
+                let fd = Darwin.open(ttyPath, O_RDONLY | O_NOCTTY | O_NONBLOCK)
+                if fd >= 0 {
+                    let sid = Darwin.tcgetsid(fd)
+                    Darwin.close(fd)
+                    if sid > 0 {
+                        cachedShellPID = sid
+                        return sid
+                    }
                 }
             }
         }
-        self.surface = nil
-        ghostty_surface_free(surface)
+        let fg = pid_t(ghostty_surface_foreground_pid(surface))
+        if fg > 0 {
+            let sid = getsid(fg)
+            if sid > 0 {
+                cachedShellPID = sid
+                return sid
+            }
+        }
+        return fg
     }
 
     var foregroundPID: pid_t {
         guard let surface else { return -1 }
         return pid_t(ghostty_surface_foreground_pid(surface))
+    }
+
+    func terminate(synchronous: Bool = false) {
+        guard let surface else { return }
+        let leaderPID = shellPID
+        let fgPID = foregroundPID
+        var jobPGIDs = leaderPID > 0 ? PTYSession.collectJobProcessGroups(forShellPID: leaderPID) : []
+        if fgPID > 0 {
+            let fgPGID = getpgid(fgPID)
+            if fgPGID > 0 && !jobPGIDs.contains(fgPGID) {
+                jobPGIDs.append(fgPGID)
+            }
+        }
+
+        self.surface = nil
+        cachedShellPID = -1
+        let sendableSurface = UncheckedSendablePointer(rawValue: surface)
+        let timeoutMs = synchronous ? 300 : 500
+        let rootPID = leaderPID > 0 ? leaderPID : fgPID
+
+        if synchronous {
+            if rootPID > 0 {
+                PTYSession.terminateShellAndJobs(shellPID: rootPID, jobPGIDs: jobPGIDs, timeoutMs: timeoutMs)
+            }
+            if let ptr = sendableSurface.rawValue {
+                ghostty_surface_free(ptr)
+            }
+        } else {
+            DispatchQueue.global(qos: .utility).async {
+                if rootPID > 0 {
+                    PTYSession.terminateShellAndJobs(shellPID: rootPID, jobPGIDs: jobPGIDs, timeoutMs: timeoutMs)
+                }
+                DispatchQueue.main.async {
+                    if let ptr = sendableSurface.rawValue {
+                        ghostty_surface_free(ptr)
+                    }
+                }
+            }
+        }
     }
 
     func setColorScheme(_ scheme: ColorScheme) {
@@ -777,8 +882,15 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
     @discardableResult
     func pasteText(_ text: String, pressEnter: Bool = false) -> Bool {
         guard let surface, !ghostty_surface_process_exited(surface) else { return false }
+        isProgrammaticPaste = true
+        programmaticPasteRejected = false
+        defer { isProgrammaticPaste = false }
+
         text.withCString { cStr in
             ghostty_surface_paste_text(surface, cStr, UInt(strlen(cStr)))
+        }
+        if programmaticPasteRejected {
+            return false
         }
         if pressEnter {
             "\r".withCString { cStr in
@@ -830,7 +942,11 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
     }
 
     func handleSurfaceClosed(processAlive _: Bool) {
-        session?.markExternalExited()
+        if let actions = paneActions, actions.canClosePane {
+            actions.onClosePane()
+        } else {
+            session?.terminate()
+        }
     }
 
     func handleMouseShape(_ shape: ghostty_action_mouse_shape_e) {

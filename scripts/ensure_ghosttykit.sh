@@ -37,6 +37,7 @@ done
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 CHECKSUMS_FILE="${ROOT_DIR}/scripts/ghosttykit-checksums.txt"
 OUT_DIR="${ROOT_DIR}/macos-app/Frameworks/GhosttyKit.xcframework"
+RESOURCES_OUT_DIR="${ROOT_DIR}/macos-app/Frameworks/GhosttyKitResources"
 GHOSTTY_VERSION="$(sed -n 's/^GHOSTTY_VERSION="\([^"]*\)"/\1/p' "${ROOT_DIR}/scripts/build_ghosttykit.sh" | head -n 1)"
 RELEASE_REPO="${GITCRAFT_GHOSTTYKIT_REPO:-goldspanlabs/GitCraft}"
 ARCHIVE_NAME="GhosttyKit.xcframework.tar.gz"
@@ -48,8 +49,8 @@ if [[ -z "${GHOSTTY_VERSION}" ]]; then
   exit 1
 fi
 
-if [[ "${FORCE_BUILD}" -eq 0 && -d "${OUT_DIR}" ]]; then
-  if [[ -f "${OUT_DIR}/.ghosttykit_stamp" ]] && grep -q "^${GHOSTTY_VERSION}-" "${OUT_DIR}/.ghosttykit_stamp"; then
+if [[ "${FORCE_BUILD}" -eq 0 && -d "${OUT_DIR}" && -d "${RESOURCES_OUT_DIR}" ]]; then
+  if [[ -f "${RESOURCES_OUT_DIR}/.ghosttykit_stamp" ]] && grep -q "^${GHOSTTY_VERSION}-" "${RESOURCES_OUT_DIR}/.ghosttykit_stamp"; then
     echo "==> Reusing existing GhosttyKit.xcframework (${GHOSTTY_VERSION})"
     exit 0
   fi
@@ -99,10 +100,14 @@ PY
       "${XCODE_RANLIB}" "${archive}"
     done < <(find "${TMP_EXTRACT}/GhosttyKit.xcframework" -name "*.a" -print0)
 
-    printf '%s\n' "${GHOSTTY_VERSION}-prebuilt" > "${TMP_EXTRACT}/GhosttyKit.xcframework/.ghosttykit_stamp"
     mkdir -p "$(dirname "${OUT_DIR}")"
     rm -rf "${OUT_DIR}"
     mv "${TMP_EXTRACT}/GhosttyKit.xcframework" "${OUT_DIR}"
+    if [[ -d "${TMP_EXTRACT}/GhosttyKitResources" ]]; then
+      rm -rf "${RESOURCES_OUT_DIR}"
+      mv "${TMP_EXTRACT}/GhosttyKitResources" "${RESOURCES_OUT_DIR}"
+      printf '%s\n' "${GHOSTTY_VERSION}-prebuilt" > "${RESOURCES_OUT_DIR}/.ghosttykit_stamp"
+    fi
     echo "==> Installed verified prebuilt GhosttyKit.xcframework to ${OUT_DIR}"
     exit 0
   else
