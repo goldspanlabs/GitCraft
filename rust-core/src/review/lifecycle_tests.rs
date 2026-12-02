@@ -988,7 +988,10 @@ fn quitting_records_a_run_as_cancelled_and_leaves_its_copy_for_later() {
     assert_eq!(session.remove_discarded_review_worktrees().unwrap(), 1);
 
     assert!(!copy_of(&session, &run.run_id).exists());
-    assert_eq!(session.list_worktree_entries().unwrap().len(), 1);
+    assert_eq!(
+        crate::worktree::list_entries(&session.path).unwrap().len(),
+        1
+    );
     assert_eq!(session.remove_discarded_review_worktrees().unwrap(), 0);
 }
 
@@ -1046,7 +1049,10 @@ fn once_quitting_begins_no_run_is_recorded() {
     assert!(error.contains("quitting"), "{error}");
     let detail = session.review_store().read_review(&review.id).unwrap();
     assert!(detail.runs.is_empty());
-    assert_eq!(session.list_worktree_entries().unwrap().len(), 1);
+    assert_eq!(
+        crate::worktree::list_entries(&session.path).unwrap().len(),
+        1
+    );
 }
 
 /// Another GitCraft may open the repository while the first is still quitting, and its

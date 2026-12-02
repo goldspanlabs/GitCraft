@@ -575,7 +575,7 @@ fn a_replaced_git_file_is_tampering_and_no_git_command_follows_it() {
     assert!(!ran.exists());
     f.session.remove_review_worktree(tree).unwrap();
     assert!(!ran.exists());
-    assert_eq!(f.session.list_worktree_entries().unwrap().len(), 1);
+    assert_eq!(crate::worktree::list_entries(f.path()).unwrap().len(), 1);
 }
 
 #[test]
@@ -591,7 +591,7 @@ fn a_worktree_that_is_gone_or_replaced_by_a_link_is_tampering() {
     f.session.remove_review_worktree(tree).unwrap();
     assert!(outside.path().join("precious.txt").exists());
     assert!(fs::symlink_metadata(&path).is_err());
-    assert_eq!(f.session.list_worktree_entries().unwrap().len(), 1);
+    assert_eq!(crate::worktree::list_entries(f.path()).unwrap().len(), 1);
 }
 
 #[test]
@@ -602,7 +602,7 @@ fn removing_a_changed_worktree_takes_it_and_its_registration_away() {
     put(tree.path(), "new.txt", "x");
     f.session.remove_review_worktree(tree).unwrap();
     assert!(!path.exists());
-    assert_eq!(f.session.list_worktree_entries().unwrap().len(), 1);
+    assert_eq!(crate::worktree::list_entries(f.path()).unwrap().len(), 1);
 }
 
 #[test]
