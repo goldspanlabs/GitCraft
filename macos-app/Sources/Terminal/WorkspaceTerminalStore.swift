@@ -257,7 +257,7 @@ final class WorkspaceTerminalDeck: ObservableObject {
     ) -> WorkspaceTerminalTab {
         let index = tabs.count + 1
         let tabTitle = title ?? (index == 1 ? "Shell" : "Shell \(index)")
-        let session = PTYSession(worktreePath: worktreePath, title: tabTitle)
+        let session = PTYSession(worktreePath: worktreePath, title: tabTitle, preferGhostty: true)
         session.onOSCEvent = onOSCEvent
         session.start(workspaceEnv: workspaceEnv, initialCommand: initialCommand)
         let tab = WorkspaceTerminalTab(title: tabTitle, primary: session)
@@ -276,7 +276,7 @@ final class WorkspaceTerminalDeck: ObservableObject {
     ) {
         guard let tab = tabs.first(where: { $0.id == tabID }) else { return }
         let nextIndex = tab.paneCount + 1
-        let splitSession = PTYSession(worktreePath: worktreePath, title: "\(tab.title) \(nextIndex)")
+        let splitSession = PTYSession(worktreePath: worktreePath, title: "\(tab.title) \(nextIndex)", preferGhostty: true)
         splitSession.onOSCEvent = onOSCEvent
         splitSession.start(workspaceEnv: workspaceEnv)
         tab.splitPane(sessionID, axis: axis, with: splitSession)
@@ -310,7 +310,7 @@ final class WorkspaceTerminalDeck: ObservableObject {
         guard let tab = tabs.first(where: { $0.id == tabID }),
               let existing = tab.root.session(withID: sessionID)
         else { return }
-        let fresh = PTYSession(worktreePath: worktreePath, title: existing.title)
+        let fresh = PTYSession(worktreePath: worktreePath, title: existing.title, preferGhostty: true)
         fresh.onOSCEvent = onOSCEvent
         fresh.start(workspaceEnv: workspaceEnv)
         if let old = tab.replacePane(sessionID, with: fresh) {
@@ -573,6 +573,9 @@ final class WorkspaceTerminalStore: ObservableObject {
             deck.terminateAll(synchronous: true)
         }
         decksByPath.removeAll()
+        #if canImport(GhosttyKit)
+        GhosttyAppRuntime.shared.shutdown()
+        #endif
     }
 
     /// Returns `config.defaultCommand` only when the workspace config is trusted.

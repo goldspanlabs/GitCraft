@@ -8,9 +8,12 @@ UNIFFI := $(RUST_DIR)/target/$(RUST_PROFILE)/uniffi-bindgen
 
 SWIFT_FLAGS := -Xswiftc "-I$(CURDIR)/$(APP_DIR)/Sources/Generated" -Xcc "-fmodule-map-file=$(CURDIR)/$(APP_DIR)/Sources/Generated/gitcraft_coreFFI.modulemap" -Xlinker "-L$(CURDIR)/$(RUST_DIR)/target/$(RUST_PROFILE)"
 
-.PHONY: all rust bindings swift test-swift ui-tests bundle dmg clean
+.PHONY: all rust bindings swift test-swift ui-tests bundle dmg clean ghosttykit
 
 all: bundle
+
+ghosttykit:
+	scripts/build_ghosttykit.sh
 
 rust:
 	cargo build $(CARGO_PROFILE_FLAG) --manifest-path $(RUST_DIR)/Cargo.toml

@@ -27,6 +27,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - name: Cache GhosttyKit.xcframework
+        id: ghosttykit-cache
+        uses: actions/cache@v4
+        with:
+          path: macos-app/Frameworks/GhosttyKit.xcframework
+          key: ${{ runner.os }}-${{ runner.arch }}-ghosttykit-${{ hashFiles('scripts/build_ghosttykit.sh') }}
+      - name: Build GhosttyKit.xcframework
+        if: steps.ghosttykit-cache.outputs.cache-hit != 'true'
+        run: |
+          if ! xcrun -sdk macosx metal -v >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          make ghosttykit
       - run: make dmg
       - id: dmg
         run: |
