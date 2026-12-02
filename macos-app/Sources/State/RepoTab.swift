@@ -72,6 +72,9 @@ final class RepoTab: ObservableObject, Identifiable {
     @Published var workspaceRuntimeByPath: [String: WorkspaceRuntimeState] = [:]
     /// True when the bottom pane's `Terminal` tab is active.
     @Published var isTerminalTabSelected = false
+    /// One-shot token set when the user selects the `Terminal` tab or a shell sub-tab,
+    /// consumed by the active terminal surface once it claims AppKit first responder.
+    @Published var terminalFocusToken: UUID?
     /// Called after the shown checkout changes, so the window can save it for relaunch.
     var onCheckoutChanged: (() -> Void)?
     var name: String { repoPath.folderName }
