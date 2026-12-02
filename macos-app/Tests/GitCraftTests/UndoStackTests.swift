@@ -969,7 +969,7 @@ final class UndoStackTests: XCTestCase {
             tab.commitSummary = "step \(index)"
             let before = try rev("HEAD")
             tab.commitChanges()
-            try await waitFor("commit") { !tab.isBusy && (try self.rev("HEAD") != before) }
+            try await waitFor("commit") { try !tab.isBusy && self.rev("HEAD") != before }
         }
         let final = try rev("HEAD")
         XCTAssertEqual(tab.undoStack.count, capacity)
