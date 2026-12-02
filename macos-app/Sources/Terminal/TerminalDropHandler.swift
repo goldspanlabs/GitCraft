@@ -152,13 +152,17 @@ enum TerminalDropHandler {
         }
     }
 
+    private static let supportedImageTypes: Set<NSPasteboard.PasteboardType> = {
+        var types = Set(NSImage.imageTypes.map { NSPasteboard.PasteboardType($0) })
+        types.insert(.png)
+        types.insert(.tiff)
+        types.insert(NSPasteboard.PasteboardType("public.jpeg"))
+        return types
+    }()
+
     private static func hasImageData(on pasteboard: NSPasteboard) -> Bool {
-        if pasteboard.data(forType: .png) != nil
-            || pasteboard.data(forType: NSPasteboard.PasteboardType("public.jpeg")) != nil
-            || pasteboard.data(forType: .tiff) != nil {
-            return true
-        }
-        return pasteboard.canReadObject(forClasses: [NSImage.self], options: nil)
+        let types = Set(pasteboard.types ?? [])
+        return !types.isDisjoint(with: supportedImageTypes)
     }
 
     private static func materializeDroppedImage(
