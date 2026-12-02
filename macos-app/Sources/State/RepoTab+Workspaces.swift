@@ -94,7 +94,7 @@ extension RepoTab {
         guard workspace.isMain else {
             return "slot \(workspace.slot)"
         }
-        return defaultMainBranchName ?? workspace.branch ?? "main checkout"
+        return defaultMainBranchName ?? workspace.branch ?? "detached"
     }
 
     /// Returns a review badge for `workspace` only when there are open review comments or a
