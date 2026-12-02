@@ -681,6 +681,28 @@ impl ReviewStore {
         })
     }
 
+    /// Updates saved local reviews whose `branch` matches `old_branch` to `new_branch` so
+    /// sidebar badges, touched-comment detection, and Send to Terminal stay in sync after
+    /// `git branch -m`.
+    pub fn rename_local_branch(
+        &self,
+        old_branch: &str,
+        new_branch: &str,
+    ) -> Result<(), GitCraftError> {
+        for summary in self.list_reviews()? {
+            if summary.branch == old_branch {
+                self.mutate(&summary.id, |_, _, review| {
+                    if review.branch_kind == ReviewBranchKind::Local && review.branch == old_branch
+                    {
+                        review.branch = new_branch.to_owned();
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     /// Finishes the current review with the user's decision. Open comments do not prevent
     /// approving.
     pub fn finish_review(

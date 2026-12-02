@@ -49,15 +49,22 @@ struct InspectorView: View {
     private var selection: Binding<BottomPaneTab> {
         Binding(
             get: {
-                if reviews.isSelected { return .review }
+                if reviews.isSelected && reviews.hasReviews { return .review }
+                if tab.isTerminalTabSelected { return .terminal }
                 return isSingleCommit ? tab.commitPane : .changes
             },
             set: { chosen in
-                if chosen == .review {
+                switch chosen {
+                case .review:
+                    tab.isTerminalTabSelected = false
                     reviews.beginNavigation()
                     reviews.isSelected = true
-                } else {
+                case .terminal:
                     reviews.leave()
+                    tab.isTerminalTabSelected = true
+                case .commit, .changes:
+                    reviews.leave()
+                    tab.isTerminalTabSelected = false
                     if isSingleCommit { tab.commitPane = chosen }
                 }
             })
@@ -71,6 +78,8 @@ struct InspectorView: View {
             }
             if reviews.isSelected && reviews.hasReviews {
                 ReviewPaneView(tab: tab)
+            } else if tab.isTerminalTabSelected {
+                GhosttyTerminalView(tab: tab)
             } else {
                 selectionView
             }
@@ -99,12 +108,29 @@ struct InspectorView: View {
 
 private struct WorkingChangesInspectorView: View {
     @ObservedObject var tab: RepoTab
+    @ObservedObject private var reviews: ReviewTabModel
     @AppStorage(GitPreferences.autoStageOnCommitKey) private var autoStageOnCommit = true
     /// Set by clicking a file, so the arrow keys move through the file lists.
     @FocusState private var fileListFocused: Bool
     /// Each list's folders open and close on their own. They start expanded.
     @State private var collapsedStagedFolders: Set<String> = []
     @State private var collapsedUnstagedFolders: Set<String> = []
+    @State private var isCommentPopoverPresented = false
+    @State private var workingCommentLine = ""
+    @State private var workingCommentBody = ""
+    @State private var workingCommentError: String?
+
+    init(tab: RepoTab) {
+        self.tab = tab
+        _reviews = ObservedObject(wrappedValue: tab.reviewTab)
+    }
+
+    private var activeBranchReviewID: String? {
+        guard !tab.currentBranch.isEmpty else { return nil }
+        return reviews.summaries.first {
+            $0.state == .active && $0.branch == tab.currentBranch
+        }?.id
+    }
 
     private var canCommit: Bool {
         tab.canCommit(autoStage: autoStageOnCommit)
@@ -333,33 +359,117 @@ private struct WorkingChangesInspectorView: View {
             .frame(minWidth: 260, idealWidth: 310, maxWidth: 420)
 
             // Right: Diff Viewer
-            DiffPaneContainer(
-                filePath: tab.selectedFilePath,
-                badgeText: tab.selectedFilePath == nil ? nil : (tab.selectedFileStaged ? "Staged" : "Unstaged"),
-                badgeColor: tab.selectedFileStaged ? .green : .orange,
-                diffRows: tab.diffRows,
-                diffRevision: tab.diffRevision,
-                emptyMessage: tab.totalChangesCount == 0
-                    ? "Working tree is clean"
-                    : "Select a changed file to inspect its diff",
-                canPreviewMarkdown: RepoTab.isMarkdownPath(tab.selectedFilePath),
-                isMarkdownPreview: tab.isMarkdownPreview,
-                markdownPreviewState: tab.markdownPreviewState,
-                repoRootPath: tab.activeCheckoutPath,
-                previewSession: tab.session,
-                previewStaged: tab.selectedFileStaged,
-                onToggleMarkdownPreview: { tab.toggleMarkdownPreview() }
-            )
+            VStack(spacing: 0) {
+                if let filePath = tab.selectedFilePath, let reviewID = activeBranchReviewID {
+                    HStack(spacing: 8) {
+                        Spacer()
+                        Button {
+                            isCommentPopoverPresented = true
+                        } label: {
+                            Label("Add Review Comment", systemImage: "text.bubble")
+                                .font(.system(size: 11))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .popover(isPresented: $isCommentPopoverPresented, arrowEdge: .bottom) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("Working-tree comment on \(filePath)")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                HStack(spacing: 6) {
+                                    Text("Line (optional):")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                    TextField("0", text: $workingCommentLine)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .frame(width: 64)
+                                }
+                                TextEditor(text: $workingCommentBody)
+                                    .font(.system(size: 12))
+                                    .frame(width: 300, height: 80)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 4)
+                                            .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+                                    )
+                                if let err = workingCommentError {
+                                    Text(err)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.red)
+                                }
+                                HStack {
+                                    Spacer()
+                                    Button("Cancel") {
+                                        workingCommentError = nil
+                                        isCommentPopoverPresented = false
+                                    }
+                                    Button("Save Comment") {
+                                        let body = workingCommentBody.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        guard !body.isEmpty else { return }
+                                        let lineText = workingCommentLine.trimmingCharacters(in: .whitespaces)
+                                        let line: UInt32
+                                        if lineText.isEmpty {
+                                            line = 0
+                                        } else if let parsed = UInt32(lineText) {
+                                            line = parsed
+                                        } else {
+                                            workingCommentError = "Line must be a positive number (or blank for whole file)."
+                                            return
+                                        }
+                                        workingCommentError = nil
+                                        Task {
+                                            let saved = await reviews.addWorkingTreeComment(
+                                                reviewID: reviewID,
+                                                path: filePath,
+                                                lineStart: line,
+                                                lineEnd: line,
+                                                body: body
+                                            )
+                                            if saved {
+                                                workingCommentLine = ""
+                                                workingCommentBody = ""
+                                                workingCommentError = nil
+                                                isCommentPopoverPresented = false
+                                            } else {
+                                                workingCommentError = reviews.failure ?? "Could not save comment."
+                                            }
+                                        }
+                                    }
+                                    .disabled(workingCommentBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                }
+                            }
+                            .padding(12)
+                        }
+                        .accessibilityIdentifier("working-tree-add-comment")
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color(nsColor: .controlBackgroundColor))
+                    Divider()
+                }
+                DiffPaneContainer(
+                    filePath: tab.selectedFilePath,
+                    badgeText: tab.selectedFilePath == nil ? nil : (tab.selectedFileStaged ? "Staged" : "Unstaged"),
+                    badgeColor: tab.selectedFileStaged ? .green : .orange,
+                    diffRows: tab.diffRows,
+                    diffRevision: tab.diffRevision,
+                    emptyMessage: tab.totalChangesCount == 0
+                        ? "Working tree is clean"
+                        : "Select a changed file to inspect its diff",
+                    canPreviewMarkdown: RepoTab.isMarkdownPath(tab.selectedFilePath),
+                    isMarkdownPreview: tab.isMarkdownPreview,
+                    markdownPreviewState: tab.markdownPreviewState,
+                    repoRootPath: tab.activeCheckoutPath,
+                    previewSession: tab.session,
+                    previewStaged: tab.selectedFileStaged,
+                    onToggleMarkdownPreview: { tab.toggleMarkdownPreview() }
+                )
+            }
         }
         .onChange(of: tab.activeCheckoutPath) {
             collapsedStagedFolders = []
             collapsedUnstagedFolders = []
-        }
-        .onAppear {
-            // With no review there is no tab bar here to reopen or restore the pane with.
-            guard !tab.hasReviews else { return }
-            if isCollapsed { isCollapsed = false }
-            if isMaximized { isMaximized = false }
         }
     }
 }

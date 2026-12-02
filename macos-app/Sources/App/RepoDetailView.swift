@@ -71,8 +71,7 @@ struct RepoDetailView: View {
             PersistentVSplit(
                 minTop: 200,
                 minBottom: 312,
-                canCollapse: tab.hasReviews
-                    || (tab.selectedCommit != nil && !tab.compareState.isActive),
+                canCollapse: !tab.compareState.isActive,
                 isExpandedToMax: $isBottomExpandedToMax
             ) {
                 ZStack(alignment: .bottom) {
@@ -279,6 +278,15 @@ private struct RepoSheets: ViewModifier {
                     RemotesSheet(tab: tab, editing: remote)
                 case let .startReview(branch):
                     ReviewStartSheet(tab: tab, branch: branch)
+                case let .trustWorkspaceConfig(worktreePath, config, launchTerminalCommand):
+                    WorkspaceTrustSheet(
+                        tab: tab,
+                        worktreePath: worktreePath,
+                        config: config,
+                        launchTerminalCommand: launchTerminalCommand
+                    )
+                case let .renameWorkspace(mode):
+                    RenameWorkspaceSheet(tab: tab, mode: mode)
                 }
             }
             .confirmationDialog(

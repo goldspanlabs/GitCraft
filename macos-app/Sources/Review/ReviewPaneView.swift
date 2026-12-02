@@ -240,6 +240,9 @@ struct ReviewPaneView: View {
                     .background(Capsule().fill(Color.primary.opacity(0.1)))
             }
             Spacer()
+            if let view, view.detail.comments.contains(where: { $0.status == .open }) {
+                sendToTerminalButton(view)
+            }
             if let view, !view.detail.comments.isEmpty || ReviewResults.currentDecision(view.detail) != nil {
                 copyButton(view)
                 copyMarkdownButton(view)
@@ -248,9 +251,13 @@ struct ReviewPaneView: View {
                 sinceButton
             }
             if let view, ReviewResults.canFinish(view.detail) {
-                Button("Finish Review…") { openFinishSheet() }
-                    .help("Say how the review went, with a few words")
-                    .accessibilityIdentifier("review-finish")
+                if view.detail.review.branchKind == .local {
+                    localMarkReadyButton(view)
+                } else {
+                    Button("Finish Review…") { openFinishSheet() }
+                        .help("Submit review decision (Approve, Request changes, or Comment)")
+                        .accessibilityIdentifier("review-finish")
+                }
             }
             if let status = runStatus, let key = runKey {
                 ReviewRunButton(
@@ -259,6 +266,10 @@ struct ReviewPaneView: View {
                     onCancel: { runner.cancel(key) })
             }
             Menu {
+                if let view, ReviewResults.canFinish(view.detail), view.detail.review.branchKind == .local {
+                    Button("Finish Review…") { openFinishSheet() }
+                        .accessibilityIdentifier("review-finish")
+                }
                 Button("Standing Instructions…") { openInstructionsSheet() }
                     .disabled(view == nil)
                     .accessibilityIdentifier("review-instructions")
@@ -328,6 +339,71 @@ struct ReviewPaneView: View {
         reviews.clearFinishFailure()
         finishReviewID = reviews.shownID
         showsFinishSheet = true
+    }
+
+    private func sendToTerminalButton(_ view: ReviewView) -> some View {
+        Button {
+            let reviewID = view.detail.review.id
+            let reviewedBranch = view.detail.review.branch
+            let session = tab.session
+            Task {
+                // Resolve the review's checkout via the shared ref-kind-aware Rust API (handling
+                // both local branch reviews and unambiguous remote-tracking checkouts) BEFORE
+                // preparing the payload so switching workspaces mid-flight never misroutes.
+                let resolvedPath: String?
+                do {
+                    resolvedPath = try await Task.detached(priority: .userInitiated) {
+                        try session.resolveReviewWorkspacePath(reviewId: reviewID)
+                    }.value
+                } catch {
+                    tab.showError(error)
+                    return
+                }
+                guard let targetPath = resolvedPath else {
+                    tab.showError(
+                        GitCraftError.Message(
+                            msg: "Branch \"\(reviewedBranch)\" has no unambiguous workspace checkout. Switch to or create a workspace tracking it before sending comments to Terminal."
+                        )
+                    )
+                    return
+                }
+                guard let payload = await reviews.prepareTerminalPayload(reviewID: reviewID) else { return }
+                if tab.activeCheckoutPath != targetPath {
+                    tab.switchCheckout(to: targetPath)
+                }
+                tab.openTerminalTab()
+                let result = await WorkspaceTerminalStore.shared.sendToTerminal(
+                    payload.pasteText,
+                    for: targetPath,
+                    in: tab,
+                    pressEnter: false
+                )
+                if result == false {
+                    tab.showError(
+                        GitCraftError.Message(
+                            msg: "Could not paste multiline review comments because the active shell has not enabled bracketed paste mode (CSI ?2004h). Use Copy as Prompt or switch to a shell/agent that supports bracketed paste."
+                        )
+                    )
+                }
+            }
+        } label: {
+            Label("Send to Terminal", systemImage: "terminal")
+        }
+        .keyboardShortcut(.return, modifiers: .command)
+        .help("Bracketed-paste open review comments into the reviewed branch's workspace terminal (⌘↩)")
+        .accessibilityIdentifier("review-send-to-terminal")
+    }
+
+    private func localMarkReadyButton(_ view: ReviewView) -> some View {
+        let isReady = view.detail.phase == .ready
+        return Button {
+            Task { _ = await reviews.markLocalReady(reviewID: view.detail.review.id) }
+        } label: {
+            Label(isReady ? "Ready" : "Mark Ready", systemImage: isReady ? "checkmark.circle.fill" : "checkmark.circle")
+        }
+        .disabled(reviews.isFinishing || isReady)
+        .help(isReady ? "This local review is marked ready" : "Mark this local review ready")
+        .accessibilityIdentifier("review-mark-ready")
     }
 
     private func copyButton(_ view: ReviewView) -> some View {
@@ -488,7 +564,11 @@ struct ReviewPaneView: View {
                 diffRevision: revision,
                 emptyMessage: ReviewText.emptyDiff(selectedFile),
                 cards: cardState.diffCards(
-                    focus.entries, saving: reviews.changing, state: { reply(to: $0).state })
+                    focus.entries,
+                    saving: reviews.changing,
+                    touched: reviews.touchedCommentIDs,
+                    state: { reply(to: $0).state }
+                )
                     + focus.gaps.map { DiffCard(id: $0.id, afterRow: $0.afterRow, revision: $0.hidden.count) },
                 cardView: { id in
                     if let gap = focus.gaps.first(where: { $0.id == id }) {
@@ -531,6 +611,7 @@ struct ReviewPaneView: View {
         ReviewCommentCard(
             card: card, isOpen: cardState.isOpen(card), isSaving: reviews.changing.contains(card.id),
             reply: reply(to: card),
+            isModifiedSinceComment: reviews.touchedCommentIDs.contains(card.id),
             onToggle: { cardState.toggle(card) },
             onSetStatus: {
                 Task {

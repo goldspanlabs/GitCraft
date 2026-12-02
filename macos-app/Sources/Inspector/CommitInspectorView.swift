@@ -54,7 +54,7 @@ struct CommitInspectorView: View {
                     tab.selectCommitFile(path)
                     tab.commitPane = .changes
                 }
-            case .changes, .review:
+            case .changes, .terminal, .review:
                 changesPane
             }
         }

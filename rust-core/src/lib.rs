@@ -14,6 +14,7 @@ mod review;
 mod status;
 mod validation;
 mod watcher;
+mod workspace;
 mod worktree;
 
 pub use agents::interface::{
@@ -38,7 +39,7 @@ pub use review::{
         ReviewBaseCandidate, ReviewBlockSize, ReviewContextPreview, ReviewExcludedFile, ReviewPlan,
         ReviewPlanProblem, ReviewRefChoice, ReviewRefKind, ReviewSizeLevel,
     },
-    interface::NewReviewComment,
+    interface::{NewReviewComment, ReviewTerminalPayload},
     lifecycle::{PreparedReviewRun, ReviewLeftoverWorktree, ReviewRunResult},
     view::{ReviewBranchState, ReviewChanges, ReviewPlacedComment, ReviewView, ReviewViewFile},
     worktree_run::{ReviewTamperCheck, ReviewTamperFailure},
@@ -50,6 +51,10 @@ pub use review::{
     ReviewProblem, ReviewProposal, ReviewProposalKind, ReviewProposalState, ReviewReport,
     ReviewResolver, ReviewRun, ReviewRunKind, ReviewRunOutcome, ReviewSettings, ReviewSeverity,
     ReviewSnapshotKey, ReviewState, ReviewSummary, ReviewViewedFile,
+};
+pub use workspace::{
+    AllocatedServicePort, WorkspaceConfig, WorkspaceInfo, WorkspaceRepoCommand,
+    WorkspaceServiceConfig,
 };
 
 /// Checks whether the `git` CLI is installed, runnable and recent enough.

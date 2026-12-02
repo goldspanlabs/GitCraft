@@ -1,5 +1,21 @@
 // swift-tools-version: 5.9
+import Foundation
 import PackageDescription
+
+let ghosttyFrameworkPath = "Frameworks/GhosttyKit.xcframework"
+let hasGhosttyKit = FileManager.default.fileExists(
+    atPath: URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .appendingPathComponent(ghosttyFrameworkPath)
+        .path
+)
+
+var appDependencies: [Target.Dependency] = []
+var extraTargets: [Target] = []
+if hasGhosttyKit {
+    appDependencies.append("GhosttyKit")
+    extraTargets.append(.binaryTarget(name: "GhosttyKit", path: ghosttyFrameworkPath))
+}
 
 let package = Package(
     name: "GitCraft",
@@ -8,6 +24,7 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "GitCraft",
+            dependencies: appDependencies,
             path: "Sources",
             linkerSettings: [
                 .linkedFramework("AppKit"),
@@ -22,5 +39,5 @@ let package = Package(
             dependencies: ["GitCraft"],
             path: "Tests/GitCraftTests"
         ),
-    ]
+    ] + extraTargets
 )

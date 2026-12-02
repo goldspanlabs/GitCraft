@@ -186,7 +186,7 @@ final class RepoWindowController: WorkspaceWindowController, NSWindowDelegate, N
     init(tab: RepoTab, workspace: WorkspaceState) {
         self.tab = tab
 
-        let sidebar = NSHostingController(rootView: AppearanceScoped { SidebarView(tab: tab) })
+        let sidebar = NSHostingController(rootView: AppearanceScoped { WorkspacesSidebarView(tab: tab) })
         sidebar.sizingOptions = []
         let detail = NSHostingController(rootView: AppearanceScoped {
             RepoDetailView(workspace: workspace, tab: tab)

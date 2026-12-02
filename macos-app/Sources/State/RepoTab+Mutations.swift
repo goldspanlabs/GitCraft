@@ -577,8 +577,17 @@ extension RepoTab {
                 + "of this repository is available to switch to."
             return
         }
+        // Prepare service stop + [teardown] cleanup on main actor, then execute it OFF the main
+        // actor inside `performMutation` BEFORE `session.removeWorktree` deletes the directory.
+        let stopCleanup = WorkspaceServiceRunner.shared.prepareStopCleanup(
+            for: canonical,
+            in: self,
+            runTeardown: true,
+            synchronous: false
+        )
         let prepared = SendableBox<RepoSession?>(nil)
         performMutation({ session in
+            stopCleanup?()
             if wasActive, let fallback {
                 // Opening runs `git worktree list`, so it stays off the main actor. The fallback
                 // must still be a checkout of this repository: its own worktree list has to
@@ -604,6 +613,7 @@ extension RepoTab {
             if let fallback, let next = prepared.value {
                 self.switchCheckout(to: fallback, using: next)
             }
+            WorkspaceTerminalStore.shared.closeDeck(for: canonical)
         }, onFailure: { [weak self] error in
             // A safe remove refused because the worktree has modified, staged, or untracked
             // files: ask for explicit confirmation before force-removing.

@@ -136,7 +136,10 @@ pub(crate) fn contains_path(
         Some(root) => list_user_entries(repo, root)?,
         None => list_entries(repo)?,
     };
-    Ok(entries.iter().any(|worktree| worktree.path == path))
+    let canonical_target = canonical_or_given(Path::new(path));
+    Ok(entries.iter().any(|worktree| {
+        worktree.path == path || canonical_or_given(Path::new(&worktree.path)) == canonical_target
+    }))
 }
 
 /// Lists user-visible worktrees with their dirty counts. The checkout at `skip` is not
