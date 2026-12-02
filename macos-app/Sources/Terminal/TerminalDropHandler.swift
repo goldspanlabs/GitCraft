@@ -110,7 +110,9 @@ enum TerminalDropHandler {
                 case 0x27: out += "\\'"
                 case 0x5C: out += "\\\\"
                 case 0x00 ..< 0x20, 0x7F, 0x80 ... 0x9F:
-                    out += String(format: "\\x%02x", scalar.value)
+                    for byte in String(scalar).utf8 {
+                        out += String(format: "\\x%02x", byte)
+                    }
                 default:
                     out.unicodeScalars.append(scalar)
                 }

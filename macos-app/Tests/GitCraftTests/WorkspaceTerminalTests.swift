@@ -286,6 +286,10 @@ final class WorkspaceTerminalTests: XCTestCase {
             TerminalDropHandler.shellEscapePath("/tmp/line1\nline2"),
             "$'/tmp/line1\\nline2'"
         )
+        XCTAssertEqual(
+            TerminalDropHandler.shellEscapePath("/tmp/nel\u{0085}file"),
+            "$'/tmp/nel\\xc2\\x85file'"
+        )
     }
 
     func testTerminalDropHandlerExtractsFileURLsAndPrefersThemOverImageData() throws {
