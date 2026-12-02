@@ -22,6 +22,7 @@ struct RenameWorkspaceSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var inputText: String
+    @State private var alsoRenameFolder: Bool
     @FocusState private var isFocused: Bool
 
     init(tab: RepoTab, mode: WorkspaceRenameMode) {
@@ -30,10 +31,21 @@ struct RenameWorkspaceSheet: View {
         switch mode {
         case let .label(ws):
             _inputText = State(initialValue: ws.label ?? "")
-        case let .branch(_, currentBranch):
+            _alsoRenameFolder = State(initialValue: false)
+        case let .branch(ws, currentBranch):
             _inputText = State(initialValue: currentBranch)
+            // Default to keeping the linked worktree folder in sync when it already follows
+            // the `<repo>-<branch>` naming convention.
+            let suggested = NewWorktreeSheet.suggestedPath(repoPath: tab.repoPath, suffix: currentBranch)
+            let expectedFolderName = URL(fileURLWithPath: suggested).lastPathComponent
+            let currentFolderName = URL(fileURLWithPath: ws.path).lastPathComponent
+            let matchesConvention = !ws.isMain
+                && !ws.isLocked
+                && currentFolderName == expectedFolderName
+            _alsoRenameFolder = State(initialValue: matchesConvention)
         case let .folder(ws):
             _inputText = State(initialValue: URL(fileURLWithPath: ws.path).lastPathComponent)
+            _alsoRenameFolder = State(initialValue: false)
         }
     }
 
@@ -87,9 +99,20 @@ struct RenameWorkspaceSheet: View {
     }
 
     private var destinationFolderPath: String? {
-        guard case let .folder(ws) = mode, !trimmed.isEmpty else { return nil }
-        let parent = URL(fileURLWithPath: ws.path).deletingLastPathComponent()
-        return parent.appendingPathComponent(trimmed).path
+        guard !trimmed.isEmpty else { return nil }
+        switch mode {
+        case .label:
+            return nil
+        case let .branch(ws, _):
+            guard !ws.isMain, !ws.isLocked else { return nil }
+            let suggested = NewWorktreeSheet.suggestedPath(repoPath: tab.repoPath, suffix: trimmed)
+            let suggestedName = URL(fileURLWithPath: suggested).lastPathComponent
+            let parent = URL(fileURLWithPath: ws.path).deletingLastPathComponent()
+            return parent.appendingPathComponent(suggestedName).path
+        case let .folder(ws):
+            let parent = URL(fileURLWithPath: ws.path).deletingLastPathComponent()
+            return parent.appendingPathComponent(trimmed).path
+        }
     }
 
     var body: some View {
@@ -106,11 +129,34 @@ struct RenameWorkspaceSheet: View {
                     .textFieldStyle(.roundedBorder)
                     .focused($isFocused)
                     .frame(width: 380)
+                    .onChange(of: inputText) { _, newValue in
+                        if case .branch = mode,
+                           let replacement = BranchSpaceReplacement.current.replacement,
+                           newValue.contains(" ")
+                        {
+                            inputText = newValue.replacingOccurrences(of: " ", with: replacement)
+                        }
+                    }
                     .onSubmit {
                         if !isConfirmDisabled && !tab.isBusy {
                             submit()
                         }
                     }
+
+                if case let .branch(ws, _) = mode, !ws.isMain, !ws.isLocked {
+                    Toggle("Also rename worktree folder", isOn: $alsoRenameFolder)
+                        .font(.system(size: 12.5))
+                        .padding(.top, 2)
+
+                    if alsoRenameFolder, let destination = destinationFolderPath {
+                        Text("New path: \(destination)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                            .frame(width: 380, alignment: .leading)
+                    }
+                }
 
                 if case let .folder(ws) = mode {
                     let preview = destinationFolderPath ?? ws.path
@@ -144,8 +190,14 @@ struct RenameWorkspaceSheet: View {
         case let .label(ws):
             tab.setWorkspaceLabel(trimmed.isEmpty ? nil : trimmed, for: ws.path)
             dismiss()
-        case let .branch(_, current):
-            tab.renameWorkspaceBranch(from: current, to: trimmed)
+        case let .branch(ws, current):
+            let moveDest = alsoRenameFolder ? destinationFolderPath : nil
+            tab.renameWorkspaceBranch(
+                from: current,
+                to: trimmed,
+                alsoMoveWorktreeFrom: moveDest != nil ? ws.path : nil,
+                to: moveDest
+            )
             dismiss()
         case let .folder(ws):
             guard let destination = destinationFolderPath else { return }

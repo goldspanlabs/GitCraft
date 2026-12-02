@@ -196,10 +196,52 @@ extension RepoTab {
         })
     }
 
-    /// Renames a local branch (`git branch -m`), updating any workspace tracking that branch.
-    func renameWorkspaceBranch(from oldName: String, to newName: String) {
+    /// Renames a local branch (`git branch -m`), optionally moving the linked worktree folder on
+    /// disk (`git worktree move`) to match the new branch name in the same operation.
+    func renameWorkspaceBranch(
+        from oldName: String,
+        to newName: String,
+        alsoMoveWorktreeFrom oldPath: String? = nil,
+        to newPath: String? = nil
+    ) {
+        guard let oldPath, let newPath, oldPath != newPath else {
+            performMutation({ session in
+                try session.renameBranch(oldName: oldName, newName: newName)
+            })
+            return
+        }
+
+        let oldCanonical = Self.canonicalPath(for: oldPath)
+        let wasActive = (oldCanonical == activeCheckoutPath)
+        let stopCleanup = WorkspaceServiceRunner.shared.prepareStopCleanup(
+            for: oldCanonical,
+            in: self,
+            runTeardown: false,
+            synchronous: false
+        )
+        WorkspaceTerminalStore.shared.closeDeck(for: oldCanonical)
+
+        let movedPathBox = SendableBox<String?>(nil)
+        let nextSessionBox = SendableBox<RepoSession?>(nil)
         performMutation({ session in
             try session.renameBranch(oldName: oldName, newName: newName)
+            stopCleanup?()
+            let movedPath = try session.moveWorktree(path: oldPath, newPath: newPath)
+            movedPathBox.value = movedPath
+            if wasActive {
+                nextSessionBox.value = try RepoSession(path: movedPath)
+            }
+        }, onSuccess: { [weak self] in
+            guard let self, let movedPath = movedPathBox.value else { return }
+            let newCanonical = Self.canonicalPath(for: movedPath)
+            if let oldRuntime = self.workspaceRuntimeByPath.removeValue(forKey: oldCanonical) {
+                self.workspaceRuntimeByPath[newCanonical] = oldRuntime
+            }
+            if wasActive, let next = nextSessionBox.value {
+                self.switchCheckout(to: newCanonical, using: next)
+            } else {
+                self.refreshWorktrees()
+            }
         })
     }
 
