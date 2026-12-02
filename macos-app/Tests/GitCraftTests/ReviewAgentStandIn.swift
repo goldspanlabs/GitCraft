@@ -74,6 +74,18 @@ struct ReviewAgentStandIn {
             settings.setChoice(AgentChoice(customPath: script.path), for: .claudeCode)
             settings.setChoice(AgentChoice(customPath: "/nonexistent/codex"), for: .codex)
         }
+        if signedIn, checkSeconds == 0 {
+            model.seedProbe(AgentProbe(
+                adapter: .claudeCode,
+                binaryPath: script.path,
+                foundVia: .customPath,
+                version: "9.9.9 (stand-in)",
+                auth: .ready,
+                authDetail: nil,
+                problem: nil,
+                models: []
+            ))
+        }
         return model
     }
 

@@ -8,13 +8,17 @@ final class ReviewStartSheetTests: XCTestCase {
 
     private let topic = ReviewRefChoice(name: "topic", kind: .local)
 
+    private static let repoTemplate = CachedRepoTemplate("review-sheet-repo") { url in
+        try makeTestRepository(at: url)
+        try git(["switch", "-c", "topic"], in: url)
+        try "bravo\n".write(to: url.appendingPathComponent("b.txt"), atomically: true, encoding: .utf8)
+        try git(["add", "b.txt"], in: url)
+        try git(["commit", "-m", "topic"], in: url)
+    }
+
     override func setUpWithError() throws {
         root = temporaryFolderURL("review-sheet")
-        repo = try makeTestRepository(at: root.appendingPathComponent("repo", isDirectory: true))
-        try git(["switch", "-c", "topic"], in: repo)
-        try "bravo\n".write(to: repo.appendingPathComponent("b.txt"), atomically: true, encoding: .utf8)
-        try git(["add", "b.txt"], in: repo)
-        try git(["commit", "-m", "topic"], in: repo)
+        repo = try Self.repoTemplate.clone(to: root.appendingPathComponent("repo", isDirectory: true))
     }
 
     override func tearDownWithError() throws {

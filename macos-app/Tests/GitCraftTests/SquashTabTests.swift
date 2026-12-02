@@ -11,14 +11,18 @@ final class SquashTabTests: XCTestCase {
     private var root: URL!
     private var repo: URL!
 
+    private static let repoTemplate = CachedRepoTemplate("gitcraft-squash-repo") { url in
+        try makeTestRepository(at: url)
+        for name in ["one", "two", "three"] {
+            try "\(name)\n".write(to: url.appendingPathComponent("\(name).txt"), atomically: true, encoding: .utf8)
+            try git(["add", "-A"], in: url)
+            try git(["commit", "-q", "-m", name], in: url)
+        }
+    }
+
     override func setUpWithError() throws {
         root = temporaryFolderURL("gitcraft-squash-test")
-        repo = try makeTestRepository(at: root.appendingPathComponent("repo", isDirectory: true))
-        for name in ["one", "two", "three"] {
-            try "\(name)\n".write(to: repo.appendingPathComponent("\(name).txt"), atomically: true, encoding: .utf8)
-            try git(["add", "-A"], in: repo)
-            try git(["commit", "-q", "-m", name], in: repo)
-        }
+        repo = try Self.repoTemplate.clone(to: root.appendingPathComponent("repo", isDirectory: true))
     }
 
     override func tearDownWithError() throws {

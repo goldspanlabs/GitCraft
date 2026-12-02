@@ -6,14 +6,18 @@ import XCTest
 final class GitDropTabTests: XCTestCase {
     private var repo: URL!
 
-    override func setUpWithError() throws {
-        repo = try makeTestRepository(at: temporaryFolderURL("gitcraft-drop-test"))
+    private static let repoTemplate = CachedRepoTemplate("gitcraft-drop-repo") { url in
+        try makeTestRepository(at: url)
         for name in ["one", "two", "three"] {
-            try "\(name)\n".write(to: repo.appendingPathComponent("\(name).txt"), atomically: true, encoding: .utf8)
-            try git(["add", "-A"], in: repo)
-            try git(["commit", "-m", name], in: repo)
+            try "\(name)\n".write(to: url.appendingPathComponent("\(name).txt"), atomically: true, encoding: .utf8)
+            try git(["add", "-A"], in: url)
+            try git(["commit", "-m", name], in: url)
         }
-        try git(["branch", "feature", "HEAD~1"], in: repo)
+        try git(["branch", "feature", "HEAD~1"], in: url)
+    }
+
+    override func setUpWithError() throws {
+        repo = try Self.repoTemplate.clone(to: temporaryFolderURL("gitcraft-drop-test"))
     }
 
     override func tearDownWithError() throws {
