@@ -2,22 +2,24 @@ RUST_DIR := rust-core
 APP_DIR := macos-app
 BUILD_DIR := build
 APP := $(BUILD_DIR)/GitCraft.app
-UNIFFI := $(RUST_DIR)/target/release/uniffi-bindgen
+RUST_PROFILE ?= release
+CARGO_PROFILE_FLAG := $(if $(filter debug,$(RUST_PROFILE)),,--release)
+UNIFFI := $(RUST_DIR)/target/$(RUST_PROFILE)/uniffi-bindgen
 
-SWIFT_FLAGS := -Xswiftc "-I$(CURDIR)/$(APP_DIR)/Sources/Generated" -Xcc "-fmodule-map-file=$(CURDIR)/$(APP_DIR)/Sources/Generated/gitcraft_coreFFI.modulemap" -Xlinker "-L$(CURDIR)/$(RUST_DIR)/target/release"
+SWIFT_FLAGS := -Xswiftc "-I$(CURDIR)/$(APP_DIR)/Sources/Generated" -Xcc "-fmodule-map-file=$(CURDIR)/$(APP_DIR)/Sources/Generated/gitcraft_coreFFI.modulemap" -Xlinker "-L$(CURDIR)/$(RUST_DIR)/target/$(RUST_PROFILE)"
 
 .PHONY: all rust bindings swift test-swift ui-tests bundle dmg clean
 
 all: bundle
 
 rust:
-	cargo build --release --manifest-path $(RUST_DIR)/Cargo.toml
+	cargo build $(CARGO_PROFILE_FLAG) --manifest-path $(RUST_DIR)/Cargo.toml
 
 bindings: rust
 	@set -eu; \
 	TMP_DIR="$$(mktemp -d)"; \
 	trap 'rm -rf "$$TMP_DIR"' EXIT; \
-	cargo run --release --manifest-path $(RUST_DIR)/Cargo.toml --bin uniffi-bindgen -- generate "$(RUST_DIR)/src/gitcraft_core.udl" --language swift --crate gitcraft_core --out-dir "$$TMP_DIR"; \
+	cargo run $(CARGO_PROFILE_FLAG) --manifest-path $(RUST_DIR)/Cargo.toml --bin uniffi-bindgen -- generate "$(RUST_DIR)/src/gitcraft_core.udl" --language swift --crate gitcraft_core --out-dir "$$TMP_DIR"; \
 	mkdir -p "$(APP_DIR)/Sources/Generated"; \
 	for f in "$$TMP_DIR"/*; do \
 		dest="$(APP_DIR)/Sources/Generated/$$(basename "$$f")"; \
@@ -30,7 +32,7 @@ swift: rust bindings
 	cd "$(APP_DIR)" && swift build -c release $(SWIFT_FLAGS)
 
 test-swift: rust bindings
-	cd "$(APP_DIR)" && swift test $(SWIFT_FLAGS)
+	cd "$(APP_DIR)" && swift test --parallel $(SWIFT_FLAGS)
 
 ui-tests: bundle
 	cd $(APP_DIR)/UITests && xcodegen generate --spec project.yml --project .

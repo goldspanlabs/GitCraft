@@ -229,7 +229,7 @@ jobs:
       - name: Show tool versions
         run: sw_vers && xcodebuild -version && git --version
       - name: Run Swift tests
-        run: make test-swift
+        run: make test-swift RUST_PROFILE=debug
 
   ui-tests:
     needs: [changes, build-app]
