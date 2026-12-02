@@ -258,8 +258,10 @@ struct TerminalScreenBuffer {
     private mutating func scrollUpRegion(lines count: Int, from top: Int? = nil) {
         let topRow = max(0, min(top ?? scrollTop, scrollBottom))
         let n = max(1, min(count, scrollBottom - topRow + 1))
-        for r in topRow...(scrollBottom - n) {
-            grid[r] = grid[r + n]
+        if n < scrollBottom - topRow + 1 {
+            for r in topRow...(scrollBottom - n) {
+                grid[r] = grid[r + n]
+            }
         }
         for r in (scrollBottom - n + 1)...scrollBottom {
             grid[r] = Array(repeating: " ", count: cols)
