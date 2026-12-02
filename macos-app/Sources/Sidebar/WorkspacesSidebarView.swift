@@ -58,11 +58,7 @@ struct WorkspacesSidebarView: View {
                             runtime: tab.runtimeState(for: workspace.path),
                             reviewBadge: tab.reviewBadge(for: workspace),
                             onSelect: { tab.switchCheckout(to: workspace.path) },
-                            onToggleServices: { tab.toggleWorkspaceServices(for: workspace.path) },
-                            onOpenPort: { url in
-                                guard WorkspaceURLPolicy.isAllowedWebURL(url) else { return }
-                                NSWorkspace.shared.open(url)
-                            }
+                            onToggleServices: { tab.toggleWorkspaceServices(for: workspace.path) }
                         )
                         .contextMenu {
                             contextMenuItems(for: workspace)
