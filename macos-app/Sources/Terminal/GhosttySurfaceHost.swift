@@ -19,7 +19,13 @@ final class GhosttyAppRuntime {
     private var configPath: String?
     private var configDirectory: URL?
     private var tickScheduled = false
-    private var pendingTeardowns: [ObjectIdentifier: (surface: ghostty_surface_t, view: GhosttyMetalSurfaceView, group: DispatchGroup)] = [:]
+    private var pendingTeardowns: [ObjectIdentifier: (
+        surface: ghostty_surface_t,
+        view: GhosttyMetalSurfaceView,
+        group: DispatchGroup,
+        rootPID: pid_t,
+        jobPGIDs: [pid_t]
+    )] = [:]
     private var currentColorScheme: ghostty_color_scheme_e = {
         let match = NSApp?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])
         return match == .aqua ? GHOSTTY_COLOR_SCHEME_LIGHT : GHOSTTY_COLOR_SCHEME_DARK
@@ -172,10 +178,12 @@ final class GhosttyAppRuntime {
     func registerPendingTeardown(
         _ surface: ghostty_surface_t,
         view: GhosttyMetalSurfaceView,
-        group: DispatchGroup
+        group: DispatchGroup,
+        rootPID: pid_t,
+        jobPGIDs: [pid_t]
     ) -> ObjectIdentifier {
         let key = ObjectIdentifier(view)
-        pendingTeardowns[key] = (surface, view, group)
+        pendingTeardowns[key] = (surface, view, group, rootPID, jobPGIDs)
         return key
     }
 
@@ -187,12 +195,18 @@ final class GhosttyAppRuntime {
 
     func shutdown() {
         NotificationCenter.default.removeObserver(self)
-        // Drain any asynchronous surface teardowns (bounded wait) before freeing `ghostty_app_t`
-        // so `ghostty_surface_free` never runs after `ghostty_app_free`.
+        // Drain any asynchronous surface teardowns (completing remaining PGID escalation
+        // synchronously if the background worker hasn't finished yet) before freeing `ghostty_app_t`.
         let pending = pendingTeardowns
         pendingTeardowns.removeAll()
         for (_, entry) in pending {
-            _ = entry.group.wait(timeout: .now() + .milliseconds(350))
+            if entry.group.wait(timeout: .now() + .milliseconds(650)) == .timedOut, entry.rootPID > 0 {
+                PTYSession.terminateShellAndJobs(
+                    shellPID: entry.rootPID,
+                    jobPGIDs: entry.jobPGIDs,
+                    timeoutMs: 250
+                )
+            }
             ghostty_surface_free(entry.surface)
             withExtendedLifetime(entry.view) {}
         }
@@ -324,6 +338,7 @@ final class GhosttyAppRuntime {
             shell-integration = detect
             mouse-hide-while-typing = true
             scrollback-limit = 10000000
+            keybind = shift+enter=text:\\x1b[13;2u
             """
 
             try darkTheme.write(to: darkURL, atomically: true, encoding: .utf8)
@@ -453,10 +468,20 @@ final class GhosttyAppRuntime {
             return true
 
         case GHOSTTY_ACTION_SHOW_CHILD_EXITED:
-            guard let view = targetView else { return true }
+            guard let view = targetView else { return false }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     view.handleChildExited()
+                }
+            }
+            // Return `false` so Ghostty preserves its built-in child-exited notice.
+            return false
+
+        case GHOSTTY_ACTION_SELECTION_CHANGED:
+            guard let view = targetView else { return false }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    NSAccessibility.post(element: view, notification: .selectedTextChanged)
                 }
             }
             return true
@@ -558,6 +583,39 @@ final class GhosttyAppRuntime {
                     return GHOSTTY_CLIPBOARD_READ_UNSUPPORTED
                 }
                 let text = NSPasteboard.general.string(forType: .string)
+                let hasText = (text != nil)
+                // For listing-only requests (`list == true` with no requested MIME types),
+                // advertise `text/plain` in `available` without sending `contents`.
+                if list, mimesLen == 0 {
+                    if hasText {
+                        "text/plain".withCString { mimePtr in
+                            let mimeConst: UnsafePointer<CChar>? = mimePtr
+                            withUnsafePointer(to: mimeConst) { availPtr in
+                                var complete = ghostty_clipboard_complete_s(
+                                    contents: nil,
+                                    contents_len: 0,
+                                    available: availPtr,
+                                    available_len: 1,
+                                    confirmed: false,
+                                    remember: false
+                                )
+                                ghostty_surface_complete_clipboard_request(surface, &complete, state)
+                            }
+                        }
+                    } else {
+                        var complete = ghostty_clipboard_complete_s(
+                            contents: nil,
+                            contents_len: 0,
+                            available: nil,
+                            available_len: 0,
+                            confirmed: false,
+                            remember: false
+                        )
+                        ghostty_surface_complete_clipboard_request(surface, &complete, state)
+                    }
+                    return GHOSTTY_CLIPBOARD_READ_STARTED
+                }
+
                 var wantsText = (mimesLen == 0)
                 if let mimes, mimesLen > 0 {
                     for i in 0..<mimesLen {
@@ -594,16 +652,19 @@ final class GhosttyAppRuntime {
                             data: dataPtr,
                             len: buf.count
                         )
+                        let mimeConst: UnsafePointer<CChar>? = mimePtr
                         withUnsafePointer(to: content) { contentPtr in
-                            var complete = ghostty_clipboard_complete_s(
-                                contents: contentPtr,
-                                contents_len: 1,
-                                available: nil,
-                                available_len: 0,
-                                confirmed: false,
-                                remember: false
-                            )
-                            ghostty_surface_complete_clipboard_request(surface, &complete, state)
+                            withUnsafePointer(to: mimeConst) { availPtr in
+                                var complete = ghostty_clipboard_complete_s(
+                                    contents: contentPtr,
+                                    contents_len: 1,
+                                    available: list ? availPtr : nil,
+                                    available_len: list ? 1 : 0,
+                                    confirmed: false,
+                                    remember: false
+                                )
+                                ghostty_surface_complete_clipboard_request(surface, &complete, state)
+                            }
                         }
                     }
                 }
@@ -840,10 +901,16 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
         }
 
         let trimmedCmd = initialCommand?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let shellCommand: String? = if let trimmedCmd, !trimmedCmd.isEmpty {
-            trimmedCmd
+        let shellCommand: String?
+        if let trimmedCmd, !trimmedCmd.isEmpty {
+            // Ghostty wraps `command` with `exec -l <command>`, which alters compound commands
+            // and builtins (`&&`, `cd`, etc.). Wrap in `<shell> -l -c <cmd>` to match PTYSession.
+            let shell = ProcessInfo.processInfo.environment["SHELL"].flatMap { $0.isEmpty ? nil : $0 } ?? "/bin/zsh"
+            let escapedShell = "'" + shell.replacingOccurrences(of: "'", with: "'\\''") + "'"
+            let escapedCmd = "'" + trimmedCmd.replacingOccurrences(of: "'", with: "'\\''") + "'"
+            shellCommand = "\(escapedShell) -l -c \(escapedCmd)"
         } else {
-            nil
+            shellCommand = nil
         }
 
         let cEnvStrings: [(UnsafeMutablePointer<CChar>?, UnsafeMutablePointer<CChar>?)] = envPairs.map {
@@ -882,6 +949,10 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
             return ghostty_surface_new(app, &cfg)
         }
         self.surface = created
+        if let created {
+            // Ghostty defaults new surfaces to focused; start unfocused until responder takes focus.
+            ghostty_surface_set_focus(created, false)
+        }
     }
 
     // MARK: - Lifecycle & Teardown
@@ -976,7 +1047,13 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
             // `ghostty_app_t`, and retain `self` until `ghostty_surface_free` completes.
             let bgGroup = DispatchGroup()
             bgGroup.enter()
-            let key = GhosttyAppRuntime.shared.registerPendingTeardown(surface, view: self, group: bgGroup)
+            let key = GhosttyAppRuntime.shared.registerPendingTeardown(
+                surface,
+                view: self,
+                group: bgGroup,
+                rootPID: rootPID,
+                jobPGIDs: jobPGIDs
+            )
             DispatchQueue.global(qos: .utility).async {
                 if rootPID > 0 {
                     PTYSession.terminateShellAndJobs(shellPID: rootPID, jobPGIDs: jobPGIDs, timeoutMs: timeoutMs)
@@ -1041,8 +1118,11 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
     private func scheduleStartupPasteFlush() {
         guard startupFlushTask == nil else { return }
         startupFlushTask = Task { @MainActor [weak self] in
-            for _ in 0..<8 {
-                try? await Task.sleep(for: .milliseconds(200))
+            var attempt = 0
+            while true {
+                let delayMs = attempt < 10 ? 200 : 500
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                attempt += 1
                 guard let self, !Task.isCancelled, !self.isClosing,
                       let surface = self.surface,
                       !ghostty_surface_process_exited(surface)
@@ -1134,6 +1214,9 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if let surface {
+            ghostty_surface_set_occlusion(surface, window != nil)
+        }
         syncDisplayAndBackingProperties()
     }
 
@@ -1441,12 +1524,55 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
         var w: Double = 0
         var h: Double = 0
         ghostty_surface_ime_point(surface, &x, &y, &w, &h)
-        let viewRect = NSRect(x: x, y: bounds.height - y - h, width: max(1, w), height: max(1, h))
+        let viewRect = NSRect(x: x, y: bounds.height - y, width: max(1, w), height: max(1, h))
         let winRect = convert(viewRect, to: nil)
         return window.convertToScreen(winRect)
     }
 
     override func doCommand(by _: Selector) {}
+
+    // MARK: - Accessibility
+
+    override func isAccessibilityElement() -> Bool { true }
+
+    override func accessibilityRole() -> NSAccessibility.Role? { .textArea }
+
+    override func accessibilityLabel() -> String? {
+        session?.title ?? "Terminal"
+    }
+
+    override func accessibilityValue() -> Any? {
+        guard let surface else { return "" }
+        var text = ghostty_text_s()
+        let sel = ghostty_selection_s(
+            top_left: ghostty_point_s(
+                tag: GHOSTTY_POINT_SCREEN,
+                coord: GHOSTTY_POINT_COORD_TOP_LEFT,
+                x: 0,
+                y: 0
+            ),
+            bottom_right: ghostty_point_s(
+                tag: GHOSTTY_POINT_SCREEN,
+                coord: GHOSTTY_POINT_COORD_BOTTOM_RIGHT,
+                x: 0,
+                y: 0
+            ),
+            rectangle: false
+        )
+        guard ghostty_surface_read_text(surface, sel, &text) else { return "" }
+        defer { ghostty_surface_free_text(surface, &text) }
+        guard let ptr = text.text else { return "" }
+        return String(cString: ptr)
+    }
+
+    override func accessibilitySelectedText() -> String? {
+        guard let surface, ghostty_surface_has_selection(surface) else { return nil }
+        var text = ghostty_text_s()
+        guard ghostty_surface_read_selection(surface, &text) else { return nil }
+        defer { ghostty_surface_free_text(surface, &text) }
+        guard let ptr = text.text else { return nil }
+        return String(cString: ptr)
+    }
 
     // MARK: - Mouse & Scroll
 

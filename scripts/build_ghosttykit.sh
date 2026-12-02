@@ -149,6 +149,9 @@ if [[ -d "${SHARE_DIR}/ghostty/shell-integration" || -d "${SHARE_DIR}/terminfo" 
   if [[ -d "${SHARE_DIR}/terminfo" ]]; then
     cp -R "${SHARE_DIR}/terminfo" "${TMP_RES}/"
   fi
+  if [[ -f "${GHOSTTY_SRC}/LICENSE" ]]; then
+    cp "${GHOSTTY_SRC}/LICENSE" "${TMP_RES}/ghostty/LICENSE"
+  fi
   rm -rf "${RESOURCES_OUT_DIR}"
   mv "${TMP_RES}" "${RESOURCES_OUT_DIR}"
 fi
