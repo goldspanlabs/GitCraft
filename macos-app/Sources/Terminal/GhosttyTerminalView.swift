@@ -154,14 +154,17 @@ private struct WorkspaceTerminalTabContent: View {
         if let split = terminalTab.split {
             HSplitView {
                 TerminalPaneSurface(session: terminalTab.primary) {
+                    terminalTab.focusedSessionID = terminalTab.primary.id
                     tab.clearTerminalAttention(for: terminalTab.primary.worktreePath)
                 }
                 TerminalPaneSurface(session: split) {
+                    terminalTab.focusedSessionID = split.id
                     tab.clearTerminalAttention(for: split.worktreePath)
                 }
             }
         } else {
             TerminalPaneSurface(session: terminalTab.primary) {
+                terminalTab.focusedSessionID = terminalTab.primary.id
                 tab.clearTerminalAttention(for: terminalTab.primary.worktreePath)
             }
         }

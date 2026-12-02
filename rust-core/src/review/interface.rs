@@ -3,16 +3,18 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fs,
-    os::unix::fs::PermissionsExt,
-    path::Path,
+    fs::{self, File, OpenOptions},
+    io::{ErrorKind, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use super::{
     context::{ContextRequest, ReviewContextPreview, ReviewRefChoice},
     markdown::{review_as_markdown, review_as_prompt, Selection},
     owner,
-    store::{is_plain_relative_path, is_valid_id, now_ms, write_atomic},
+    store::{is_plain_relative_path, is_valid_id, now_ms},
     view::shown_diff,
     FinishedReview, ReviewComment, ReviewCommentOrigin, ReviewCommentPatch, ReviewCommentStatus,
     ReviewDecision, ReviewDetail, ReviewInstruction, ReviewMessage, ReviewMessageKind,
@@ -20,8 +22,11 @@ use super::{
     ReviewState, ReviewSummary, ReviewViewedFile,
 };
 use crate::{
-    git_cli, validation::resolve_commit, workspace::config::sha256_hex, GitCraftError, RepoSession,
+    git_cli, validation::resolve_commit, workspace::config::sha256_hex, worktree, GitCraftError,
+    RepoSession,
 };
+
+static EXPORT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const MAX_TITLE_CHARS: usize = 120;
 /// Reviews with at most this many comments and bytes are pasted inline; larger ones are written
@@ -356,8 +361,7 @@ impl RepoSession {
             .join("reviews")
             .join(review_id)
             .join("open-comments.md");
-        write_atomic(&out_path, prompt.as_bytes())?;
-        let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(0o600));
+        write_atomic_private(&out_path, prompt.as_bytes())?;
         let path_str = out_path.to_string_lossy().into_owned();
         let safe_path = path_str.replace(['\r', '\n'], " ");
         let plural = if selected_count == 1 {
@@ -407,7 +411,23 @@ impl RepoSession {
         let commit_oid = resolve_commit(&self.path, "HEAD").unwrap_or(detail.review.head_oid);
         let category = match fs::read(self.path.join(&comment.path)) {
             Ok(bytes) => format!("working-tree:{}", sha256_hex(&bytes)),
-            Err(_) => "working-tree".into(),
+            Err(err) if err.kind() == ErrorKind::NotFound => "working-tree:missing".to_owned(),
+            Err(err) => {
+                return Err(GitCraftError::message(format!(
+                    "Could not read '{}' in the working tree: {err}",
+                    comment.path
+                )));
+            }
+        };
+        let (mapped_start, mapped_end) = if comment.line_start == 0 {
+            (0, 0)
+        } else {
+            map_working_range_to_head(
+                &self.path,
+                &comment.path,
+                comment.line_start,
+                comment.line_end,
+            )
         };
         self.review_store().add_comment(
             review_id,
@@ -418,8 +438,8 @@ impl RepoSession {
                 origin: ReviewCommentOrigin::Human,
                 commit_oid,
                 path: comment.path,
-                line_start: comment.line_start,
-                line_end: comment.line_end,
+                line_start: mapped_start,
+                line_end: mapped_end,
                 severity: ReviewSeverity::Info,
                 category,
                 title,
@@ -438,14 +458,17 @@ impl RepoSession {
 
     /// Git-native "Modified since comment" touch detection.
     ///
-    /// Returns the IDs of open comments in `review_id` whose target file has been modified
-    /// since the comment was created (comparing content SHA-256 for working-tree comments, and
-    /// `git diff --name-only <commit_oid>` for commit-anchored comments).
+    /// Resolves the worktree checkout for the reviewed branch and compares against it so viewing
+    /// a feature branch's review from `main` never false-positives. Returns empty when the
+    /// reviewed branch is not checked out in any worktree.
     pub fn touched_review_comment_ids(
         &self,
         review_id: &str,
     ) -> Result<Vec<String>, GitCraftError> {
         let detail = self.open_review(review_id)?;
+        let Some(checkout_path) = self.checkout_for_branch(&detail.review.branch)? else {
+            return Ok(Vec::new());
+        };
         let mut by_commit: HashMap<&str, Vec<&ReviewComment>> = HashMap::new();
         let mut touched_ids = Vec::new();
         let mut file_hash_cache: HashMap<&str, Option<String>> = HashMap::new();
@@ -462,9 +485,13 @@ impl RepoSession {
                             if !is_plain_relative_path(&comment.path) {
                                 return None;
                             }
-                            fs::read(self.path.join(&comment.path))
-                                .ok()
-                                .map(|bytes| sha256_hex(&bytes))
+                            match fs::read(checkout_path.join(&comment.path)) {
+                                Ok(bytes) => Some(sha256_hex(&bytes)),
+                                Err(err) if err.kind() == ErrorKind::NotFound => {
+                                    Some("missing".to_owned())
+                                }
+                                Err(_) => None,
+                            }
                         });
                 if current_hash.as_deref() != Some(expected_hash) {
                     touched_ids.push(comment.id.clone());
@@ -488,7 +515,7 @@ impl RepoSession {
 
             let mut args = vec!["diff", "--name-only", "-z", commit_oid, "--"];
             args.extend(unique_paths.iter().copied());
-            let Ok(output) = git_cli::run(&self.path, &args) else {
+            let Ok(output) = git_cli::run(&checkout_path, &args) else {
                 continue;
             };
             let modified_paths: HashSet<&str> =
@@ -501,6 +528,108 @@ impl RepoSession {
         }
         touched_ids.sort();
         Ok(touched_ids)
+    }
+
+    fn checkout_for_branch(&self, branch: &str) -> Result<Option<PathBuf>, GitCraftError> {
+        let entries = worktree::list_user_entries(&self.path, &self.review_worktrees_root())?;
+        Ok(entries
+            .into_iter()
+            .find(|wt| !wt.is_prunable && wt.branch.as_deref() == Some(branch))
+            .map(|wt| PathBuf::from(wt.path)))
+    }
+}
+
+/// Writes `bytes` atomically with `0o600` permissions created from the start (never world-readable
+/// during write or rename).
+fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), GitCraftError> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| GitCraftError::message("Export path has no parent directory."))?;
+    fs::create_dir_all(dir).map_err(GitCraftError::from_display)?;
+    let tmp = dir.join(format!(
+        ".tmp-export-{}-{}",
+        std::process::id(),
+        EXPORT_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)?;
+        if let Ok(dir_file) = File::open(dir) {
+            let _ = dir_file.sync_all();
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(GitCraftError::message(format!(
+            "Could not write review export {}: {err}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Maps a working-tree 1-based line range `[start, end]` back to `HEAD` line coordinates using
+/// `git diff -U0 HEAD -- <path>`. If either endpoint falls inside an uncommitted insertion or
+/// the file is untracked, returns `(0, 0)` (file-level) so `anchor_at(HEAD)` never attaches to
+/// an unrelated line in the saved commit diff.
+fn map_working_range_to_head(repo: &Path, rel_path: &str, start: u32, end: u32) -> (u32, u32) {
+    let Ok(diff) = git_cli::run(repo, &["diff", "-U0", "HEAD", "--", rel_path]) else {
+        return (0, 0);
+    };
+    if diff.trim().is_empty() {
+        if !crate::validation::is_tracked(repo, rel_path) {
+            return (0, 0);
+        }
+        return (start, end);
+    }
+    let map_line = |target: u32| -> Option<u32> {
+        let mut delta: i64 = 0;
+        for line in diff.lines() {
+            let Some(rest) = line.strip_prefix("@@ -") else {
+                continue;
+            };
+            let Some((old_part, after)) = rest.split_once(" +") else {
+                continue;
+            };
+            let Some((new_part, _)) = after.split_once(" @@") else {
+                continue;
+            };
+            let (old_count, new_start, new_count) = (
+                parse_hunk_count(old_part),
+                parse_hunk_start(new_part)?,
+                parse_hunk_count(new_part),
+            );
+            if new_count > 0 && target >= new_start && target < new_start + new_count {
+                return None;
+            }
+            if new_start + new_count <= target {
+                delta += i64::from(old_count) - i64::from(new_count);
+            }
+        }
+        let mapped = i64::from(target) + delta;
+        u32::try_from(mapped).ok().filter(|&v| v > 0)
+    };
+    match (map_line(start), map_line(end)) {
+        (Some(s), Some(e)) if s <= e => (s, e),
+        _ => (0, 0),
+    }
+}
+
+fn parse_hunk_start(spec: &str) -> Option<u32> {
+    spec.split(',').next()?.parse().ok()
+}
+
+fn parse_hunk_count(spec: &str) -> u32 {
+    match spec.split_once(',') {
+        Some((_, count)) => count.parse().unwrap_or(1),
+        None => 1,
     }
 }
 

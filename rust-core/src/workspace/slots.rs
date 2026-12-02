@@ -7,7 +7,7 @@
 //! - All updates run under an advisory exclusive `flock` and are written via atomic rename.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -28,6 +28,8 @@ pub struct SlotAssignment {
     pub path: String,
     pub slot: u32,
     pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ports: BTreeMap<String, u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -49,10 +51,12 @@ fn canonical_path_string(path: &str) -> String {
 
 /// Reconciles `<common_dir>/gitcraft/workspaces.json` against a worktree list produced while
 /// holding the workspace lock, preventing TOCTOU races between concurrent sessions.
+/// Returns the live worktrees plus a map of canonical worktree path -> `SlotAssignment` (which
+/// carries both the slot index and any persisted service port allocations).
 pub fn reconcile_slots_locked<F>(
     common_dir: &Path,
     list_worktrees: F,
-) -> Result<(Vec<WorktreeInfo>, HashMap<String, u32>), GitCraftError>
+) -> Result<(Vec<WorktreeInfo>, HashMap<String, SlotAssignment>), GitCraftError>
 where
     F: FnOnce() -> Result<Vec<WorktreeInfo>, GitCraftError>,
 {
@@ -62,19 +66,50 @@ where
     Ok((worktrees, map))
 }
 
+/// Persists updated per-workspace service port allocations into `workspaces.json` under the
+/// advisory lock, only rewriting the file when allocations actually changed.
+pub fn save_workspace_ports(
+    common_dir: &Path,
+    ports_by_path: &HashMap<String, BTreeMap<String, u16>>,
+) -> Result<(), GitCraftError> {
+    let _lock = acquire_workspace_lock(common_dir)?;
+    let path = workspaces_file_path(common_dir);
+    let (Some(mut file), _) = read_existing_file(&path)? else {
+        return Ok(());
+    };
+    let mut changed = false;
+    for entry in &mut file.workspaces {
+        let key = canonical_path_string(&entry.path);
+        if let Some(next_ports) = ports_by_path.get(&key) {
+            if &entry.ports != next_ports {
+                entry.ports = next_ports.clone();
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        let bytes = serde_json::to_vec_pretty(&file).map_err(GitCraftError::from_display)?;
+        write_atomic(&path, &bytes)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub fn reconcile_slots(
     common_dir: &Path,
     worktrees: &[WorktreeInfo],
 ) -> Result<HashMap<String, u32>, GitCraftError> {
     let _lock = acquire_workspace_lock(common_dir)?;
-    reconcile_slots_inner(common_dir, worktrees)
+    Ok(reconcile_slots_inner(common_dir, worktrees)?
+        .into_iter()
+        .map(|(k, v)| (k, v.slot))
+        .collect())
 }
 
 fn reconcile_slots_inner(
     common_dir: &Path,
     worktrees: &[WorktreeInfo],
-) -> Result<HashMap<String, u32>, GitCraftError> {
+) -> Result<HashMap<String, SlotAssignment>, GitCraftError> {
     let path = workspaces_file_path(common_dir);
 
     let (existing_opt, file_existed) = read_existing_file(&path)?;
@@ -98,15 +133,13 @@ fn reconcile_slots_inner(
     for wt in worktrees {
         let key = canonical_path_string(&wt.path);
         if wt.is_main {
-            let created_at_ms = previous_by_path
-                .get(&key)
-                .map(|e| e.created_at_ms)
-                .unwrap_or(now);
+            let prev = previous_by_path.get(&key);
             used_slots.insert(0);
             reconciled.push(SlotAssignment {
                 path: key,
                 slot: 0,
-                created_at_ms,
+                created_at_ms: prev.map(|e| e.created_at_ms).unwrap_or(now),
+                ports: prev.map(|e| e.ports.clone()).unwrap_or_default(),
             });
             continue;
         }
@@ -117,6 +150,7 @@ fn reconcile_slots_inner(
                     path: key,
                     slot: prev.slot,
                     created_at_ms: prev.created_at_ms,
+                    ports: prev.ports.clone(),
                 });
                 continue;
             }
@@ -132,6 +166,7 @@ fn reconcile_slots_inner(
             path: key,
             slot,
             created_at_ms: now,
+            ports: BTreeMap::new(),
         });
     }
 
@@ -150,7 +185,7 @@ fn reconcile_slots_inner(
     Ok(updated
         .workspaces
         .into_iter()
-        .map(|entry| (entry.path, entry.slot))
+        .map(|entry| (entry.path.clone(), entry))
         .collect())
 }
 

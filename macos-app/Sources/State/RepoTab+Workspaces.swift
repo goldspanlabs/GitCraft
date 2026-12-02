@@ -89,7 +89,7 @@ extension RepoTab {
         if summary.openComments > 0 {
             return .openComments(summary.openComments)
         }
-        if summary.lastReviewedAtMs != nil || summary.resolvedComments > 0 {
+        if reviewTab.readyReviewIDs.contains(summary.id) {
             return .ready
         }
         return nil

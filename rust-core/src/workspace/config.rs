@@ -47,6 +47,15 @@ pub struct WorkspaceServiceConfig {
     pub open_url: Option<String>,
 }
 
+/// One command defined directly in the repository's `.gitcraft/workspace.toml` (before any
+/// local override is applied), displayed in the trust confirmation sheet so local overrides
+/// cannot hide unseen repo commands covered by `repo_config_hash`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceRepoCommand {
+    pub label: String,
+    pub command: String,
+}
+
 /// Merged workspace configuration for a worktree, together with trust metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceConfig {
@@ -59,6 +68,8 @@ pub struct WorkspaceConfig {
     pub has_local_override: bool,
     /// SHA-256 hex digest of `<worktree>/.gitcraft/workspace.toml`, if present.
     pub repo_config_hash: Option<String>,
+    /// All executable commands defined in `<worktree>/.gitcraft/workspace.toml` (pre-override).
+    pub repo_commands: Vec<WorkspaceRepoCommand>,
     /// True when the repo's `.gitcraft/workspace.toml` defines executable commands and has not
     /// been explicitly trusted for this repo path + SHA-256 hash.
     pub requires_trust: bool,
@@ -77,6 +88,7 @@ impl Default for WorkspaceConfig {
             has_repo_config: false,
             has_local_override: false,
             repo_config_hash: None,
+            repo_commands: Vec::new(),
             requires_trust: false,
             is_trusted: true,
         }
@@ -112,19 +124,51 @@ struct RawServiceConfig {
 }
 
 impl RawWorkspaceConfig {
-    fn has_commands(&self) -> bool {
-        self.default_command
+    fn collect_commands(&self) -> Vec<WorkspaceRepoCommand> {
+        let mut out = Vec::new();
+        if let Some(cmd) = self
+            .default_command
             .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-            || self
-                .setup
-                .as_ref()
-                .is_some_and(|s| !s.cmd.trim().is_empty())
-            || self
-                .teardown
-                .as_ref()
-                .is_some_and(|s| !s.cmd.trim().is_empty())
-            || self.services.values().any(|s| !s.cmd.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push(WorkspaceRepoCommand {
+                label: "Default terminal".to_owned(),
+                command: cmd.to_owned(),
+            });
+        }
+        if let Some(cmd) = self
+            .setup
+            .as_ref()
+            .map(|s| s.cmd.trim())
+            .filter(|s| !s.is_empty())
+        {
+            out.push(WorkspaceRepoCommand {
+                label: "Setup".to_owned(),
+                command: cmd.to_owned(),
+            });
+        }
+        for (name, svc) in &self.services {
+            let cmd = svc.cmd.trim();
+            if !cmd.is_empty() {
+                out.push(WorkspaceRepoCommand {
+                    label: format!("Service: {name}"),
+                    command: cmd.to_owned(),
+                });
+            }
+        }
+        if let Some(cmd) = self
+            .teardown
+            .as_ref()
+            .map(|s| s.cmd.trim())
+            .filter(|s| !s.is_empty())
+        {
+            out.push(WorkspaceRepoCommand {
+                label: "Teardown".to_owned(),
+                command: cmd.to_owned(),
+            });
+        }
+        out
     }
 }
 
@@ -175,9 +219,11 @@ pub fn load_config(
 
     let has_repo_config = repo_raw.is_some();
     let has_local_override = local_raw.is_some();
-    let has_repo_commands = repo_raw
+    let repo_commands = repo_raw
         .as_ref()
-        .is_some_and(RawWorkspaceConfig::has_commands);
+        .map(RawWorkspaceConfig::collect_commands)
+        .unwrap_or_default();
+    let has_repo_commands = !repo_commands.is_empty();
 
     let mut default_command: Option<String> = None;
     let mut port_stride: u16 = DEFAULT_PORT_STRIDE;
@@ -237,17 +283,19 @@ pub fn load_config(
         has_repo_config,
         has_local_override,
         repo_config_hash: repo_hash,
+        repo_commands,
         requires_trust,
         is_trusted,
     })
 }
 
-/// Opens `path` without following symlinks (`O_NOFOLLOW`), verifies it is a regular file, and
-/// reads at most `MAX_CONFIG_BYTES`. Returns `Ok(None)` when the file does not exist.
+/// Opens `path` non-blockingly without following symlinks (`O_NOFOLLOW | O_NONBLOCK`), verifies
+/// it is a regular file (so FIFOs/sockets/devices never block on open), and reads at most
+/// `MAX_CONFIG_BYTES`. Returns `Ok(None)` when the file does not exist.
 fn read_safe_regular_file(path: &Path, label: &str) -> Result<Option<Vec<u8>>, GitCraftError> {
     let file = match OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
     {
         Ok(file) => file,

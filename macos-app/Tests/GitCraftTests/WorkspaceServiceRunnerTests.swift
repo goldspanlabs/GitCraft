@@ -47,10 +47,12 @@ final class WorkspaceServiceRunnerTests: XCTestCase {
         // Must NOT start services; must open the trust confirmation sheet instead.
         XCTAssertFalse(WorkspaceServiceRunner.shared.isRunning(for: temp.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
-        if case let .trustWorkspaceConfig(worktreePath, config) = tab.activeSheet {
+        if case let .trustWorkspaceConfig(worktreePath, config, launchTerminal) = tab.activeSheet {
             XCTAssertEqual(worktreePath, RepoTab.canonicalPath(for: temp.path))
             XCTAssertTrue(config.requiresTrust)
+            XCTAssertFalse(launchTerminal)
             XCTAssertEqual(config.services.count, 1)
+            XCTAssertEqual(config.repoCommands.count, 1)
         } else {
             XCTFail("Expected activeSheet to be .trustWorkspaceConfig, got \(String(describing: tab.activeSheet))")
         }

@@ -278,8 +278,13 @@ private struct RepoSheets: ViewModifier {
                     RemotesSheet(tab: tab, editing: remote)
                 case let .startReview(branch):
                     ReviewStartSheet(tab: tab, branch: branch)
-                case let .trustWorkspaceConfig(worktreePath, config):
-                    WorkspaceTrustSheet(tab: tab, worktreePath: worktreePath, config: config)
+                case let .trustWorkspaceConfig(worktreePath, config, launchTerminalCommand):
+                    WorkspaceTrustSheet(
+                        tab: tab,
+                        worktreePath: worktreePath,
+                        config: config,
+                        launchTerminalCommand: launchTerminalCommand
+                    )
                 }
             }
             .confirmationDialog(

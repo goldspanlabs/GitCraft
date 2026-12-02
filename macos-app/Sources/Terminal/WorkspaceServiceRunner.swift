@@ -1,19 +1,45 @@
 import Darwin
 import Foundation
 
-/// Thread-safe holder for a `pid_t` shared between the startup task and cancellation path.
-private final class AtomicPID: @unchecked Sendable {
+/// Thread-safe holder for a `pid_t` with sticky cancellation: if `cancelAndTake()` is called
+/// before `set(pid)`, the late `set(pid)` immediately terminates & reaps `pid` so an in-flight
+/// setup or teardown command can never escape cancellation.
+private final class CancellablePID: @unchecked Sendable {
     private let lock = NSLock()
     private var value: pid_t = -1
+    private var cancelled = false
 
-    func set(_ pid: pid_t) {
+    var isCancelled: Bool {
         lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    /// Registers `pid` unless already cancelled; if cancelled, terminates `pid`'s process group
+    /// immediately and returns `false`.
+    @discardableResult
+    func set(_ pid: pid_t) -> Bool {
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            RunningServiceProcess.terminatePGID(pid, timeoutMs: 250)
+            return false
+        }
         value = pid
+        lock.unlock()
+        return true
+    }
+
+    func clear() {
+        lock.lock()
+        value = -1
         lock.unlock()
     }
 
-    func take() -> pid_t {
+    /// Marks cancelled permanently and returns any currently registered PID to terminate.
+    func cancelAndTake() -> pid_t {
         lock.lock()
+        cancelled = true
         let current = value
         value = -1
         lock.unlock()
@@ -34,12 +60,16 @@ final class RunningServiceProcess: @unchecked Sendable {
         self.allocatedPort = allocatedPort
     }
 
-    /// Reaps `pid` non-blockingly and returns true if the leader process has already exited.
-    func pollHasExited() -> Bool {
+    /// Reaps `pid` non-blockingly and returns true ONLY when BOTH the leader has exited AND no
+    /// descendant processes remain in process group `-pid` (`kill(-pid, 0)` returns `ESRCH`).
+    func isProcessGroupEmpty() -> Bool {
         guard pid > 0 else { return true }
         var status: Int32 = 0
         let res = waitpid(pid, &status, WNOHANG)
-        return res == pid || (res < 0 && errno == ECHILD)
+        let leaderGone = (res == pid) || (res < 0 && errno == ECHILD)
+        guard leaderGone else { return false }
+        let pgCheck = kill(-pid, 0)
+        return pgCheck != 0 && errno == ESRCH
     }
 
     /// Sends `SIGTERM` to the entire process group `-pid`, waits until both the leader is reaped
@@ -81,15 +111,16 @@ final class RunningServiceProcess: @unchecked Sendable {
 }
 
 /// Manages per-workspace multi-service lifecycles (`[setup]`, `[services.<name>]`, `[teardown]`),
-/// enforcing the `.gitcraft/workspace.toml` trust gate, POSIX process-group isolation, and live
-/// listening TCP port polling (for both configured services and ad-hoc dev servers in terminals).
+/// enforcing the `.gitcraft/workspace.toml` trust gate, POSIX process-group isolation, tracked
+/// stopping/teardown states, and live listening TCP port polling.
 @MainActor
 final class WorkspaceServiceRunner: ObservableObject {
     static let shared = WorkspaceServiceRunner()
 
     private enum ServiceEntry {
-        case starting(task: Task<Void, Never>, setupPID: AtomicPID, config: WorkspaceConfig, env: [EnvVar])
+        case starting(task: Task<Void, Never>, setupPID: CancellablePID, config: WorkspaceConfig, env: [EnvVar])
         case running(processes: [RunningServiceProcess], config: WorkspaceConfig, env: [EnvVar])
+        case stopping(group: DispatchGroup, teardownPID: CancellablePID)
     }
 
     private var entriesByPath: [String: ServiceEntry] = [:]
@@ -97,7 +128,12 @@ final class WorkspaceServiceRunner: ObservableObject {
 
     func isRunning(for worktreePath: String) -> Bool {
         let key = RepoTab.canonicalPath(for: worktreePath)
-        return entriesByPath[key] != nil
+        switch entriesByPath[key] {
+        case .starting, .running:
+            return true
+        case .stopping, .none:
+            return false
+        }
     }
 
     /// Ensures live port polling is running for `worktreePath` (called both when starting
@@ -111,13 +147,16 @@ final class WorkspaceServiceRunner: ObservableObject {
         }
     }
 
-    /// Toggles configured services for `worktreePath`: stops if starting/running, or validates
-    /// trust and starts `[setup]` + `[services]` if stopped.
+    /// Toggles configured services for `worktreePath`: stops if starting/running, ignores while
+    /// stopping is still draining, or validates trust and starts `[setup]` + `[services]`.
     func toggleServices(for worktreePath: String, in tab: RepoTab) {
         let key = RepoTab.canonicalPath(for: worktreePath)
-        if entriesByPath[key] != nil {
+        switch entriesByPath[key] {
+        case .starting, .running:
             stopServices(for: key, in: tab, runTeardown: true)
-        } else {
+        case .stopping:
+            return
+        case .none:
             startServices(for: key, in: tab)
         }
     }
@@ -138,7 +177,7 @@ final class WorkspaceServiceRunner: ObservableObject {
 
         // Security invariant: never execute any shell command from an untrusted repo config.
         if config.requiresTrust || !config.isTrusted {
-            tab.activeSheet = .trustWorkspaceConfig(worktreePath: key, config: config)
+            tab.activeSheet = .trustWorkspaceConfig(worktreePath: key, config: config, launchTerminalCommand: false)
             return
         }
 
@@ -154,7 +193,7 @@ final class WorkspaceServiceRunner: ObservableObject {
 
         let envPairs = ws.env.map { ($0.name, $0.value) }
         let portsByService = Dictionary(uniqueKeysWithValues: ws.ports.map { ($0.serviceName, $0) })
-        let setupPID = AtomicPID()
+        let setupPID = CancellablePID()
 
         tab.updateRuntimeState(for: key) { state in
             state.isRunningServices = true
@@ -166,8 +205,8 @@ final class WorkspaceServiceRunner: ObservableObject {
         let startTask = Task { [weak self, weak tab] in
             let envVars = envPairs.map { EnvVar(name: $0.0, value: $0.1) }
 
-            // Run `[setup]` first if configured.
             if let setupCmd = config.setupCmd, !setupCmd.isEmpty {
+                if Task.isCancelled || setupPID.isCancelled { return }
                 let exitCode = await Task.detached {
                     Self.runOneShotCommand(
                         setupCmd,
@@ -178,7 +217,7 @@ final class WorkspaceServiceRunner: ObservableObject {
                     )
                 }.value
 
-                if Task.isCancelled { return }
+                if Task.isCancelled || setupPID.isCancelled { return }
                 guard let self, case .starting = self.entriesByPath[key] else { return }
 
                 guard exitCode == 0 else {
@@ -192,10 +231,9 @@ final class WorkspaceServiceRunner: ObservableObject {
                 }
             }
 
-            if Task.isCancelled { return }
+            if Task.isCancelled || setupPID.isCancelled { return }
             guard let self, case .starting = self.entriesByPath[key] else { return }
 
-            // Spawn each service in its own POSIX process group.
             var spawned: [RunningServiceProcess] = []
             for svc in config.services {
                 if let pid = Self.spawnInProcessGroup(command: svc.cmd, cwd: key, workspaceEnv: envVars) {
@@ -207,7 +245,7 @@ final class WorkspaceServiceRunner: ObservableObject {
                 }
             }
 
-            if Task.isCancelled || self.entriesByPath[key] == nil {
+            if Task.isCancelled || setupPID.isCancelled || self.entriesByPath[key] == nil {
                 DispatchQueue.global(qos: .utility).async {
                     for proc in spawned { proc.terminateProcessGroup() }
                 }
@@ -233,25 +271,28 @@ final class WorkspaceServiceRunner: ObservableObject {
             }
         }
 
-        // Record `.starting` synchronously before returning so Stop or double-click Play cannot race.
         entriesByPath[key] = .starting(task: startTask, setupPID: setupPID, config: config, env: ws.env)
     }
 
-    /// Stops all starting/running services for `worktreePath` by terminating each POSIX process
-    /// group (`SIGTERM` -> `SIGKILL`), optionally running trusted `[teardown]`.
-    func stopServices(
+    /// Transitions `worktreePath` into a tracked `.stopping` state and returns a `@Sendable`
+    /// cleanup closure that can be executed either asynchronously or on a background mutation
+    /// thread (for example before `remove_worktree` deletes the directory) without blocking the UI.
+    func prepareStopCleanup(
         for worktreePath: String,
         in tab: RepoTab?,
-        runTeardown: Bool = false,
+        runTeardown: Bool,
         synchronous: Bool = false
-    ) {
+    ) -> (@Sendable () -> Void)? {
         let key = RepoTab.canonicalPath(for: worktreePath)
-        guard let entry = entriesByPath.removeValue(forKey: key) else { return }
+        guard let entry = entriesByPath[key] else { return nil }
 
-        tab?.updateRuntimeState(for: key) { state in
-            state.isRunningServices = false
-            state.livePorts.removeAll { !$0.isDetected }
-            state.subtitle = nil
+        if case let .stopping(group, teardownPID) = entry {
+            if synchronous {
+                let tpid = teardownPID.cancelAndTake()
+                if tpid > 0 { RunningServiceProcess.terminatePGID(tpid, timeoutMs: 250) }
+                return { _ = group.wait(timeout: .now() + 2.0) }
+            }
+            return { group.wait() }
         }
 
         let processes: [RunningServiceProcess]
@@ -262,7 +303,7 @@ final class WorkspaceServiceRunner: ObservableObject {
         switch entry {
         case let .starting(task, setupPID, cfg, env):
             task.cancel()
-            setupPIDToKill = setupPID.take()
+            setupPIDToKill = setupPID.cancelAndTake()
             processes = []
             config = cfg
             envPairs = env.map { ($0.name, $0.value) }
@@ -271,39 +312,80 @@ final class WorkspaceServiceRunner: ObservableObject {
             processes = procs
             config = cfg
             envPairs = env.map { ($0.name, $0.value) }
+        case .stopping:
+            return nil
         }
 
         let teardownCmd = (runTeardown && config.isTrusted && !config.requiresTrust)
             ? config.teardownCmd
             : nil
+        let group = DispatchGroup()
+        let teardownPID = CancellablePID()
+        group.enter()
+        entriesByPath[key] = .stopping(group: group, teardownPID: teardownPID)
 
-        let cleanupWork: @Sendable () -> Void = {
+        tab?.updateRuntimeState(for: key) { state in
+            state.isRunningServices = false
+            state.livePorts.removeAll { !$0.isDetected }
+            state.subtitle = teardownCmd != nil ? "Stopping…" : nil
+        }
+
+        return { [weak self, weak tab] in
+            defer {
+                group.leave()
+                Task { @MainActor [weak self, weak tab] in
+                    if case .stopping = self?.entriesByPath[key] {
+                        self?.entriesByPath.removeValue(forKey: key)
+                    }
+                    tab?.updateRuntimeState(for: key) { state in
+                        if state.subtitle == "Stopping…" { state.subtitle = nil }
+                    }
+                }
+            }
+
             if setupPIDToKill > 0 {
                 RunningServiceProcess.terminatePGID(setupPIDToKill, timeoutMs: synchronous ? 300 : 500)
             }
             for proc in processes {
                 proc.terminateProcessGroup(timeoutMs: synchronous ? 300 : 500)
             }
-            if let teardownCmd, !teardownCmd.isEmpty {
+            if let teardownCmd, !teardownCmd.isEmpty, !teardownPID.isCancelled {
                 let envVars = envPairs.map { EnvVar(name: $0.0, value: $0.1) }
                 _ = Self.runOneShotCommand(
                     teardownCmd,
                     cwd: key,
                     workspaceEnv: envVars,
                     timeoutSecs: 30,
-                    pidOut: nil
+                    pidOut: teardownPID
                 )
             }
         }
+    }
+
+    /// Stops all starting/running services for `worktreePath` by terminating each POSIX process
+    /// group (`SIGTERM` -> `SIGKILL`), optionally running trusted `[teardown]`.
+    func stopServices(
+        for worktreePath: String,
+        in tab: RepoTab?,
+        runTeardown: Bool = false,
+        synchronous: Bool = false
+    ) {
+        guard let work = prepareStopCleanup(
+            for: worktreePath,
+            in: tab,
+            runTeardown: runTeardown,
+            synchronous: synchronous
+        ) else { return }
 
         if synchronous {
-            cleanupWork()
+            work()
         } else {
-            DispatchQueue.global(qos: .utility).async(execute: cleanupWork)
+            DispatchQueue.global(qos: .utility).async(execute: work)
         }
     }
 
-    /// Stops every workspace's running services synchronously on app quit so zero orphans remain.
+    /// Stops every workspace's running AND in-flight stopping services synchronously on app quit
+    /// so zero orphan processes or teardown tasks survive termination.
     func shutdownAll() {
         for task in portPollTasksByPath.values {
             task.cancel()
@@ -363,17 +445,24 @@ final class WorkspaceServiceRunner: ObservableObject {
         cwd: String,
         workspaceEnv: [EnvVar],
         timeoutSecs: Int,
-        pidOut: AtomicPID?
+        pidOut: CancellablePID?
     ) -> Int32 {
+        if pidOut?.isCancelled == true { return 130 }
         guard let pid = spawnInProcessGroup(command: command, cwd: cwd, workspaceEnv: workspaceEnv) else {
             return 127
         }
-        pidOut?.set(pid)
-        defer { _ = pidOut?.take() }
+        if let pidOut, !pidOut.set(pid) {
+            return 130
+        }
+        defer { pidOut?.clear() }
 
         var status: Int32 = 0
         let deadline = Date().addingTimeInterval(TimeInterval(timeoutSecs))
         while Date() < deadline {
+            if pidOut?.isCancelled == true {
+                RunningServiceProcess.terminatePGID(pid, timeoutMs: 250)
+                return 130
+            }
             let res = waitpid(pid, &status, WNOHANG)
             if res == pid {
                 if (status & 0x7F) == 0 {
@@ -394,12 +483,13 @@ final class WorkspaceServiceRunner: ObservableObject {
         defer { portPollTasksByPath.removeValue(forKey: key) }
 
         while !Task.isCancelled {
-            // Reap self-exited services so crashed processes never become zombies or leave UI stuck.
             var servicePIDs: [pid_t] = []
             var allocatedPorts: [AllocatedServicePort] = []
 
             if case let .running(procs, cfg, env) = entriesByPath[key] {
-                let alive = procs.filter { !$0.pollHasExited() }
+                // Keep tracking each service until BOTH its leader AND all processes in its
+                // process group have exited (so backgrounded server children remain tracked).
+                let alive = procs.filter { !$0.isProcessGroupEmpty() }
                 if alive.isEmpty {
                     entriesByPath.removeValue(forKey: key)
                     tab?.updateRuntimeState(for: key) { state in
@@ -423,7 +513,6 @@ final class WorkspaceServiceRunner: ObservableObject {
                 .map(\.childPID)
                 .filter { $0 > 0 } ?? []
 
-            // Stop polling once neither services nor terminals exist for this workspace.
             if entriesByPath[key] == nil && terminalPIDs.isEmpty {
                 tab?.updateRuntimeState(for: key) { state in
                     state.livePorts = []

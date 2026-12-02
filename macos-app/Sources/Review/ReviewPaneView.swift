@@ -341,14 +341,31 @@ struct ReviewPaneView: View {
         showsFinishSheet = true
     }
 
-    private func sendToTerminalButton(_: ReviewView) -> some View {
+    private func sendToTerminalButton(_ view: ReviewView) -> some View {
         Button {
+            // Capture the reviewed branch and its workspace BEFORE awaiting payload preparation
+            // so switching workspaces mid-flight can never route instructions to the wrong agent.
+            let reviewedBranch = view.detail.review.branch
+            guard let targetWorkspace = tab.workspaces.first(where: {
+                !$0.isPrunable && $0.branch == reviewedBranch
+            }) else {
+                tab.showError(
+                    GitCraftError.Message(
+                        msg: "Branch \"\(reviewedBranch)\" is not checked out in any workspace. Switch to or create a workspace for it before sending comments to Terminal."
+                    )
+                )
+                return
+            }
+            let targetPath = targetWorkspace.path
             Task {
                 guard let payload = await reviews.prepareTerminalPayload() else { return }
+                if tab.activeCheckoutPath != targetPath {
+                    tab.switchCheckout(to: targetPath)
+                }
                 tab.openTerminalTab()
                 let sent = WorkspaceTerminalStore.shared.sendToTerminal(
                     payload.pasteText,
-                    for: tab.activeCheckoutPath,
+                    for: targetPath,
                     in: tab,
                     pressEnter: false
                 )
@@ -360,7 +377,7 @@ struct ReviewPaneView: View {
             Label("Send to Terminal", systemImage: "terminal")
         }
         .keyboardShortcut(.return, modifiers: .command)
-        .help("Bracketed-paste open review comments into the workspace terminal (⌘↩)")
+        .help("Bracketed-paste open review comments into the reviewed branch's workspace terminal (⌘↩)")
         .accessibilityIdentifier("review-send-to-terminal")
     }
 

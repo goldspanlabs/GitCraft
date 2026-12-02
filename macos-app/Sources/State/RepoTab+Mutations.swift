@@ -577,12 +577,17 @@ extension RepoTab {
                 + "of this repository is available to switch to."
             return
         }
-        // Stop running services (and run trusted [teardown]) synchronously BEFORE removing the
-        // worktree directory so teardown still has a valid working directory and no service races
-        // with deletion.
-        WorkspaceServiceRunner.shared.stopServices(for: canonical, in: self, runTeardown: true, synchronous: true)
+        // Prepare service stop + [teardown] cleanup on main actor, then execute it OFF the main
+        // actor inside `performMutation` BEFORE `session.removeWorktree` deletes the directory.
+        let stopCleanup = WorkspaceServiceRunner.shared.prepareStopCleanup(
+            for: canonical,
+            in: self,
+            runTeardown: true,
+            synchronous: false
+        )
         let prepared = SendableBox<RepoSession?>(nil)
         performMutation({ session in
+            stopCleanup?()
             if wasActive, let fallback {
                 // Opening runs `git worktree list`, so it stays off the main actor. The fallback
                 // must still be a checkout of this repository: its own worktree list has to

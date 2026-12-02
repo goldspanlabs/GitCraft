@@ -1,17 +1,20 @@
 import SwiftUI
 
 /// Explicit user trust confirmation sheet shown before running any shell command defined in a
-/// repository's `.gitcraft/workspace.toml`. Trust is persisted by canonical repo path + SHA-256.
+/// repository's `.gitcraft/workspace.toml`. Always displays ALL commands defined in the repo's
+/// `.gitcraft/workspace.toml` covered by `repoConfigHash` (even if locally overridden) so a
+/// local override can never hide an unseen repo command.
 struct WorkspaceTrustSheet: View {
     @ObservedObject var tab: RepoTab
     let worktreePath: String
     let config: WorkspaceConfig
+    let launchTerminalCommand: Bool
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         ActionSheetLayout(
             title: "Trust Workspace Configuration?",
-            subtitle: "This repository includes a .gitcraft/workspace.toml file that defines shell commands. Review them carefully before running.",
+            subtitle: "This repository includes a .gitcraft/workspace.toml file that defines shell commands. Review every repository command covered by this trust grant before running.",
             confirmLabel: "Trust and Run",
             confirmDisabled: config.repoConfigHash == nil,
             onCancel: { dismiss() },
@@ -31,20 +34,16 @@ struct WorkspaceTrustSheet: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
+                    if config.hasLocalOverride {
+                        Text("Note: A local override file is also present; trust covers the repository commands listed below.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.orange)
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    if let defaultCmd = config.defaultCommand {
-                        commandRow(label: "Default terminal", command: defaultCmd)
-                    }
-                    if let setup = config.setupCmd {
-                        commandRow(label: "Setup", command: setup)
-                    }
-                    ForEach(config.services, id: \.name) { service in
-                        commandRow(label: "Service: \(service.name)", command: service.cmd)
-                    }
-                    if let teardown = config.teardownCmd {
-                        commandRow(label: "Teardown", command: teardown)
+                    ForEach(Array(config.repoCommands.enumerated()), id: \.offset) { _, item in
+                        commandRow(label: item.label, command: item.command)
                     }
                 }
                 .padding(10)
@@ -76,8 +75,6 @@ struct WorkspaceTrustSheet: View {
     private func trustAndRun() {
         guard let hash = config.repoConfigHash else { return }
         do {
-            // Re-verify the on-disk hash before persisting trust to prevent TOCTOU races if
-            // `.gitcraft/workspace.toml` changed while this sheet was open.
             let current = try tab.session.getWorkspaceConfig(worktreePath: worktreePath)
             guard current.repoConfigHash == hash else {
                 dismiss()
@@ -91,7 +88,11 @@ struct WorkspaceTrustSheet: View {
             try tab.session.trustWorkspaceConfig(configHash: hash)
             tab.refreshWorktrees()
             dismiss()
-            WorkspaceServiceRunner.shared.startServices(for: worktreePath, in: tab)
+            if launchTerminalCommand {
+                WorkspaceTerminalStore.shared.launchTrustedDefaultCommand(for: worktreePath, in: tab)
+            } else {
+                WorkspaceServiceRunner.shared.startServices(for: worktreePath, in: tab)
+            }
         } catch {
             tab.showError(error)
         }

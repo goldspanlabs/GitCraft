@@ -110,6 +110,7 @@ final class WorkspaceTerminalTests: XCTestCase {
             hasRepoConfig: true,
             hasLocalOverride: false,
             repoConfigHash: String(repeating: "a", count: 64),
+            repoCommands: [WorkspaceRepoCommand(label: "Default terminal", command: "opencode")],
             requiresTrust: true,
             isTrusted: false
         )
@@ -124,10 +125,25 @@ final class WorkspaceTerminalTests: XCTestCase {
             hasRepoConfig: true,
             hasLocalOverride: false,
             repoConfigHash: String(repeating: "a", count: 64),
+            repoCommands: [WorkspaceRepoCommand(label: "Default terminal", command: "opencode")],
             requiresTrust: false,
             isTrusted: true
         )
         XCTAssertEqual(WorkspaceTerminalStore.trustedDefaultCommand(from: trusted), "opencode")
+    }
+
+    func testTerminalScreenBufferHandlesCursorMovementEraseAltScreenAndDSR() {
+        var screen = TerminalScreenBuffer(cols: 20, rows: 5)
+        // Normal output + cursor positioning + erase in line.
+        let replies = screen.feed("hello world\u{1B}[1;7H\u{1B}[Kswift\u{1B}[6n")
+        XCTAssertEqual(screen.render(), "hello swift")
+        XCTAssertEqual(replies.map { String(decoding: $0, as: UTF8.self) }, ["\u{1B}[1;12R"])
+
+        // Alternate screen isolates TUI rendering and restores primary screen on exit.
+        _ = screen.feed("\u{1B}[?1049h\u{1B}[2J\u{1B}[1;1HTUI Mode")
+        XCTAssertEqual(screen.render(), "TUI Mode")
+        _ = screen.feed("\u{1B}[?1049l")
+        XCTAssertEqual(screen.render(), "hello swift")
     }
 
     func testPTYEnvironmentScrubsGitHubTokensAndInjectsWorkspaceVars() {

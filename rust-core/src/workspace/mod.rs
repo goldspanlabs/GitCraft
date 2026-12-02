@@ -6,11 +6,11 @@ pub mod ports;
 pub mod slots;
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
-pub use config::{WorkspaceConfig, WorkspaceServiceConfig};
+pub use config::{WorkspaceConfig, WorkspaceRepoCommand, WorkspaceServiceConfig};
 pub use ports::AllocatedServicePort;
 
 use crate::{
@@ -40,14 +40,41 @@ pub struct WorkspaceInfo {
 
 impl RepoSession {
     /// Lists all user-visible workspaces in slot order (`slot 0` first) with persistent slots,
-    /// collision-checked ports, and standard workspace env vars.
+    /// persisted collision-checked ports, and standard workspace env vars.
     ///
     /// Internal review worktrees are excluded automatically. Untrusted repo configs never
     /// inject service `port_env` or `open_url` values, and a broken config in one worktree
-    /// degrades gracefully without breaking the other workspaces.
+    /// degrades gracefully for sidebar listing without breaking the other workspaces.
     pub fn list_workspaces(
         &self,
         include_dirty_counts: bool,
+    ) -> Result<Vec<WorkspaceInfo>, GitCraftError> {
+        self.build_workspaces(include_dirty_counts, None)
+    }
+
+    /// Returns workspace metadata for `worktree_path`, or for this session's checkout when
+    /// `worktree_path` is `None`. Propagates config and port allocation errors for the target
+    /// workspace so runtime callers (services, terminals) never start with silently missing ports.
+    pub fn get_workspace(
+        &self,
+        worktree_path: Option<String>,
+    ) -> Result<WorkspaceInfo, GitCraftError> {
+        let target = self.resolve_workspace_target(worktree_path.as_deref());
+        let target_str = target.to_string_lossy().into_owned();
+        self.build_workspaces(false, Some(&target_str))?
+            .into_iter()
+            .find(|ws| ws.path == target_str)
+            .ok_or_else(|| {
+                GitCraftError::message(format!(
+                    "{target_str} is not a workspace of this repository"
+                ))
+            })
+    }
+
+    fn build_workspaces(
+        &self,
+        include_dirty_counts: bool,
+        strict_target_path: Option<&str>,
     ) -> Result<Vec<WorkspaceInfo>, GitCraftError> {
         let exclude_root = self.review_worktrees_root();
         let common_dir = Path::new(&self.common_dir);
@@ -64,34 +91,52 @@ impl RepoSession {
 
         let repo_root = repo_root_from_worktrees(&worktrees, &self.path);
 
-        let mut paired: Vec<(u32, PathBuf, crate::WorktreeInfo)> = worktrees
+        let mut paired: Vec<(u32, PathBuf, BTreeMap<String, u16>, crate::WorktreeInfo)> = worktrees
             .into_iter()
             .filter_map(|wt| {
                 let wt_canonical = canonical_or_given(Path::new(&wt.path));
                 let key = wt_canonical.to_string_lossy().into_owned();
-                let slot = slot_map.get(&key).copied()?;
-                Some((slot, wt_canonical, wt))
+                let entry = slot_map.get(&key)?;
+                Some((entry.slot, wt_canonical, entry.ports.clone(), wt))
             })
             .collect();
-        paired.sort_by_key(|(slot, _, _)| *slot);
+        paired.sort_by_key(|(slot, _, _, _)| *slot);
 
         let mut reserved_ports: HashSet<u16> = HashSet::new();
+        let mut updated_ports_by_path: HashMap<String, BTreeMap<String, u16>> = HashMap::new();
         let mut workspaces = Vec::with_capacity(paired.len());
 
-        for (slot, wt_canonical, wt) in paired {
+        for (slot, wt_canonical, persisted_ports, wt) in paired {
             let wt_path_str = wt_canonical.to_string_lossy().into_owned();
+            let is_strict = strict_target_path == Some(wt_path_str.as_str());
             let name = workspace_name_for_path(&wt_canonical, slot);
             let cfg = if wt_canonical.is_dir() {
-                config::load_config(&wt_canonical, common_dir, &repo_root).unwrap_or_default()
+                if is_strict {
+                    config::load_config(&wt_canonical, common_dir, &repo_root)?
+                } else {
+                    config::load_config(&wt_canonical, common_dir, &repo_root).unwrap_or_default()
+                }
             } else {
                 WorkspaceConfig::default()
             };
             // Never emit service ports or env vars from an untrusted repo config.
             let allocated = if cfg.requires_trust {
                 Vec::new()
+            } else if is_strict {
+                allocate_ports(slot, &cfg, &persisted_ports, &mut reserved_ports)?
             } else {
-                allocate_ports(slot, &cfg, &mut reserved_ports).unwrap_or_default()
+                allocate_ports(slot, &cfg, &persisted_ports, &mut reserved_ports)
+                    .unwrap_or_default()
             };
+
+            if !cfg.requires_trust {
+                let next_map: BTreeMap<String, u16> = allocated
+                    .iter()
+                    .map(|p| (p.service_name.clone(), p.port))
+                    .collect();
+                updated_ports_by_path.insert(wt_path_str.clone(), next_map);
+            }
+
             let env = build_workspace_env(slot, &name, &wt_canonical, &repo_root, &allocated);
 
             workspaces.push(WorkspaceInfo {
@@ -111,25 +156,11 @@ impl RepoSession {
             });
         }
 
-        Ok(workspaces)
-    }
+        if !updated_ports_by_path.is_empty() {
+            let _ = slots::save_workspace_ports(common_dir, &updated_ports_by_path);
+        }
 
-    /// Returns workspace metadata for `worktree_path`, or for this session's checkout when
-    /// `worktree_path` is `None`.
-    pub fn get_workspace(
-        &self,
-        worktree_path: Option<String>,
-    ) -> Result<WorkspaceInfo, GitCraftError> {
-        let target = self.resolve_workspace_target(worktree_path.as_deref());
-        let target_str = target.to_string_lossy().into_owned();
-        self.list_workspaces(false)?
-            .into_iter()
-            .find(|ws| ws.path == target_str)
-            .ok_or_else(|| {
-                GitCraftError::message(format!(
-                    "{target_str} is not a workspace of this repository"
-                ))
-            })
+        Ok(workspaces)
     }
 
     /// Loads and merges `.gitcraft/workspace.toml` and `<common-dir>/gitcraft/workspace.toml`
@@ -166,8 +197,8 @@ impl RepoSession {
         config::revoke_trust(Path::new(&self.common_dir), &repo_root)
     }
 
-    /// Computes standard workspace environment variables (including collision-checked service
-    /// ports) for `worktree_path`, or this session's checkout when `None`.
+    /// Computes standard workspace environment variables (including persisted collision-checked
+    /// service ports) for `worktree_path`, or this session's checkout when `None`.
     pub fn workspace_env(
         &self,
         worktree_path: Option<String>,

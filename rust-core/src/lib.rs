@@ -52,7 +52,10 @@ pub use review::{
     ReviewResolver, ReviewRun, ReviewRunKind, ReviewRunOutcome, ReviewSettings, ReviewSeverity,
     ReviewSnapshotKey, ReviewState, ReviewSummary, ReviewViewedFile,
 };
-pub use workspace::{AllocatedServicePort, WorkspaceConfig, WorkspaceInfo, WorkspaceServiceConfig};
+pub use workspace::{
+    AllocatedServicePort, WorkspaceConfig, WorkspaceInfo, WorkspaceRepoCommand,
+    WorkspaceServiceConfig,
+};
 
 /// Checks whether the `git` CLI is installed, runnable and recent enough.
 pub fn check_git_availability() -> GitAvailability {

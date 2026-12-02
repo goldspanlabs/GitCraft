@@ -807,7 +807,8 @@ final class RepoTab: ObservableObject, Identifiable {
             // A checkout switch already cleared the task slot for the new session.
             guard self.session === session else { return }
             worktreesRefreshTask = nil
-            if var (workspaceList, configMeta) = loaded {
+            if let (loadedList, configMeta) = loaded {
+                var workspaceList = loadedList
                 if let index = workspaceList.firstIndex(where: { $0.path == activeCheckoutPath }),
                    totalChangesCount > 0 || workspaceList[index].dirtyCount == 0
                 {

@@ -73,6 +73,8 @@ final class ReviewTabModel: ObservableObject {
     @Published private(set) var copiedID: String?
     /// Open comment IDs whose target file has been modified since the comment was created.
     @Published private(set) var touchedCommentIDs: Set<String> = []
+    /// Active review IDs whose authoritative `ReviewPhase` is `.ready`.
+    @Published private(set) var readyReviewIDs: Set<String> = []
     @Published var selectedPath: String?
     /// Whether the bottom pane shows the review. Diffs are only read while it does.
     @Published var isSelected = false
@@ -292,7 +294,14 @@ final class ReviewTabModel: ObservableObject {
             guard asked == generation else { return }
             readFrom = from
             if content != .loaded(view) { content = .loaded(view) }
+            if view.detail.phase == .ready {
+                readyReviewIDs.insert(summary.id)
+            } else {
+                readyReviewIDs.remove(summary.id)
+            }
             await refreshTouchedComments(reviewID: summary.id)
+            // Recheck generation after the async touch detection before modifying `since` or selection.
+            guard asked == generation else { return }
             // Whatever kept it from being made may be over.
             if case .unavailable = since { since = .off }
             if sinceWanted {

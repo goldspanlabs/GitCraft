@@ -6,14 +6,14 @@
 //! succeeds on loopback (`127.0.0.1`, plus `[::1]` when IPv6 loopback is enabled).
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     io::ErrorKind,
     net::{Ipv4Addr, Ipv6Addr, TcpListener},
     path::Path,
 };
 
 use crate::{
-    workspace::config::{WorkspaceConfig, WorkspaceServiceConfig},
+    workspace::config::{sha256_hex, WorkspaceConfig, WorkspaceServiceConfig},
     EnvVar, GitCraftError,
 };
 
@@ -71,20 +71,29 @@ fn is_ipv6_addr_available(addr: Ipv6Addr, port: u16) -> bool {
     }
 }
 
-/// Allocates collision-checked ports for `config.services` at `slot`, updating `reserved` with
-/// every assigned port so subsequent workspaces never collide.
+/// Allocates collision-checked ports for `config.services` at `slot`, retaining any previously
+/// persisted port in `persisted` (so a workspace's own running listener does not trigger a
+/// reallocation) and updating `reserved` so subsequent workspaces never collide.
 pub fn allocate_ports(
     slot: u32,
     config: &WorkspaceConfig,
+    persisted: &BTreeMap<String, u16>,
     reserved: &mut HashSet<u16>,
 ) -> Result<Vec<AllocatedServicePort>, GitCraftError> {
-    allocate_ports_with_probe(slot, config, reserved, is_loopback_port_available)
+    allocate_ports_with_probe(
+        slot,
+        config,
+        persisted,
+        reserved,
+        is_loopback_port_available,
+    )
 }
 
 /// Testable port allocator accepting a custom availability probe.
 pub(crate) fn allocate_ports_with_probe(
     slot: u32,
     config: &WorkspaceConfig,
+    persisted: &BTreeMap<String, u16>,
     reserved: &mut HashSet<u16>,
     mut is_free: impl FnMut(u16) -> bool,
 ) -> Result<Vec<AllocatedServicePort>, GitCraftError> {
@@ -94,13 +103,27 @@ pub(crate) fn allocate_ports_with_probe(
             continue;
         };
         let stride = service.stride.unwrap_or(config.port_stride).max(1);
+        // Validate `preferred_port` even if a persisted port exists, so overflow configs surface.
         let preferred = preferred_port(base_port, slot, stride)?;
-        let port = find_available_port(preferred, reserved, &mut is_free).ok_or_else(|| {
-            GitCraftError::message(format!(
-                "could not allocate a free TCP port for service '{}' starting at {}",
-                service.name, preferred
-            ))
-        })?;
+        let port = if let Some(&existing) = persisted.get(&service.name) {
+            if existing > 0 && !reserved.contains(&existing) {
+                existing
+            } else {
+                find_available_port(preferred, reserved, &mut is_free).ok_or_else(|| {
+                    GitCraftError::message(format!(
+                        "could not allocate a free TCP port for service '{}' starting at {}",
+                        service.name, preferred
+                    ))
+                })?
+            }
+        } else {
+            find_available_port(preferred, reserved, &mut is_free).ok_or_else(|| {
+                GitCraftError::message(format!(
+                    "could not allocate a free TCP port for service '{}' starting at {}",
+                    service.name, preferred
+                ))
+            })?
+        };
         reserved.insert(port);
         allocated.push(AllocatedServicePort {
             service_name: service.name.clone(),
@@ -167,7 +190,8 @@ pub fn workspace_name_for_path(worktree_path: &Path, slot: u32) -> String {
 }
 
 /// Builds a Docker Compose-compatible `COMPOSE_PROJECT_NAME` (`[a-z0-9][a-z0-9_-]*`) unique
-/// per repository root + workspace slot.
+/// per canonical repository root + workspace slot (includes an 8-char SHA-256 path digest so
+/// different repos with the same folder basename never collide).
 pub fn compose_project_name(repo_root: &Path, slot: u32) -> String {
     let raw = repo_root
         .file_name()
@@ -190,7 +214,9 @@ pub fn compose_project_name(repo_root: &Path, slot: u32) -> String {
     if slug.is_empty() || !slug.as_bytes()[0].is_ascii_alphanumeric() {
         slug = "gitcraft".to_owned();
     }
-    format!("{slug}-ws-{slot}")
+    let path_digest = sha256_hex(repo_root.to_string_lossy().as_bytes());
+    let short_hash = &path_digest[..8];
+    format!("{slug}-{short_hash}-ws-{slot}")
 }
 
 /// Builds the standard environment variables injected into every terminal, setup, service, and
@@ -275,6 +301,7 @@ mod tests {
             has_repo_config: true,
             has_local_override: false,
             repo_config_hash: None,
+            repo_commands: Vec::new(),
             requires_trust: false,
             is_trusted: true,
         }
@@ -283,12 +310,14 @@ mod tests {
     #[test]
     fn allocates_base_plus_slot_times_stride_and_avoids_collisions() {
         let cfg = sample_config();
+        let empty = BTreeMap::new();
         let mut reserved = HashSet::new();
 
         // Simulate port 3000 and 8010 already bound by external processes.
         let occupied: HashSet<u16> = [3000, 8010].into_iter().collect();
         let p0 =
-            allocate_ports_with_probe(0, &cfg, &mut reserved, |p| !occupied.contains(&p)).unwrap();
+            allocate_ports_with_probe(0, &cfg, &empty, &mut reserved, |p| !occupied.contains(&p))
+                .unwrap();
         assert_eq!(p0.len(), 2);
         assert_eq!(p0[0].service_name, "api");
         assert_eq!(p0[0].port, 8000);
@@ -299,7 +328,8 @@ mod tests {
         assert_eq!(p0[1].open_url.as_deref(), Some("http://localhost:3001/app"));
 
         let p1 =
-            allocate_ports_with_probe(1, &cfg, &mut reserved, |p| !occupied.contains(&p)).unwrap();
+            allocate_ports_with_probe(1, &cfg, &empty, &mut reserved, |p| !occupied.contains(&p))
+                .unwrap();
         // api: 8000 + 1*10 = 8010 (occupied -> 8011); web: 3000 + 1*20 = 3020.
         assert_eq!(p1[0].port, 8011);
         assert_eq!(p1[1].port, 3020);
@@ -308,6 +338,7 @@ mod tests {
     #[test]
     fn avoids_ports_reserved_by_previous_workspace() {
         let mut cfg = sample_config();
+        let empty = BTreeMap::new();
         // Force stride=1 and two services with adjacent base ports so slot 1's preferred port
         // collides with slot 0's reserved port.
         cfg.port_stride = 1;
@@ -333,11 +364,11 @@ mod tests {
         ];
 
         let mut reserved = HashSet::new();
-        let p0 = allocate_ports_with_probe(0, &cfg, &mut reserved, |_| true).unwrap();
+        let p0 = allocate_ports_with_probe(0, &cfg, &empty, &mut reserved, |_| true).unwrap();
         assert_eq!(p0[0].port, 4000);
         assert_eq!(p0[1].port, 4001);
 
-        let p1 = allocate_ports_with_probe(1, &cfg, &mut reserved, |_| true).unwrap();
+        let p1 = allocate_ports_with_probe(1, &cfg, &empty, &mut reserved, |_| true).unwrap();
         // Preferred for slot 1: a=4001 (reserved -> 4002), b=4002 (now reserved -> 4003).
         assert_eq!(p1[0].port, 4002);
         assert_eq!(p1[1].port, 4003);
@@ -365,9 +396,18 @@ mod tests {
             }],
             ..WorkspaceConfig::default()
         };
+        let empty = BTreeMap::new();
         let mut reserved = HashSet::new();
-        let allocated = allocate_ports(0, &cfg, &mut reserved).unwrap();
+        let allocated = allocate_ports(0, &cfg, &empty, &mut reserved).unwrap();
         assert_ne!(allocated[0].port, bound_port);
+
+        // Once a port is persisted for this workspace, it is retained even while bound.
+        let mut persisted = BTreeMap::new();
+        persisted.insert("web".to_owned(), bound_port);
+        let mut reserved2 = HashSet::new();
+        let retained = allocate_ports(0, &cfg, &persisted, &mut reserved2).unwrap();
+        assert_eq!(retained[0].port, bound_port);
+
         drop(wildcard);
         drop(listener);
     }
@@ -394,7 +434,14 @@ mod tests {
         assert_eq!(map["GITCRAFT_WORKSPACE_NAME"], "GitCraft-feature");
         assert_eq!(map["GITCRAFT_WORKTREE_PATH"], "/tmp/GitCraft-feature");
         assert_eq!(map["GITCRAFT_ROOT_PATH"], "/tmp/My Repo.app");
-        assert_eq!(map["COMPOSE_PROJECT_NAME"], "my-repo-app-ws-1");
+        assert!(map["COMPOSE_PROJECT_NAME"].starts_with("my-repo-app-"));
+        assert!(map["COMPOSE_PROJECT_NAME"].ends_with("-ws-1"));
         assert_eq!(map["WEB_PORT"], "3010");
+
+        // Two repos with the same folder basename must produce distinct COMPOSE_PROJECT_NAMEs.
+        assert_ne!(
+            compose_project_name(Path::new("/work/client/app"), 0),
+            compose_project_name(Path::new("/work/server/app"), 0)
+        );
     }
 }

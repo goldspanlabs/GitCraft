@@ -1,9 +1,46 @@
 import Darwin
 import Foundation
 
+/// Owns a PTY master file descriptor with synchronized read/write/close lifetime so queued writes
+/// can NEVER touch a closed or reused file descriptor.
+private final class ManagedPTYDescriptor: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fd: Int32
+
+    init(fd: Int32) {
+        self.fd = fd
+    }
+
+    /// Calls `body` with the open FD while holding the lock, returning `nil` if already closed.
+    func withOpenFD<T>(_ body: (Int32) -> T) -> T? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard fd >= 0 else { return nil }
+        return body(fd)
+    }
+
+    /// Closes the descriptor exactly once under the lock so no concurrent or subsequent write can
+    /// observe a closed or recycled FD number.
+    func closeOnce() {
+        lock.lock()
+        let toClose = fd
+        fd = -1
+        lock.unlock()
+        if toClose >= 0 {
+            Darwin.close(toClose)
+        }
+    }
+
+    var isOpen: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return fd >= 0
+    }
+}
+
 /// A single live POSIX PTY session running a shell or workspace command in its own session /
-/// process group, with async-signal-safe `forkpty()`, streaming UTF-8 + OSC decoding, non-blocking
-/// write queue (so large bracketed pastes never truncate), and reliable process-group reaping.
+/// process group, with async-signal-safe `forkpty()`, VT100/ANSI screen emulation, streaming UTF-8
+/// + OSC decoding, synchronized FD lifetime, and full job-group descendant teardown.
 @MainActor
 final class PTYSession: ObservableObject, Identifiable {
     let id = UUID()
@@ -18,15 +55,15 @@ final class PTYSession: ObservableObject, Identifiable {
     /// Callback fired on the main actor when raw bytes arrive (for attached views).
     var onOutput: ((Data) -> Void)?
 
-    private var masterFD: Int32 = -1
+    private var managedFD: ManagedPTYDescriptor?
     private(set) var childPID: pid_t = -1
     private var readSource: DispatchSourceRead?
     private let writeQueue = DispatchQueue(label: "com.gitcraft.pty.write", qos: .userInteractive)
     private var oscParser = TerminalOSCParser()
+    private var screenBuffer = TerminalScreenBuffer()
     private var pendingUTF8: [UInt8] = []
     private var hasReceivedInitialOutput = false
     private var pendingPastes: [Data] = []
-    private static let maxBufferChars = 200_000
 
     /// Environment variable names that must never leak into workspace terminals.
     nonisolated static let forbiddenInheritedEnvKeys: Set<String> = [
@@ -67,6 +104,8 @@ final class PTYSession: ObservableObject, Identifiable {
     func start(workspaceEnv: [EnvVar], initialCommand: String? = nil, cols: UInt16 = 100, rows: UInt16 = 28) {
         guard !isRunning else { return }
 
+        screenBuffer.resize(cols: Int(cols), rows: Int(rows))
+
         let env = Self.buildEnvironment(workspaceEnv: workspaceEnv)
         let shell = env["SHELL"].flatMap { $0.isEmpty ? nil : $0 } ?? "/bin/zsh"
         var argvStrings: [String] = [shell, "-l"]
@@ -105,8 +144,8 @@ final class PTYSession: ObservableObject, Identifiable {
             }
         }
 
-        guard pid > 0 else {
-            appendOutput("[GitCraft] Failed to allocate PTY (errno \(errno))\n")
+        guard pid > 0, master >= 0 else {
+            outputBuffer = "[GitCraft] Failed to allocate PTY (errno \(errno))"
             return
         }
 
@@ -117,20 +156,28 @@ final class PTYSession: ObservableObject, Identifiable {
             _ = fcntl(master, F_SETFL, flags | O_NONBLOCK)
         }
 
-        masterFD = master
+        let descriptor = ManagedPTYDescriptor(fd: master)
+        managedFD = descriptor
         childPID = pid
         isRunning = true
 
         let source = DispatchSource.makeReadSource(fileDescriptor: master, queue: .global(qos: .userInteractive))
         source.setEventHandler { [weak self] in
             var chunk = [UInt8](repeating: 0, count: 4096)
-            let count = Darwin.read(master, &chunk, chunk.count)
+            let readResult: (Int, Int32)? = descriptor.withOpenFD { fd in
+                let count = Darwin.read(fd, &chunk, chunk.count)
+                return (count, errno)
+            }
+            guard let (count, readErrno) = readResult else {
+                source.cancel()
+                return
+            }
             if count > 0 {
                 let data = Data(chunk[0..<count])
                 Task { @MainActor [weak self] in
                     self?.handlePTYOutput(data)
                 }
-            } else if count == 0 || (count < 0 && errno != EAGAIN && errno != EINTR) {
+            } else if count == 0 || (count < 0 && readErrno != EAGAIN && readErrno != EINTR) {
                 source.cancel()
                 Task { @MainActor [weak self] in
                     self?.handlePTYClosed()
@@ -138,41 +185,53 @@ final class PTYSession: ObservableObject, Identifiable {
             }
         }
         source.setCancelHandler {
-            if master >= 0 {
-                Darwin.close(master)
-            }
+            descriptor.closeOnce()
         }
         readSource = source
         source.resume()
     }
 
     func resize(cols: UInt16, rows: UInt16) {
-        guard masterFD >= 0, cols > 0, rows > 0 else { return }
+        guard cols > 0, rows > 0 else { return }
+        screenBuffer.resize(cols: Int(cols), rows: Int(rows))
+        guard let descriptor = managedFD else { return }
         var ws = winsize(ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0)
-        _ = ioctl(masterFD, TIOCSWINSZ, &ws)
+        _ = descriptor.withOpenFD { fd in
+            ioctl(fd, TIOCSWINSZ, &ws)
+        }
     }
 
-    /// Writes `data` to the PTY master FD on a serial queue, polling on `EAGAIN` so large pastes
-    /// never truncate or drop closing bracketed-paste delimiters.
+    /// Writes `data` to the PTY master FD on a serial queue using the synchronized descriptor.
+    /// Retries `EAGAIN` / `poll` timeouts / `EINTR` while the descriptor remains open so large
+    /// pastes never silently truncate or drop closing bracketed-paste delimiters.
     func write(_ data: Data) {
-        guard masterFD >= 0, isRunning, !data.isEmpty else { return }
-        let fd = masterFD
+        guard let descriptor = managedFD, isRunning, !data.isEmpty else { return }
         writeQueue.async {
             data.withUnsafeBytes { raw in
                 guard let base = raw.baseAddress else { return }
                 var remaining = data.count
                 var offset = 0
-                while remaining > 0 {
-                    let written = Darwin.write(fd, base.advanced(by: offset), remaining)
+                while remaining > 0 && descriptor.isOpen {
+                    let result: (Int, Int32)? = descriptor.withOpenFD { fd in
+                        let written = Darwin.write(fd, base.advanced(by: offset), remaining)
+                        return (written, errno)
+                    }
+                    guard let (written, writeErrno) = result else { break }
                     if written > 0 {
                         offset += written
                         remaining -= written
-                    } else if written < 0 && errno == EINTR {
+                    } else if written < 0 && writeErrno == EINTR {
                         continue
-                    } else if written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
-                        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-                        let ready = Darwin.poll(&pfd, 1, 250)
-                        if ready <= 0 { break }
+                    } else if written < 0 && (writeErrno == EAGAIN || writeErrno == EWOULDBLOCK) {
+                        // Poll briefly; retry timeouts and EINTR while descriptor stays open.
+                        let pollResult: (Int32, Int32)? = descriptor.withOpenFD { fd in
+                            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                            let ready = Darwin.poll(&pfd, 1, 250)
+                            return (ready, errno)
+                        }
+                        guard let (ready, pollErrno) = pollResult else { break }
+                        if ready < 0 && pollErrno != EINTR { break }
+                        continue
                     } else {
                         break
                     }
@@ -190,8 +249,6 @@ final class PTYSession: ObservableObject, Identifiable {
         if hasReceivedInitialOutput {
             write(encoded)
         } else {
-            // Queue until the newly spawned shell prints its initial prompt / enables bracketed
-            // paste mode (with a short bounded fallback so pastes never stall indefinitely).
             pendingPastes.append(encoded)
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(450))
@@ -209,50 +266,74 @@ final class PTYSession: ObservableObject, Identifiable {
         }
     }
 
-    /// Terminates the PTY child's entire process group cleanly (`SIGTERM` then `SIGKILL` fallback).
-    /// Pass `synchronous: true` during app quit so escalation completes before process exit.
+    /// Terminates the shell AND every foreground/background job process group spawned inside this
+    /// terminal before closing the master FD, waiting for group disappearance + `SIGKILL` escalation.
     func terminate(synchronous: Bool = false) {
         let pid = childPID
         childPID = -1
         isRunning = false
+
+        // Snapshot all descendant job PGIDs BEFORE closing the PTY master (losing the shell handle).
+        let jobPGIDs = Self.collectJobProcessGroups(forShellPID: pid)
+
         readSource?.cancel()
         readSource = nil
-        masterFD = -1
+        managedFD?.closeOnce()
+        managedFD = nil
 
         guard pid > 0 else { return }
-        _ = kill(-pid, SIGTERM)
 
+        let timeoutMs = synchronous ? 300 : 500
+        let cleanup: @Sendable () -> Void = {
+            Self.terminateShellAndJobs(shellPID: pid, jobPGIDs: jobPGIDs, timeoutMs: timeoutMs)
+        }
         if synchronous {
-            Self.waitOrKillSynchronously(pid: pid, timeoutMs: 300)
+            cleanup()
         } else {
-            DispatchQueue.global(qos: .utility).async {
-                Self.waitOrKillSynchronously(pid: pid, timeoutMs: 500)
-            }
+            DispatchQueue.global(qos: .utility).async(execute: cleanup)
         }
     }
 
     deinit {
         let pid = childPID
+        managedFD?.closeOnce()
         if pid > 0 {
-            _ = kill(-pid, SIGTERM)
+            let jobPGIDs = Self.collectJobProcessGroups(forShellPID: pid)
             DispatchQueue.global(qos: .utility).async {
-                Self.waitOrKillSynchronously(pid: pid, timeoutMs: 500)
+                Self.terminateShellAndJobs(shellPID: pid, jobPGIDs: jobPGIDs, timeoutMs: 500)
             }
         }
     }
 
-    nonisolated private static func waitOrKillSynchronously(pid: pid_t, timeoutMs: Int) {
-        var status: Int32 = 0
-        let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
-        while Date() < deadline {
-            let res = waitpid(pid, &status, WNOHANG)
-            if res == pid || (res < 0 && errno == ECHILD) {
-                return
+    nonisolated private static func collectJobProcessGroups(forShellPID pid: pid_t) -> [pid_t] {
+        guard pid > 0 else { return [] }
+        let descendants = WorkspacePortDetector.descendantPIDs(of: [pid])
+        var pgids: Set<pid_t> = [pid]
+        let ownPGID = getpgrp()
+        for p in descendants {
+            let pg = getpgid(p)
+            if pg > 0 && pg != ownPGID {
+                pgids.insert(pg)
             }
-            usleep(15_000)
         }
-        _ = kill(-pid, SIGKILL)
-        _ = waitpid(pid, &status, 0)
+        return Array(pgids)
+    }
+
+    nonisolated private static func terminateShellAndJobs(
+        shellPID: pid_t,
+        jobPGIDs: [pid_t],
+        timeoutMs: Int
+    ) {
+        for pg in jobPGIDs where pg != shellPID {
+            _ = kill(-pg, SIGTERM)
+        }
+        // Use the shared process-group terminator for the shell leader (waits for ESRCH + SIGKILL).
+        RunningServiceProcess.terminatePGID(shellPID, timeoutMs: timeoutMs)
+        for pg in jobPGIDs where pg != shellPID {
+            if kill(-pg, 0) == 0 {
+                _ = kill(-pg, SIGKILL)
+            }
+        }
     }
 
     private func handlePTYOutput(_ data: Data) {
@@ -270,7 +351,11 @@ final class PTYSession: ObservableObject, Identifiable {
 
         let decoded = decodeStreamingUTF8(data)
         if !decoded.isEmpty {
-            appendOutput(Self.stripControlSequencesForFallbackView(decoded))
+            let replies = screenBuffer.feed(decoded)
+            for reply in replies {
+                write(reply)
+            }
+            outputBuffer = screenBuffer.render()
         }
         onOutput?(data)
     }
@@ -287,7 +372,6 @@ final class PTYSession: ObservableObject, Identifiable {
         for tailLen in 1...maxTail where maxTail > 0 {
             let idx = combined.count - tailLen
             let lead = combined[idx]
-            // Continuation byte `10xxxxxx` — keep scanning left for lead byte.
             if (lead & 0xC0) == 0x80 { continue }
             let expectedLen: Int
             if (lead & 0xE0) == 0xC0 { expectedLen = 2 }
@@ -307,76 +391,21 @@ final class PTYSession: ObservableObject, Identifiable {
 
     private func handlePTYClosed() {
         isRunning = false
-        masterFD = -1
+        managedFD?.closeOnce()
+        managedFD = nil
         readSource = nil
         let pid = childPID
         childPID = -1
         if pid > 0 {
-            // Reap reliably off the main actor so exiting children never become zombies.
             DispatchQueue.global(qos: .utility).async {
                 var status: Int32 = 0
-                _ = waitpid(pid, &status, 0)
-            }
-        }
-        appendOutput("\n[Process exited]\n")
-    }
-
-    private func appendOutput(_ text: String) {
-        guard !text.isEmpty else { return }
-        outputBuffer.append(text)
-        if outputBuffer.count > Self.maxBufferChars {
-            let excess = outputBuffer.count - Self.maxBufferChars
-            outputBuffer.removeFirst(excess)
-        }
-    }
-
-    /// Strips OSC/CSI escape sequences for the fallback text view so raw ANSI codes don't clutter
-    /// readable output when `GhosttyKit.xcframework` is not bundled.
-    static func stripControlSequencesForFallbackView(_ text: String) -> String {
-        var result = ""
-        result.reserveCapacity(text.count)
-        let scalars = Array(text.unicodeScalars)
-        var i = 0
-        while i < scalars.count {
-            let s = scalars[i]
-            if s.value == 0x1B {
-                if i + 1 < scalars.count {
-                    let next = scalars[i + 1].value
-                    if next == 0x5B { // CSI: ESC [ ... final byte 0x40..0x7E
-                        i += 2
-                        while i < scalars.count {
-                            let v = scalars[i].value
-                            i += 1
-                            if v >= 0x40 && v <= 0x7E { break }
-                        }
-                        continue
-                    } else if next == 0x5D { // OSC: ESC ] ... BEL or ST
-                        i += 2
-                        while i < scalars.count {
-                            let v = scalars[i].value
-                            if v == 0x07 {
-                                i += 1
-                                break
-                            }
-                            if v == 0x1B && i + 1 < scalars.count && scalars[i + 1].value == 0x5C {
-                                i += 2
-                                break
-                            }
-                            i += 1
-                        }
-                        continue
-                    }
+                while true {
+                    let res = waitpid(pid, &status, 0)
+                    if res == pid || (res < 0 && errno != EINTR) { break }
                 }
-                i += 1
-                continue
             }
-            if s.value == 0x0D { // CR
-                i += 1
-                continue
-            }
-            result.unicodeScalars.append(s)
-            i += 1
         }
-        return result
+        _ = screenBuffer.feed("\r\n[Process exited]\r\n")
+        outputBuffer = screenBuffer.render()
     }
 }

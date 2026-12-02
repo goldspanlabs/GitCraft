@@ -213,6 +213,11 @@ dictionary WorkspaceServiceConfig {
   string? open_url;
 };
 
+dictionary WorkspaceRepoCommand {
+  string label;
+  string command;
+};
+
 dictionary WorkspaceConfig {
   string? default_command;
   u16 port_stride;
@@ -222,6 +227,7 @@ dictionary WorkspaceConfig {
   boolean has_repo_config;
   boolean has_local_override;
   string? repo_config_hash;
+  sequence<WorkspaceRepoCommand> repo_commands;
   boolean requires_trust;
   boolean is_trusted;
 };

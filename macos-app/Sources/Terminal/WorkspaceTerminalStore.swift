@@ -7,10 +7,20 @@ final class WorkspaceTerminalTab: ObservableObject, Identifiable {
     @Published var title: String
     let primary: PTYSession
     @Published var split: PTYSession?
+    /// Tracks which PTY pane (primary or split) was last focused so Send to Terminal routes there.
+    @Published var focusedSessionID: UUID
 
     init(title: String, primary: PTYSession) {
         self.title = title
         self.primary = primary
+        self.focusedSessionID = primary.id
+    }
+
+    var focusedSession: PTYSession {
+        if let split, split.id == focusedSessionID {
+            return split
+        }
+        return primary
     }
 
     var activeSessions: [PTYSession] {
@@ -121,7 +131,13 @@ final class WorkspaceTerminalStore: ObservableObject {
         }
         let deck = WorkspaceTerminalDeck(worktreePath: key)
         let env = workspaceEnv(for: key, in: tab)
-        let initialCmd = trustedDefaultCommand(for: key, in: tab)
+        let cfg = try? tab.session.getWorkspaceConfig(worktreePath: key)
+        let initialCmd = cfg.flatMap(Self.trustedDefaultCommand(from:))
+        // If the repo defines a `default_command` that isn't trusted yet, surface the trust sheet
+        // so the user can approve and launch it even when no services are configured.
+        if let cfg, cfg.requiresTrust, cfg.defaultCommand != nil, tab.activeSheet == nil {
+            tab.activeSheet = .trustWorkspaceConfig(worktreePath: key, config: cfg, launchTerminalCommand: true)
+        }
         deck.addTab(
             workspaceEnv: env,
             initialCommand: initialCmd,
@@ -134,8 +150,31 @@ final class WorkspaceTerminalStore: ObservableObject {
         return deck
     }
 
-    /// Sends bracketed-paste text to the workspace's active terminal (lazily creating it if needed).
-    /// Does not press Enter by default so the user can review before submitting.
+    /// Launches a newly trusted `default_command` in a fresh tab of `worktreePath`'s deck.
+    func launchTrustedDefaultCommand(for worktreePath: String, in tab: RepoTab) {
+        let key = RepoTab.canonicalPath(for: worktreePath)
+        guard let cfg = try? tab.session.getWorkspaceConfig(worktreePath: key),
+              let cmd = Self.trustedDefaultCommand(from: cfg)
+        else { return }
+        let env = workspaceEnv(for: key, in: tab)
+        let deck = decksByPath[key] ?? {
+            let created = WorkspaceTerminalDeck(worktreePath: key)
+            decksByPath[key] = created
+            return created
+        }()
+        deck.addTab(
+            title: cmd.split(separator: " ").first.map(String.init) ?? "Command",
+            workspaceEnv: env,
+            initialCommand: cmd,
+            onOSCEvent: { [weak tab] event in
+                tab?.handleTerminalOSCEvent(event, for: key)
+            }
+        )
+        WorkspaceServiceRunner.shared.ensurePortPolling(for: key, in: tab)
+    }
+
+    /// Sends bracketed-paste text to the workspace's focused terminal pane (lazily creating it
+    /// if needed). Does not press Enter by default so the user can review before submitting.
     @discardableResult
     func sendToTerminal(
         _ text: String,
@@ -144,7 +183,7 @@ final class WorkspaceTerminalStore: ObservableObject {
         pressEnter: Bool = false
     ) -> Bool {
         let deck = ensureDeck(for: worktreePath, in: tab)
-        guard let session = deck.selectedTab?.primary else { return false }
+        guard let session = deck.selectedTab?.focusedSession else { return false }
         session.sendBracketedPaste(text, pressEnter: pressEnter)
         tab.clearTerminalAttention(for: worktreePath)
         return true
