@@ -12,8 +12,15 @@ enum TerminalDropHandler {
             .appendingPathComponent(tempDirectoryName, isDirectory: true)
     }
 
+    private static let legacyFilenamesPasteboardType = NSPasteboard.PasteboardType("NSFilenamesPboardType")
+
     static let supportedPasteboardTypes: [NSPasteboard.PasteboardType] = {
-        var types: [NSPasteboard.PasteboardType] = [.fileURL, .URL, .string]
+        var types: [NSPasteboard.PasteboardType] = [
+            .fileURL,
+            legacyFilenamesPasteboardType,
+            .URL,
+            .string,
+        ]
         var seen = Set(types)
         for imageType in NSImage.imageTypes {
             let pbType = NSPasteboard.PasteboardType(imageType)
@@ -27,11 +34,7 @@ enum TerminalDropHandler {
     /// Returns `true` when `pasteboard` carries a file, image, URL, or text that can be
     /// inserted into the terminal (excluding internal GitCraft graph/sidebar drags).
     static func canAcceptDrag(from pasteboard: NSPasteboard) -> Bool {
-        let hasFileURL = pasteboard.canReadObject(
-            forClasses: [NSURL.self],
-            options: [.urlReadingFileURLsOnly: true]
-        )
-        if hasFileURL { return true }
+        if hasFileURLs(on: pasteboard) { return true }
 
         if pasteboard.types?.contains(GitDragPayload.pasteboardType) == true {
             return false
@@ -54,15 +57,9 @@ enum TerminalDropHandler {
         from pasteboard: NSPasteboard,
         tempDirectory: URL = defaultTempDirectory
     ) -> String? {
-        if let urls = pasteboard.readObjects(
-            forClasses: [NSURL.self],
-            options: [.urlReadingFileURLsOnly: true]
-        ) as? [URL], !urls.isEmpty {
-            let escaped = urls.map { url in
-                let resolvedPath = (url as NSURL).filePathURL?.path ?? url.path
-                return shellEscapePath(resolvedPath)
-            }
-            return escaped.joined(separator: " ") + " "
+        let filePaths = readFilePaths(from: pasteboard)
+        if !filePaths.isEmpty {
+            return filePaths.map { shellEscapePath($0) }.joined(separator: " ") + " "
         }
 
         if pasteboard.types?.contains(GitDragPayload.pasteboardType) == true {
@@ -161,6 +158,33 @@ enum TerminalDropHandler {
         types.insert(NSPasteboard.PasteboardType("public.jpeg"))
         return types
     }()
+
+    private static func hasFileURLs(on pasteboard: NSPasteboard) -> Bool {
+        if pasteboard.canReadObject(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) {
+            return true
+        }
+        return !legacyFilePaths(from: pasteboard).isEmpty
+    }
+
+    private static func readFilePaths(from pasteboard: NSPasteboard) -> [String] {
+        if let urls = pasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL], !urls.isEmpty {
+            return urls.map { ($0 as NSURL).filePathURL?.path ?? $0.path }
+        }
+        return legacyFilePaths(from: pasteboard)
+    }
+
+    private static func legacyFilePaths(from pasteboard: NSPasteboard) -> [String] {
+        guard let paths = pasteboard.propertyList(forType: legacyFilenamesPasteboardType) as? [String] else {
+            return []
+        }
+        return paths.filter { !$0.isEmpty }
+    }
 
     private static func hasImageData(on pasteboard: NSPasteboard) -> Bool {
         let types = Set(pasteboard.types ?? [])
