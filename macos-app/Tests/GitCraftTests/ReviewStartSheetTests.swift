@@ -113,6 +113,63 @@ final class ReviewStartSheetTests: XCTestCase {
         XCTAssertTrue(tab.toasts.isEmpty)
     }
 
+    private func waitFor(_ what: String, _ condition: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(20)
+        while Date() < deadline {
+            if condition() { return }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTFail("timed out waiting for \(what)")
+        throw CancellationError()
+    }
+
+    func testAnotherWorkspaceDoesNotShowTheReview() async throws {
+        let linked = root.appendingPathComponent("linked", isDirectory: true)
+        try git(["worktree", "add", "-q", "-b", "other", linked.path, "main"], in: repo)
+        let tab = try RepoTab(url: repo)
+        defer { tab.stopWatcher() }
+        let review = try create(topic, in: tab)
+        tab.refresh()
+        try await waitFor("the review") { tab.reviewTab.shownID == review.id }
+        tab.reviewTab.isSelected = true
+
+        tab.switchCheckout(to: linked.path)
+
+        XCTAssertFalse(tab.hasReviews, "at once, before anything is read again")
+        XCTAssertNil(tab.reviewTab.shownID)
+        try await waitFor("the other checkout's branch") { tab.currentBranch == "other" }
+        tab.refresh()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertFalse(tab.hasReviews)
+        XCTAssertEqual(tab.reviewTab.allSummaries.map(\.id), [review.id], "still the repository's")
+
+        tab.switchCheckout(to: repo.path)
+
+        try await waitFor("the review again") { tab.reviewTab.shownID == review.id }
+    }
+
+    func testSwitchingBranchInSameWorkspaceHidesTheReview() async throws {
+        let tab = try RepoTab(url: repo)
+        defer { tab.stopWatcher() }
+        let review = try create(topic, in: tab)
+        tab.refresh()
+        try await waitFor("the review") { tab.reviewTab.shownID == review.id }
+        tab.reviewTab.isSelected = true
+
+        try git(["switch", "main"], in: repo)
+        tab.refresh()
+        try await waitFor("main branch") { tab.currentBranch == "main" }
+
+        XCTAssertFalse(tab.hasReviews)
+        XCTAssertNil(tab.reviewTab.shownID)
+        XCTAssertFalse(tab.reviewTab.isSelected)
+
+        try git(["switch", "topic"], in: repo)
+        tab.refresh()
+        try await waitFor("the review again") { tab.reviewTab.shownID == review.id }
+        XCTAssertTrue(tab.hasReviews)
+    }
+
     func testACreatedReviewOpensAndStartsItsRun() async throws {
         let stand = try ReviewAgentStandIn()
         defer { stand.remove(); defaults.removePersistentDomain(forName: suite) }

@@ -19,16 +19,34 @@ extension RepoTab {
         }
     }
 
-    /// Shows a saved review in the bottom pane, filling the window.
+    /// Shows a saved review in the bottom pane, filling the window. A review opened here
+    /// belongs to this workspace from then on.
     func openReview(_ id: String, defaults: UserDefaults = .standard) async {
         let asked = reviewTab.beginNavigation()
         await reviewTab.reload()
-        guard asked == reviewTab.navigation, reviewTab.hasReviews else { return }
+        guard asked == reviewTab.navigation else { return }
+        reviewTab.claim(id)
+        guard reviewTab.hasReviews else { return }
         defaults.set(false, forKey: BottomPanelDefaults.collapsedKey)
         defaults.set(true, forKey: BottomPanelDefaults.maximizedKey)
         leaveTerminalTab()
         reviewTab.isSelected = true
         await reviewTab.show(id)
+    }
+
+    /// Which reviews the Review tab shows on `checkout`, with `branch` checked out there.
+    /// Before status has loaded (`branch` is empty), falls back to the worktree entry's branch.
+    nonisolated static func reviewScope(
+        checkout: String, branch: String, worktrees: [WorktreeInfo]
+    ) -> ReviewScope {
+        let resolvedBranch: String? = if branch.isEmpty {
+            worktrees.first { $0.path == checkout }?.branch.flatMap {
+                isDetachedHead(branch: $0) ? nil : $0
+            }
+        } else {
+            isDetachedHead(branch: branch) ? nil : branch
+        }
+        return ReviewScope(checkout: checkout, branch: resolvedBranch)
     }
 
     /// Whether the bottom pane can be collapsed or maximized: where it has a tab bar to restore
