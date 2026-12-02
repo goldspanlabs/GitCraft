@@ -95,10 +95,12 @@ enum ReviewResults {
     static func summaries(_ detail: ReviewDetail) -> [ReviewSummaryModel] {
         reviews(detail).reversed().map { run in
             let counts = run.counts
-            let parts: [String] = [
-                (counts?.new ?? 0, "new"), (counts?.fixed ?? 0, "fixed"),
+            let rawParts: [(UInt32, String)] = [
+                (counts?.new ?? 0, "new"),
+                (counts?.fixed ?? 0, "fixed"),
                 (counts?.stillOpen ?? 0, "still open"),
-            ].filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }
+            ]
+            let parts = rawParts.filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }
             return ReviewSummaryModel(
                 id: run.id, text: run.summary ?? "",
                 counts: parts.isEmpty ? nothingFound : parts.joined(separator: " · "),
