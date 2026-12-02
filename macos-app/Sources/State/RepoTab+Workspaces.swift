@@ -162,7 +162,20 @@ extension RepoTab {
     func openTerminalTab(defaults: UserDefaults = .standard) {
         reviewTab.leave()
         isTerminalTabSelected = true
+        requestTerminalFocus()
         defaults.set(false, forKey: BottomPanelDefaults.collapsedKey)
+    }
+
+    /// Requests AppKit keyboard focus for the active workspace's focused terminal pane.
+    func requestTerminalFocus() {
+        terminalFocusToken = UUID()
+    }
+
+    /// Clears a pending terminal focus request once the target terminal surface has claimed focus.
+    func consumeTerminalFocus(_ token: UUID) {
+        if terminalFocusToken == token {
+            terminalFocusToken = nil
+        }
     }
 
     /// Maps terminal OSC 7 / 9 / 9;4 / 99 / 777 events into the workspace card's attention ring

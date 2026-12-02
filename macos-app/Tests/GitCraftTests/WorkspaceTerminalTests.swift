@@ -1,4 +1,6 @@
+import AppKit
 @testable import GitCraft
+import SwiftUI
 import XCTest
 
 @MainActor
@@ -267,5 +269,104 @@ final class WorkspaceTerminalTests: XCTestCase {
     func testSanitizeRawSingleLinePasteRemovesC0DELAndC1Controls() {
         let dirty = "hello\u{04}\u{03}\u{1B}[31m world\u{7F}\u{9B}201~ café"
         XCTAssertEqual(PTYSession.sanitizeRawSingleLinePaste(dirty), "hello[31m world201~ café")
+    }
+
+    func testTerminalFocusMovesToActiveTerminalOnTabAndShellSwitch() async throws {
+        TestWindows.keepOutOfSight()
+
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gitcraft-term-focus-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer {
+            WorkspaceTerminalStore.shared.closeDeck(for: temp.path)
+            try? FileManager.default.removeItem(at: temp)
+        }
+
+        try initRepository(path: temp.path, initialBranch: "main")
+        let tab = try RepoTab(url: temp)
+        let canonical = RepoTab.canonicalPath(for: temp.path)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 320),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: InspectorView(tab: tab))
+        window.orderFront(nil)
+        defer { window.close() }
+
+        // Selecting the Terminal tab focuses the active workspace's terminal surface.
+        tab.openTerminalTab()
+        XCTAssertNotNil(tab.terminalFocusToken)
+
+        let firstTextView = try await waitForTerminalFirstResponder(in: window, timeoutSeconds: 3.0)
+        guard let deck = WorkspaceTerminalStore.shared.decksByPath[canonical],
+              let firstShellTab = deck.selectedTab
+        else {
+            return XCTFail("Expected terminal deck to be created for \(canonical)")
+        }
+        XCTAssertEqual(firstTextView.session?.id, firstShellTab.focusedSession.id)
+        XCTAssertNil(tab.terminalFocusToken)
+
+        // Moving focus elsewhere and re-requesting focus (e.g. clicking the Terminal tab or
+        // the active shell tab again) hands first responder back to the terminal.
+        window.makeFirstResponder(nil)
+        XCTAssertFalse(window.firstResponder is InteractiveTerminalTextView)
+
+        tab.requestTerminalFocus()
+        let refocusedTextView = try await waitForTerminalFirstResponder(in: window, timeoutSeconds: 2.0)
+        XCTAssertTrue(refocusedTextView === firstTextView)
+        XCTAssertNil(tab.terminalFocusToken)
+
+        // Switching to a second shell sub-tab and requesting focus moves first responder to it.
+        await WorkspaceTerminalStore.shared.addTab(for: canonical, in: tab)
+        guard deck.tabs.count == 2 else {
+            return XCTFail("Expected two shell tabs")
+        }
+        let secondShellTab = deck.tabs[1]
+        window.makeFirstResponder(nil)
+        deck.selectedTabID = secondShellTab.id
+        tab.requestTerminalFocus()
+
+        let secondTextView = try await waitForTerminalFirstResponder(
+            in: window,
+            expectedSessionID: secondShellTab.focusedSession.id,
+            timeoutSeconds: 2.0
+        )
+        XCTAssertEqual(secondTextView.session?.id, secondShellTab.focusedSession.id)
+        XCTAssertNil(tab.terminalFocusToken)
+
+        // Switching back to the first shell sub-tab moves first responder back to its session.
+        window.makeFirstResponder(nil)
+        deck.selectedTabID = firstShellTab.id
+        tab.requestTerminalFocus()
+
+        let backToFirstTextView = try await waitForTerminalFirstResponder(
+            in: window,
+            expectedSessionID: firstShellTab.focusedSession.id,
+            timeoutSeconds: 2.0
+        )
+        XCTAssertEqual(backToFirstTextView.session?.id, firstShellTab.focusedSession.id)
+        XCTAssertNil(tab.terminalFocusToken)
+    }
+
+    private func waitForTerminalFirstResponder(
+        in window: NSWindow,
+        expectedSessionID: UUID? = nil,
+        timeoutSeconds: TimeInterval
+    ) async throws -> InteractiveTerminalTextView {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if let textView = window.firstResponder as? InteractiveTerminalTextView {
+                if expectedSessionID == nil || textView.session?.id == expectedSessionID {
+                    return textView
+                }
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTFail("Timed out waiting for terminal view to become first responder (current: \(String(describing: window.firstResponder)))")
+        throw CancellationError()
     }
 }

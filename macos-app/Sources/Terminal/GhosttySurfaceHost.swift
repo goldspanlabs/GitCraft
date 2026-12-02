@@ -818,6 +818,8 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
     private var markedText = NSMutableAttributedString()
     private var keyTextAccumulator: [String]?
     private var isFocused = false
+    private var pendingFocusToken: UUID?
+    private var pendingFocusConsume: ((UUID) -> Void)?
     private var activeCursor: NSCursor = .iBeam
     private var cachedShellPID: pid_t = -1
     private let closingLock = NSLock()
@@ -1024,6 +1026,8 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
 
         paneActions = nil
         onFocusOrInput = nil
+        pendingFocusToken = nil
+        pendingFocusConsume = nil
         session = nil
         startupFlushTask?.cancel()
         startupFlushTask = nil
@@ -1218,6 +1222,11 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
             ghostty_surface_set_occlusion(surface, window != nil)
         }
         syncDisplayAndBackingProperties()
+        if window != nil, pendingFocusToken != nil {
+            DispatchQueue.main.async { [weak self] in
+                self?.applyPendingFocusIfAttached()
+            }
+        }
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -1286,6 +1295,30 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
     }
 
     // MARK: - Focus
+
+    func requestFocus(token: UUID, onConsume: @escaping (UUID) -> Void) {
+        guard pendingFocusToken != token else { return }
+        pendingFocusToken = token
+        pendingFocusConsume = onConsume
+        if window != nil {
+            DispatchQueue.main.async { [weak self] in
+                self?.applyPendingFocusIfAttached()
+            }
+        }
+    }
+
+    private func applyPendingFocusIfAttached() {
+        guard let token = pendingFocusToken, let window, !isHiddenOrHasHiddenAncestor else { return }
+        let consume = pendingFocusConsume
+        pendingFocusToken = nil
+        pendingFocusConsume = nil
+        if window.firstResponder !== self {
+            _ = window.makeFirstResponder(self)
+        } else {
+            setFocus(true)
+        }
+        consume?(token)
+    }
 
     override func becomeFirstResponder() -> Bool {
         let ok = super.becomeFirstResponder()
@@ -1760,13 +1793,18 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
 struct GhosttyMetalPaneSurface: NSViewRepresentable {
     @ObservedObject var session: PTYSession
     let surfaceView: GhosttyMetalSurfaceView
+    let focusToken: UUID?
     let actions: TerminalPaneActions
     let onFocusOrInput: () -> Void
+    let onConsumeFocusToken: (UUID) -> Void
     @Environment(\.colorScheme) private var colorScheme
 
     func makeNSView(context _: Context) -> NSView {
         let container = NSView(frame: .zero)
         attach(surfaceView, to: container)
+        if let focusToken {
+            surfaceView.requestFocus(token: focusToken, onConsume: onConsumeFocusToken)
+        }
         return container
     }
 
@@ -1775,6 +1813,9 @@ struct GhosttyMetalPaneSurface: NSViewRepresentable {
         surfaceView.paneActions = actions
         surfaceView.onFocusOrInput = onFocusOrInput
         surfaceView.setColorScheme(colorScheme)
+        if let focusToken {
+            surfaceView.requestFocus(token: focusToken, onConsume: onConsumeFocusToken)
+        }
     }
 
     private func attach(_ child: GhosttyMetalSurfaceView, to container: NSView) {

@@ -57,14 +57,17 @@ struct InspectorView: View {
                 switch chosen {
                 case .review:
                     tab.isTerminalTabSelected = false
+                    tab.terminalFocusToken = nil
                     reviews.beginNavigation()
                     reviews.isSelected = true
                 case .terminal:
                     reviews.leave()
                     tab.isTerminalTabSelected = true
+                    tab.requestTerminalFocus()
                 case .commit, .changes:
                     reviews.leave()
                     tab.isTerminalTabSelected = false
+                    tab.terminalFocusToken = nil
                     if isSingleCommit { tab.commitPane = chosen }
                 }
             })
