@@ -123,8 +123,13 @@ final class WorkspaceServiceRunner: ObservableObject {
         case stopping(group: DispatchGroup, teardownPID: CancellablePID)
     }
 
+    private struct WeakTab {
+        weak var value: RepoTab?
+    }
+
     private var entriesByPath: [String: ServiceEntry] = [:]
     private var portPollTasksByPath: [String: Task<Void, Never>] = [:]
+    private var pollTabsByPath: [String: WeakTab] = [:]
 
     func isRunning(for worktreePath: String) -> Bool {
         let key = RepoTab.canonicalPath(for: worktreePath)
@@ -136,14 +141,14 @@ final class WorkspaceServiceRunner: ObservableObject {
         }
     }
 
-    /// Ensures live port polling is running for `worktreePath` (called both when starting
-    /// configured services and when opening a workspace's Terminal deck so ad-hoc dev servers
-    /// surface clickable port pills even without `workspace.toml`).
+    /// Ensures live port polling is running for `worktreePath` and binds it to the latest `tab`
+    /// (so closing and reopening a repository window immediately receives live port updates).
     func ensurePortPolling(for worktreePath: String, in tab: RepoTab) {
         let key = RepoTab.canonicalPath(for: worktreePath)
+        pollTabsByPath[key] = WeakTab(value: tab)
         guard portPollTasksByPath[key] == nil else { return }
-        portPollTasksByPath[key] = Task { [weak self, weak tab] in
-            await self?.pollLivePortsLoop(for: key, tab: tab)
+        portPollTasksByPath[key] = Task { [weak self] in
+            await self?.pollLivePortsLoop(for: key)
         }
     }
 
@@ -465,12 +470,20 @@ final class WorkspaceServiceRunner: ObservableObject {
             }
             let res = waitpid(pid, &status, WNOHANG)
             if res == pid {
+                // Drain any backgrounded children left in setup/teardown's process group before
+                // returning so one-shot hooks can never leave orphan descendants behind.
+                if kill(-pid, 0) == 0 {
+                    RunningServiceProcess.terminatePGID(pid, timeoutMs: 250)
+                }
                 if (status & 0x7F) == 0 {
                     return (status >> 8) & 0xFF
                 }
                 return 1
             }
             if res < 0 && errno == ECHILD {
+                if kill(-pid, 0) == 0 {
+                    RunningServiceProcess.terminatePGID(pid, timeoutMs: 250)
+                }
                 return 0
             }
             usleep(50_000)
@@ -479,16 +492,18 @@ final class WorkspaceServiceRunner: ObservableObject {
         return 124
     }
 
-    private func pollLivePortsLoop(for key: String, tab: RepoTab?) async {
-        defer { portPollTasksByPath.removeValue(forKey: key) }
+    private func pollLivePortsLoop(for key: String) async {
+        defer {
+            portPollTasksByPath.removeValue(forKey: key)
+            pollTabsByPath.removeValue(forKey: key)
+        }
 
         while !Task.isCancelled {
-            var servicePIDs: [pid_t] = []
+            let tab = pollTabsByPath[key]?.value
+            var servicePGIDs: [pid_t] = []
             var allocatedPorts: [AllocatedServicePort] = []
 
             if case let .running(procs, cfg, env) = entriesByPath[key] {
-                // Keep tracking each service until BOTH its leader AND all processes in its
-                // process group have exited (so backgrounded server children remain tracked).
                 let alive = procs.filter { !$0.isProcessGroupEmpty() }
                 if alive.isEmpty {
                     entriesByPath.removeValue(forKey: key)
@@ -503,17 +518,20 @@ final class WorkspaceServiceRunner: ObservableObject {
                             state.subtitle = alive.map(\.serviceName).joined(separator: ", ")
                         }
                     }
-                    servicePIDs = alive.map(\.pid)
+                    servicePGIDs = alive.map(\.pid)
                     allocatedPorts = alive.compactMap(\.allocatedPort)
                 }
             }
 
-            let terminalPIDs = WorkspaceTerminalStore.shared.decksByPath[key]?.tabs
+            let deck = WorkspaceTerminalStore.shared.decksByPath[key]
+            let terminalPIDs = deck?.tabs
                 .flatMap(\.activeSessions)
                 .map(\.childPID)
                 .filter { $0 > 0 } ?? []
 
-            if entriesByPath[key] == nil && terminalPIDs.isEmpty {
+            // Keep polling while EITHER services OR a terminal deck exists for this workspace so
+            // adding a new shell tab after an earlier shell exited still detects ad-hoc ports.
+            if entriesByPath[key] == nil && deck == nil {
                 tab?.updateRuntimeState(for: key) { state in
                     state.livePorts = []
                 }
@@ -523,7 +541,7 @@ final class WorkspaceServiceRunner: ObservableObject {
             let portDescriptors: [(String, UInt16, String?)] = allocatedPorts.map {
                 ($0.serviceName, $0.port, $0.openUrl)
             }
-            let rootPIDs = servicePIDs + terminalPIDs
+            let pgids = servicePGIDs
 
             let livePorts = await Task.detached(priority: .utility) { () -> [LiveServicePort] in
                 var result: [LiveServicePort] = []
@@ -544,7 +562,10 @@ final class WorkspaceServiceRunner: ObservableObject {
                     }
                 }
 
-                let detected = WorkspacePortDetector.detectListeningPorts(forRootPIDs: rootPIDs)
+                let detected = WorkspacePortDetector.detectListeningPorts(
+                    forRootPIDs: pgids + terminalPIDs,
+                    processGroups: pgids
+                )
                 for port in detected where !seen.contains(port) {
                     seen.insert(port)
                     result.append(LiveServicePort(
@@ -558,7 +579,7 @@ final class WorkspaceServiceRunner: ObservableObject {
             }.value
 
             if Task.isCancelled { return }
-            tab?.updateRuntimeState(for: key) { state in
+            pollTabsByPath[key]?.value?.updateRuntimeState(for: key) { state in
                 state.livePorts = livePorts
             }
 

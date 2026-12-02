@@ -609,7 +609,11 @@ fn map_working_range_to_head(repo: &Path, rel_path: &str, start: u32, end: u32) 
             if new_count > 0 && target >= new_start && target < new_start + new_count {
                 return None;
             }
-            if new_start + new_count <= target {
+            // For deletion-only hunks (`new_count == 0`), Git's `new_start` names the line
+            // immediately *before* the deletion, so only lines strictly after `new_start` shift.
+            if (new_count == 0 && target > new_start)
+                || (new_count > 0 && new_start + new_count <= target)
+            {
                 delta += i64::from(old_count) - i64::from(new_count);
             }
         }

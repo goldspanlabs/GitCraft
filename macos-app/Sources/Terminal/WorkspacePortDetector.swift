@@ -65,9 +65,49 @@ enum WorkspacePortDetector {
         return Array(visited)
     }
 
-    /// Returns all listening TCP ports owned by `rootPIDs` or any of their descendants.
-    static func detectListeningPorts(forRootPIDs rootPIDs: [pid_t]) -> [UInt16] {
-        let pids = descendantPIDs(of: rootPIDs)
+    /// Returns all currently alive PIDs whose POSIX process group ID is in `pgids`, so
+    /// reparented server children whose shell leader exited remain discoverable.
+    static func pidsInProcessGroups(_ pgids: [pid_t]) -> [pid_t] {
+        let targets = Set(pgids.filter { $0 > 0 })
+        guard !targets.isEmpty else { return [] }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/ps")
+        proc.arguments = ["-eo", "pid=,pgid="]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+        } catch {
+            return []
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+
+        let text = String(decoding: data, as: UTF8.self)
+        var matched: [pid_t] = []
+        for line in text.split(whereSeparator: \.isNewline) {
+            let parts = line.split(whereSeparator: \.isWhitespace)
+            guard parts.count >= 2,
+                  let pid = pid_t(parts[0]),
+                  let pgid = pid_t(parts[1]),
+                  targets.contains(pgid)
+            else { continue }
+            matched.append(pid)
+        }
+        return matched
+    }
+
+    /// Returns all listening TCP ports owned by `rootPIDs`, any of their descendants, OR any
+    /// current members of `processGroups`.
+    static func detectListeningPorts(
+        forRootPIDs rootPIDs: [pid_t],
+        processGroups: [pid_t] = []
+    ) -> [UInt16] {
+        let descendants = descendantPIDs(of: rootPIDs)
+        let pgMembers = pidsInProcessGroups(processGroups)
+        let pids = Array(Set(descendants + pgMembers))
         guard !pids.isEmpty else { return [] }
 
         let pidList = pids.map(String.init).joined(separator: ",")

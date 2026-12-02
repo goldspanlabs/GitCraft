@@ -142,6 +142,10 @@ struct TerminalScreenBuffer {
         switch ch {
         case "\u{1B}":
             state = .esc
+        case "\r\n":
+            // Swift groups CRLF into a single extended grapheme cluster `Character`.
+            cursorCol = 0
+            lineFeed()
         case "\r":
             cursorCol = 0
         case "\n":
@@ -284,8 +288,17 @@ struct TerminalScreenBuffer {
         guard isAlternateScreen else { return }
         isAlternateScreen = false
         if let saved = savedGrid {
-            grid = saved
-            resize(cols: cols, rows: rows)
+            // Restore saved contents into a fresh grid sized to the *current* dimensions so
+            // resizing while in alternate screen can never cause out-of-bounds indexing.
+            var restored = Self.blankGrid(rows: rows, cols: cols)
+            let copyRows = min(saved.count, rows)
+            for r in 0..<copyRows {
+                let copyCols = min(saved[r].count, cols)
+                for c in 0..<copyCols {
+                    restored[r][c] = saved[r][c]
+                }
+            }
+            grid = restored
         }
         cursorRow = min(savedCursor.0, rows - 1)
         cursorCol = min(savedCursor.1, cols - 1)

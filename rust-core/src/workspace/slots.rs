@@ -49,10 +49,55 @@ fn canonical_path_string(path: &str) -> String {
         .into_owned()
 }
 
+/// Runs a full read-reconcile-allocate-save transaction under the advisory workspace lock so
+/// concurrent sessions can never read stale port maps or overwrite each other's allocations.
+pub fn with_locked_workspaces<T, FList, FAlloc>(
+    common_dir: &Path,
+    list_worktrees: FList,
+    allocate_and_build: FAlloc,
+) -> Result<T, GitCraftError>
+where
+    FList: FnOnce() -> Result<Vec<WorktreeInfo>, GitCraftError>,
+    FAlloc: FnOnce(
+        Vec<WorktreeInfo>,
+        &HashMap<String, SlotAssignment>,
+    ) -> Result<(T, HashMap<String, BTreeMap<String, u16>>), GitCraftError>,
+{
+    let _lock = acquire_workspace_lock(common_dir)?;
+    let worktrees = list_worktrees()?;
+    let path = workspaces_file_path(common_dir);
+    let (existing_opt, file_existed) = read_existing_file(&path)?;
+    let existing = existing_opt.unwrap_or(WorkspacesFile {
+        schema_version: WORKSPACES_SCHEMA_VERSION,
+        workspaces: Vec::new(),
+    });
+
+    let mut reconciled_file = compute_reconciled(&existing, &worktrees);
+    let slot_map: HashMap<String, SlotAssignment> = reconciled_file
+        .workspaces
+        .iter()
+        .map(|entry| (entry.path.clone(), entry.clone()))
+        .collect();
+
+    let (result, updated_ports_by_path) = allocate_and_build(worktrees, &slot_map)?;
+
+    for entry in &mut reconciled_file.workspaces {
+        if let Some(next_ports) = updated_ports_by_path.get(&entry.path) {
+            entry.ports = next_ports.clone();
+        }
+    }
+
+    if !file_existed || reconciled_file != existing {
+        let bytes =
+            serde_json::to_vec_pretty(&reconciled_file).map_err(GitCraftError::from_display)?;
+        write_atomic(&path, &bytes)?;
+    }
+
+    Ok(result)
+}
+
 /// Reconciles `<common_dir>/gitcraft/workspaces.json` against a worktree list produced while
 /// holding the workspace lock, preventing TOCTOU races between concurrent sessions.
-/// Returns the live worktrees plus a map of canonical worktree path -> `SlotAssignment` (which
-/// carries both the slot index and any persisted service port allocations).
 pub fn reconcile_slots_locked<F>(
     common_dir: &Path,
     list_worktrees: F,
@@ -64,34 +109,6 @@ where
     let worktrees = list_worktrees()?;
     let map = reconcile_slots_inner(common_dir, &worktrees)?;
     Ok((worktrees, map))
-}
-
-/// Persists updated per-workspace service port allocations into `workspaces.json` under the
-/// advisory lock, only rewriting the file when allocations actually changed.
-pub fn save_workspace_ports(
-    common_dir: &Path,
-    ports_by_path: &HashMap<String, BTreeMap<String, u16>>,
-) -> Result<(), GitCraftError> {
-    let _lock = acquire_workspace_lock(common_dir)?;
-    let path = workspaces_file_path(common_dir);
-    let (Some(mut file), _) = read_existing_file(&path)? else {
-        return Ok(());
-    };
-    let mut changed = false;
-    for entry in &mut file.workspaces {
-        let key = canonical_path_string(&entry.path);
-        if let Some(next_ports) = ports_by_path.get(&key) {
-            if &entry.ports != next_ports {
-                entry.ports = next_ports.clone();
-                changed = true;
-            }
-        }
-    }
-    if changed {
-        let bytes = serde_json::to_vec_pretty(&file).map_err(GitCraftError::from_display)?;
-        write_atomic(&path, &bytes)?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -118,6 +135,21 @@ fn reconcile_slots_inner(
         workspaces: Vec::new(),
     });
 
+    let updated = compute_reconciled(&existing, worktrees);
+
+    if !file_existed || updated != existing {
+        let bytes = serde_json::to_vec_pretty(&updated).map_err(GitCraftError::from_display)?;
+        write_atomic(&path, &bytes)?;
+    }
+
+    Ok(updated
+        .workspaces
+        .into_iter()
+        .map(|entry| (entry.path.clone(), entry))
+        .collect())
+}
+
+fn compute_reconciled(existing: &WorkspacesFile, worktrees: &[WorktreeInfo]) -> WorkspacesFile {
     let mut previous_by_path: HashMap<String, SlotAssignment> = HashMap::new();
     for entry in &existing.workspaces {
         let key = canonical_path_string(&entry.path);
@@ -172,21 +204,10 @@ fn reconcile_slots_inner(
 
     reconciled.sort_by_key(|a| a.slot);
 
-    let updated = WorkspacesFile {
+    WorkspacesFile {
         schema_version: WORKSPACES_SCHEMA_VERSION,
         workspaces: reconciled,
-    };
-
-    if !file_existed || updated != existing {
-        let bytes = serde_json::to_vec_pretty(&updated).map_err(GitCraftError::from_display)?;
-        write_atomic(&path, &bytes)?;
     }
-
-    Ok(updated
-        .workspaces
-        .into_iter()
-        .map(|entry| (entry.path.clone(), entry))
-        .collect())
 }
 
 fn next_free_linked_slot(used: &HashSet<u32>) -> u32 {

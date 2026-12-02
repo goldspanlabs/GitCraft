@@ -6,7 +6,7 @@
 //! succeeds on loopback (`127.0.0.1`, plus `[::1]` when IPv6 loopback is enabled).
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io::ErrorKind,
     net::{Ipv4Addr, Ipv6Addr, TcpListener},
     path::Path,
@@ -97,6 +97,21 @@ pub(crate) fn allocate_ports_with_probe(
     reserved: &mut HashSet<u16>,
     mut is_free: impl FnMut(u16) -> bool,
 ) -> Result<Vec<AllocatedServicePort>, GitCraftError> {
+    // First pass: reserve all valid persisted ports owned by this workspace's services so an
+    // alphabetically earlier newly added service cannot steal a later service's persisted port.
+    let mut owned_by_service: HashMap<&str, u16> = HashMap::new();
+    for service in &config.services {
+        if service.base_port.is_none() {
+            continue;
+        }
+        if let Some(&existing) = persisted.get(&service.name) {
+            if existing > 0 {
+                owned_by_service.insert(service.name.as_str(), existing);
+                reserved.insert(existing);
+            }
+        }
+    }
+
     let mut allocated = Vec::new();
     for service in &config.services {
         let Some(base_port) = service.base_port else {
@@ -105,17 +120,8 @@ pub(crate) fn allocate_ports_with_probe(
         let stride = service.stride.unwrap_or(config.port_stride).max(1);
         // Validate `preferred_port` even if a persisted port exists, so overflow configs surface.
         let preferred = preferred_port(base_port, slot, stride)?;
-        let port = if let Some(&existing) = persisted.get(&service.name) {
-            if existing > 0 && !reserved.contains(&existing) {
-                existing
-            } else {
-                find_available_port(preferred, reserved, &mut is_free).ok_or_else(|| {
-                    GitCraftError::message(format!(
-                        "could not allocate a free TCP port for service '{}' starting at {}",
-                        service.name, preferred
-                    ))
-                })?
-            }
+        let port = if let Some(&existing) = owned_by_service.get(service.name.as_str()) {
+            existing
         } else {
             find_available_port(preferred, reserved, &mut is_free).ok_or_else(|| {
                 GitCraftError::message(format!(

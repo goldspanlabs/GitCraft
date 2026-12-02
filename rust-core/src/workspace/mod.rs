@@ -79,88 +79,116 @@ impl RepoSession {
         let exclude_root = self.review_worktrees_root();
         let common_dir = Path::new(&self.common_dir);
 
-        // Hold the workspace lock across listing worktrees and updating `workspaces.json` so
-        // concurrent sessions cannot overwrite each other with stale snapshots.
-        let (worktrees, slot_map) = slots::reconcile_slots_locked(common_dir, || {
-            if include_dirty_counts {
-                worktree::list(&self.path, None, Some(&exclude_root))
-            } else {
-                worktree::list_user_entries(&self.path, &exclude_root)
-            }
-        })?;
-
-        let repo_root = repo_root_from_worktrees(&worktrees, &self.path);
-
-        let mut paired: Vec<(u32, PathBuf, BTreeMap<String, u16>, crate::WorktreeInfo)> = worktrees
-            .into_iter()
-            .filter_map(|wt| {
-                let wt_canonical = canonical_or_given(Path::new(&wt.path));
-                let key = wt_canonical.to_string_lossy().into_owned();
-                let entry = slot_map.get(&key)?;
-                Some((entry.slot, wt_canonical, entry.ports.clone(), wt))
-            })
-            .collect();
-        paired.sort_by_key(|(slot, _, _, _)| *slot);
-
-        let mut reserved_ports: HashSet<u16> = HashSet::new();
-        let mut updated_ports_by_path: HashMap<String, BTreeMap<String, u16>> = HashMap::new();
-        let mut workspaces = Vec::with_capacity(paired.len());
-
-        for (slot, wt_canonical, persisted_ports, wt) in paired {
-            let wt_path_str = wt_canonical.to_string_lossy().into_owned();
-            let is_strict = strict_target_path == Some(wt_path_str.as_str());
-            let name = workspace_name_for_path(&wt_canonical, slot);
-            let cfg = if wt_canonical.is_dir() {
-                if is_strict {
-                    config::load_config(&wt_canonical, common_dir, &repo_root)?
+        // Hold the workspace lock across listing worktrees, allocating ports, and persisting
+        // `workspaces.json` so concurrent sessions cannot overwrite each other's allocations.
+        slots::with_locked_workspaces(
+            common_dir,
+            || {
+                if include_dirty_counts {
+                    worktree::list(&self.path, None, Some(&exclude_root))
                 } else {
-                    config::load_config(&wt_canonical, common_dir, &repo_root).unwrap_or_default()
+                    worktree::list_user_entries(&self.path, &exclude_root)
                 }
-            } else {
-                WorkspaceConfig::default()
-            };
-            // Never emit service ports or env vars from an untrusted repo config.
-            let allocated = if cfg.requires_trust {
-                Vec::new()
-            } else if is_strict {
-                allocate_ports(slot, &cfg, &persisted_ports, &mut reserved_ports)?
-            } else {
-                allocate_ports(slot, &cfg, &persisted_ports, &mut reserved_ports)
-                    .unwrap_or_default()
-            };
+            },
+            |worktrees, slot_map| {
+                let repo_root = repo_root_from_worktrees(&worktrees, &self.path);
 
-            if !cfg.requires_trust {
-                let next_map: BTreeMap<String, u16> = allocated
-                    .iter()
-                    .map(|p| (p.service_name.clone(), p.port))
-                    .collect();
-                updated_ports_by_path.insert(wt_path_str.clone(), next_map);
-            }
+                let mut paired: Vec<(u32, PathBuf, BTreeMap<String, u16>, crate::WorktreeInfo)> =
+                    worktrees
+                        .into_iter()
+                        .filter_map(|wt| {
+                            let wt_canonical = canonical_or_given(Path::new(&wt.path));
+                            let key = wt_canonical.to_string_lossy().into_owned();
+                            let entry = slot_map.get(&key)?;
+                            Some((entry.slot, wt_canonical, entry.ports.clone(), wt))
+                        })
+                        .collect();
+                paired.sort_by_key(|(slot, _, _, _)| *slot);
 
-            let env = build_workspace_env(slot, &name, &wt_canonical, &repo_root, &allocated);
+                // Pre-reserve ALL valid persisted ports across every workspace before allocating
+                // any new ports so an earlier workspace/service can never steal a later one's port.
+                let mut reserved_ports: HashSet<u16> = HashSet::new();
+                let mut valid_persisted_by_path: HashMap<String, BTreeMap<String, u16>> =
+                    HashMap::new();
+                for (_, wt_canonical, persisted_ports, _) in &paired {
+                    let key = wt_canonical.to_string_lossy().into_owned();
+                    let mut claimed = BTreeMap::new();
+                    for (svc, &port) in persisted_ports {
+                        if port > 0 && reserved_ports.insert(port) {
+                            claimed.insert(svc.clone(), port);
+                        }
+                    }
+                    valid_persisted_by_path.insert(key, claimed);
+                }
 
-            workspaces.push(WorkspaceInfo {
-                path: wt_path_str,
-                slot,
-                name,
-                branch: wt.branch,
-                head_oid_hex: wt.head_oid_hex,
-                is_main: wt.is_main,
-                is_detached: wt.is_detached,
-                is_locked: wt.is_locked,
-                lock_reason: wt.lock_reason,
-                is_prunable: wt.is_prunable,
-                dirty_count: wt.dirty_count,
-                ports: allocated,
-                env,
-            });
-        }
+                let mut updated_ports_by_path: HashMap<String, BTreeMap<String, u16>> =
+                    HashMap::new();
+                let mut workspaces = Vec::with_capacity(paired.len());
 
-        if !updated_ports_by_path.is_empty() {
-            let _ = slots::save_workspace_ports(common_dir, &updated_ports_by_path);
-        }
+                for (slot, wt_canonical, persisted_ports, wt) in paired {
+                    let wt_path_str = wt_canonical.to_string_lossy().into_owned();
+                    let is_strict = strict_target_path == Some(wt_path_str.as_str());
+                    let name = workspace_name_for_path(&wt_canonical, slot);
+                    let (cfg, config_failed) = if wt_canonical.is_dir() {
+                        match config::load_config(&wt_canonical, common_dir, &repo_root) {
+                            Ok(loaded) => (loaded, false),
+                            Err(err) if is_strict => return Err(err),
+                            Err(_) => (WorkspaceConfig::default(), true),
+                        }
+                    } else {
+                        (WorkspaceConfig::default(), true)
+                    };
 
-        Ok(workspaces)
+                    let own_persisted = valid_persisted_by_path
+                        .get(&wt_path_str)
+                        .cloned()
+                        .unwrap_or_default();
+
+                    // Never emit service ports or env vars from an untrusted repo config.
+                    let allocated = if cfg.requires_trust || config_failed {
+                        Vec::new()
+                    } else if is_strict {
+                        allocate_ports(slot, &cfg, &own_persisted, &mut reserved_ports)?
+                    } else {
+                        allocate_ports(slot, &cfg, &own_persisted, &mut reserved_ports)
+                            .unwrap_or_default()
+                    };
+
+                    // Preserve persisted allocations if config failed to load or is untrusted so
+                    // repairing a syntax error doesn't orphan a still-running service's port.
+                    if config_failed || cfg.requires_trust {
+                        updated_ports_by_path.insert(wt_path_str.clone(), persisted_ports);
+                    } else {
+                        let next_map: BTreeMap<String, u16> = allocated
+                            .iter()
+                            .map(|p| (p.service_name.clone(), p.port))
+                            .collect();
+                        updated_ports_by_path.insert(wt_path_str.clone(), next_map);
+                    }
+
+                    let env =
+                        build_workspace_env(slot, &name, &wt_canonical, &repo_root, &allocated);
+
+                    workspaces.push(WorkspaceInfo {
+                        path: wt_path_str,
+                        slot,
+                        name,
+                        branch: wt.branch,
+                        head_oid_hex: wt.head_oid_hex,
+                        is_main: wt.is_main,
+                        is_detached: wt.is_detached,
+                        is_locked: wt.is_locked,
+                        lock_reason: wt.lock_reason,
+                        is_prunable: wt.is_prunable,
+                        dirty_count: wt.dirty_count,
+                        ports: allocated,
+                        env,
+                    });
+                }
+
+                Ok((workspaces, updated_ports_by_path))
+            },
+        )
     }
 
     /// Loads and merges `.gitcraft/workspace.toml` and `<common-dir>/gitcraft/workspace.toml`

@@ -132,18 +132,22 @@ final class WorkspaceTerminalTests: XCTestCase {
         XCTAssertEqual(WorkspaceTerminalStore.trustedDefaultCommand(from: trusted), "opencode")
     }
 
-    func testTerminalScreenBufferHandlesCursorMovementEraseAltScreenAndDSR() {
+    func testTerminalScreenBufferHandlesCursorMovementEraseAltScreenCRLFAndDSR() {
         var screen = TerminalScreenBuffer(cols: 20, rows: 5)
-        // Normal output + cursor positioning + erase in line.
-        let replies = screen.feed("hello world\u{1B}[1;7H\u{1B}[Kswift\u{1B}[6n")
-        XCTAssertEqual(screen.render(), "hello swift")
-        XCTAssertEqual(replies.map { String(decoding: $0, as: UTF8.self) }, ["\u{1B}[1;12R"])
+        // Normal output + CRLF + cursor positioning + erase in line.
+        let replies = screen.feed("first\r\nhello world\u{1B}[2;7H\u{1B}[Kswift\u{1B}[6n")
+        XCTAssertEqual(screen.render(), "first\nhello swift")
+        XCTAssertEqual(replies.map { String(decoding: $0, as: UTF8.self) }, ["\u{1B}[2;12R"])
 
-        // Alternate screen isolates TUI rendering and restores primary screen on exit.
+        // Alternate screen isolates TUI rendering and survives enlargement before exiting.
         _ = screen.feed("\u{1B}[?1049h\u{1B}[2J\u{1B}[1;1HTUI Mode")
+        screen.resize(cols: 40, rows: 10)
         XCTAssertEqual(screen.render(), "TUI Mode")
         _ = screen.feed("\u{1B}[?1049l")
-        XCTAssertEqual(screen.render(), "hello swift")
+        XCTAssertEqual(screen.render(), "first\nhello swift")
+        // Writing beyond the original 20x5 bounds after exiting alt screen must not trap.
+        _ = screen.feed("\u{1B}[8;30Hok")
+        XCTAssertTrue(screen.render().contains("ok"))
     }
 
     func testPTYEnvironmentScrubsGitHubTokensAndInjectsWorkspaceVars() {

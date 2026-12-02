@@ -213,6 +213,21 @@ final class ReviewTabModel: ObservableObject {
         // seen without it.
         if listed != summaries { summaries = listed }
         if let left, left != leftovers { leftovers = left }
+        // Refresh authoritative `.ready` phases for active reviews independently of whether the
+        // review pane is currently open, so Ready badges survive relaunch and clear if a branch moves.
+        let candidateIDs = listed
+            .filter { $0.state == .active && $0.problem == nil && $0.openComments == 0 }
+            .map(\.id)
+        let refreshedReady = await Task.detached { () -> Set<String> in
+            var ready: Set<String> = []
+            for id in candidateIDs {
+                if let detail = try? session.readReview(reviewId: id), detail.phase == .ready {
+                    ready.insert(id)
+                }
+            }
+            return ready
+        }.value
+        if refreshedReady != readyReviewIDs { readyReviewIDs = refreshedReady }
         guard !listed.isEmpty else {
             endSince(restoring: false)
             generation += 1

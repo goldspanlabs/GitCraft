@@ -97,6 +97,7 @@ private struct WorkspaceTerminalDeckView: View {
                         targetTab?.handleTerminalOSCEvent(event, for: deck.worktreePath)
                     }
                 )
+                WorkspaceServiceRunner.shared.ensurePortPolling(for: deck.worktreePath, in: targetTab)
             } label: {
                 Image(systemName: "plus")
                     .font(.system(size: 11, weight: .semibold))
@@ -121,6 +122,7 @@ private struct WorkspaceTerminalDeckView: View {
                             targetTab?.handleTerminalOSCEvent(event, for: deck.worktreePath)
                         }
                     )
+                    WorkspaceServiceRunner.shared.ensurePortPolling(for: deck.worktreePath, in: targetTab)
                 } label: {
                     Image(systemName: selected.split == nil ? "rectangle.split.2x1" : "rectangle")
                         .font(.system(size: 11))

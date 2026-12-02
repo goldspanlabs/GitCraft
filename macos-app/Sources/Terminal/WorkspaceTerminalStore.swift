@@ -94,6 +94,15 @@ final class WorkspaceTerminalDeck: ObservableObject {
         }
     }
 
+    /// Rebinds every session's OSC callback in this deck to `onOSCEvent` (for reopened repos).
+    func rebindOSCHandler(_ onOSCEvent: @escaping (TerminalOSCEvent) -> Void) {
+        for tab in tabs {
+            for session in tab.activeSessions {
+                session.onOSCEvent = onOSCEvent
+            }
+        }
+    }
+
     func terminateAll(synchronous: Bool = false) {
         for tab in tabs {
             tab.terminateAll(synchronous: synchronous)
@@ -112,21 +121,26 @@ final class WorkspaceTerminalStore: ObservableObject {
     @Published private(set) var decksByPath: [String: WorkspaceTerminalDeck] = [:]
 
     /// Returns the existing deck for `worktreePath`, or lazily creates one with an initial
-    /// terminal sub-tab (running trusted `default_command` if configured).
+    /// terminal sub-tab (running trusted `default_command` if configured). Always rebinds OSC
+    /// callbacks and port polling to `tab` so reopening a repository window never leaves stale
+    /// callbacks pointing at a closed `RepoTab`.
     func ensureDeck(for worktreePath: String, in tab: RepoTab) -> WorkspaceTerminalDeck {
         let key = RepoTab.canonicalPath(for: worktreePath)
+        let oscHandler: (TerminalOSCEvent) -> Void = { [weak tab] event in
+            tab?.handleTerminalOSCEvent(event, for: key)
+        }
         if let existing = decksByPath[key] {
+            existing.rebindOSCHandler(oscHandler)
             if existing.tabs.isEmpty {
                 let env = workspaceEnv(for: key, in: tab)
                 let initialCmd = trustedDefaultCommand(for: key, in: tab)
                 existing.addTab(
                     workspaceEnv: env,
                     initialCommand: initialCmd,
-                    onOSCEvent: { [weak tab] event in
-                        tab?.handleTerminalOSCEvent(event, for: key)
-                    }
+                    onOSCEvent: oscHandler
                 )
             }
+            WorkspaceServiceRunner.shared.ensurePortPolling(for: key, in: tab)
             return existing
         }
         let deck = WorkspaceTerminalDeck(worktreePath: key)
@@ -141,9 +155,7 @@ final class WorkspaceTerminalStore: ObservableObject {
         deck.addTab(
             workspaceEnv: env,
             initialCommand: initialCmd,
-            onOSCEvent: { [weak tab] event in
-                tab?.handleTerminalOSCEvent(event, for: key)
-            }
+            onOSCEvent: oscHandler
         )
         decksByPath[key] = deck
         WorkspaceServiceRunner.shared.ensurePortPolling(for: key, in: tab)
@@ -173,8 +185,9 @@ final class WorkspaceTerminalStore: ObservableObject {
         WorkspaceServiceRunner.shared.ensurePortPolling(for: key, in: tab)
     }
 
-    /// Sends bracketed-paste text to the workspace's focused terminal pane (lazily creating it
-    /// if needed). Does not press Enter by default so the user can review before submitting.
+    /// Sends bracketed-paste text to the workspace's focused terminal pane (lazily creating a
+    /// live session if none exists or if the focused session has already exited). Does not press
+    /// Enter by default so the user can review before submitting.
     @discardableResult
     func sendToTerminal(
         _ text: String,
@@ -182,10 +195,25 @@ final class WorkspaceTerminalStore: ObservableObject {
         in tab: RepoTab,
         pressEnter: Bool = false
     ) -> Bool {
-        let deck = ensureDeck(for: worktreePath, in: tab)
-        guard let session = deck.selectedTab?.focusedSession else { return false }
-        session.sendBracketedPaste(text, pressEnter: pressEnter)
-        tab.clearTerminalAttention(for: worktreePath)
+        let key = RepoTab.canonicalPath(for: worktreePath)
+        let deck = ensureDeck(for: key, in: tab)
+        let targetSession: PTYSession
+        if let focused = deck.selectedTab?.focusedSession, focused.isRunning {
+            targetSession = focused
+        } else {
+            let env = workspaceEnv(for: key, in: tab)
+            let created = deck.addTab(
+                workspaceEnv: env,
+                onOSCEvent: { [weak tab] event in
+                    tab?.handleTerminalOSCEvent(event, for: key)
+                }
+            )
+            WorkspaceServiceRunner.shared.ensurePortPolling(for: key, in: tab)
+            targetSession = created.primary
+        }
+        guard targetSession.isRunning else { return false }
+        targetSession.sendBracketedPaste(text, pressEnter: pressEnter)
+        tab.clearTerminalAttention(for: key)
         return true
     }
 
@@ -211,11 +239,13 @@ final class WorkspaceTerminalStore: ObservableObject {
         return config.defaultCommand
     }
 
+    /// Always fetches the fresh workspace environment from `rust-core` (so newly trusted configs
+    /// or updated ports take effect immediately), falling back to the sidebar snapshot on error.
     func workspaceEnv(for canonicalPath: String, in tab: RepoTab) -> [EnvVar] {
-        if let ws = tab.workspaces.first(where: { $0.path == canonicalPath }), !ws.env.isEmpty {
-            return ws.env
+        if let fresh = try? tab.session.workspaceEnv(worktreePath: canonicalPath) {
+            return fresh
         }
-        return (try? tab.session.workspaceEnv(worktreePath: canonicalPath)) ?? []
+        return tab.workspaces.first(where: { $0.path == canonicalPath })?.env ?? []
     }
 
     private func trustedDefaultCommand(for canonicalPath: String, in tab: RepoTab) -> String? {
