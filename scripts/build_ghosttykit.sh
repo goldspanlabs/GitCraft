@@ -5,7 +5,7 @@ set -euo pipefail
 # Pins both the upstream Ghostty release tag and the exact Zig compiler + SHA-256.
 #
 # Usage:
-#   scripts/build_ghosttykit.sh [--universal] [--archive <output.zip>]
+#   scripts/build_ghosttykit.sh [--universal | --native] [--archive <output.tar.gz>]
 #
 # Output:
 #   macos-app/Frameworks/GhosttyKit.xcframework
@@ -25,8 +25,12 @@ while [[ $# -gt 0 ]]; do
       XCFRAMEWORK_TARGET="universal"
       shift
       ;;
+    --native)
+      XCFRAMEWORK_TARGET="native"
+      shift
+      ;;
     --archive)
-      ARCHIVE_PATH="${2:?--archive requires an output .zip path}"
+      ARCHIVE_PATH="${2:?--archive requires an output .tar.gz path}"
       shift 2
       ;;
     -h|--help)
@@ -100,7 +104,11 @@ fi
 echo "==> Building GhosttyKit.xcframework (${GHOSTTY_VERSION}, target=${XCFRAMEWORK_TARGET})..."
 (
   cd "${GHOSTTY_SRC}"
+  # -Dsentry=false avoids linking a second crash handler inside GitCraft.
+  # -Di18n=false avoids requiring gettext/msgfmt when Ghostty app resources aren't bundled.
   "${ZIG_BIN}" build \
+    -Dsentry=false \
+    -Di18n=false \
     -Demit-xcframework=true \
     -Dxcframework-target="${XCFRAMEWORK_TARGET}" \
     -Demit-macos-app=false \
@@ -117,6 +125,15 @@ mkdir -p "$(dirname "${OUT_DIR}")"
 TMP_OUT="${OUT_DIR}.tmp.$$"
 rm -rf "${TMP_OUT}"
 cp -R "${BUILT_XCFRAMEWORK}" "${TMP_OUT}"
+
+# Refresh static archive ranlib index after copying (required on newer Xcode linkers).
+XCODE_RANLIB="$(xcrun --find ranlib)"
+while IFS= read -r -d '' archive; do
+  "${XCODE_RANLIB}" "${archive}"
+done < <(find "${TMP_OUT}" -name "*.a" -print0)
+
+printf '%s\n' "${GHOSTTY_VERSION}-${XCFRAMEWORK_TARGET}" > "${TMP_OUT}/.ghosttykit_stamp"
+
 rm -rf "${OUT_DIR}"
 mv "${TMP_OUT}" "${OUT_DIR}"
 
@@ -128,7 +145,7 @@ if [[ -n "${ARCHIVE_PATH}" ]]; then
   rm -f "${ARCHIVE_PATH}"
   (
     cd "$(dirname "${OUT_DIR}")"
-    ditto -c -k --sequesterRsrc --keepParent "GhosttyKit.xcframework" "${ARCHIVE_PATH}"
+    COPYFILE_DISABLE=1 tar -czf "${ARCHIVE_PATH}" "GhosttyKit.xcframework"
   )
   echo "==> Archive written to ${ARCHIVE_PATH}"
   shasum -a 256 "${ARCHIVE_PATH}"

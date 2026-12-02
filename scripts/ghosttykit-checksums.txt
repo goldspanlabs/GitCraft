@@ -1,0 +1,6 @@
+# Pinned SHA-256 checksums for prebuilt GhosttyKit.xcframework.tar.gz release assets.
+# Format: <ghostty_version> <sha256>
+#
+# To publish a new prebuilt asset:
+#   1. Run the "Build GhosttyKit" GitHub Actions workflow (workflow_dispatch).
+#   2. Copy the printed "<version> <sha256>" line here.

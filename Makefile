@@ -13,7 +13,7 @@ SWIFT_FLAGS := -Xswiftc "-I$(CURDIR)/$(APP_DIR)/Sources/Generated" -Xcc "-fmodul
 all: bundle
 
 ghosttykit:
-	scripts/build_ghosttykit.sh
+	scripts/ensure_ghosttykit.sh
 
 rust:
 	cargo build $(CARGO_PROFILE_FLAG) --manifest-path $(RUST_DIR)/Cargo.toml
