@@ -132,7 +132,7 @@ class WorkspaceWindowController: NSWindowController {
 /// One repository: an AppKit window (sidebar + detail in an `NSSplitViewController`, an
 /// `NSToolbar`) that macOS groups with the other repository windows as native tabs.
 @MainActor
-final class RepoWindowController: WorkspaceWindowController, NSWindowDelegate, NSToolbarDelegate, NSSearchFieldDelegate {
+final class RepoWindowController: WorkspaceWindowController, NSWindowDelegate, NSToolbarDelegate, NSSearchFieldDelegate, NSPopoverDelegate {
     let tab: RepoTab
     /// Width of the repository / branch text: a fraction of the window width, clamped to this range,
     /// and narrower still (down to the minimum) when it would push the action buttons off centre.
@@ -172,13 +172,8 @@ final class RepoWindowController: WorkspaceWindowController, NSWindowDelegate, N
         label.lineBreakMode = .byTruncatingMiddle
         return label
     }()
-    private let subtitleLabel: NSTextField = {
-        let label = NSTextField(labelWithString: "")
-        label.font = .systemFont(ofSize: 11)
-        label.textColor = .secondaryLabelColor
-        label.lineBreakMode = .byTruncatingMiddle
-        return label
-    }()
+    private let subtitleButton = BranchSubtitleButton()
+    private var branchPopover: NSPopover?
     private var changes: AnyCancellable?
     private var firstResponderObservation: NSKeyValueObservation?
     private var searchField: NSSearchField?
@@ -228,6 +223,8 @@ final class RepoWindowController: WorkspaceWindowController, NSWindowDelegate, N
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.updateToolbarLayout() }
 
+        subtitleButton.onClick = { [weak self] in self?.toggleBranchSwitcher() }
+
         changes = tab.objectWillChange
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.refreshChrome() }
@@ -270,14 +267,46 @@ final class RepoWindowController: WorkspaceWindowController, NSWindowDelegate, N
         updateSearchCollapse()
     }
 
+    /// Opens or closes the branch switcher popover anchored to the top-bar subtitle.
+    func toggleBranchSwitcher() {
+        if let popover = branchPopover, popover.isShown {
+            popover.performClose(nil)
+            return
+        }
+        guard subtitleButton.window != nil else { return }
+
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.animates = true
+        popover.delegate = self
+
+        let tab = self.tab
+        let hosting = NSHostingController(rootView: AppearanceScoped { [weak popover] in
+            BranchPopoverView(tab: tab) {
+                popover?.performClose(nil)
+            }
+        })
+        popover.contentViewController = hosting
+        branchPopover = popover
+        subtitleButton.isActive = true
+        popover.show(relativeTo: subtitleButton.bounds, of: subtitleButton, preferredEdge: .maxY)
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        guard (notification.object as? NSPopover) === branchPopover else { return }
+        branchPopover = nil
+        subtitleButton.isActive = false
+    }
+
     private func refreshChrome() {
         window?.title = tab.checkoutName
         window?.subtitle = tab.currentBranch
         titleLabel.stringValue = tab.checkoutName
-        subtitleLabel.stringValue = tab.currentBranch
+        let branchDisplay = tab.currentBranch.isEmpty ? tab.currentBranchLabel : tab.currentBranch
+        subtitleButton.branchName = branchDisplay
         // Middle truncation hides part of the name, so the tooltip carries the full text.
         titleLabel.toolTip = tab.checkoutName
-        subtitleLabel.toolTip = tab.currentBranch
+        subtitleButton.toolTip = "\(branchDisplay) — Click to switch branches (⇧⌘B)"
         if tab.isBusy {
             spinner.startAnimation(nil)
             let label = tab.busyLabel ?? "Working…"
@@ -298,6 +327,7 @@ final class RepoWindowController: WorkspaceWindowController, NSWindowDelegate, N
     }
 
     func windowWillClose(_: Notification) {
+        branchPopover?.performClose(nil)
         workspace.windowClosed(self)
     }
 
@@ -401,7 +431,7 @@ final class RepoWindowController: WorkspaceWindowController, NSWindowDelegate, N
         switch identifier {
         case .repoTitle:
             // The window title is drawn here (the system one is hidden).
-            let text = NSStackView(views: [titleLabel, subtitleLabel])
+            let text = NSStackView(views: [titleLabel, subtitleButton])
             text.orientation = .vertical
             text.alignment = .leading
             text.spacing = 0
@@ -410,14 +440,15 @@ final class RepoWindowController: WorkspaceWindowController, NSWindowDelegate, N
             row.orientation = .horizontal
             row.alignment = .centerY
             row.edgeInsets = NSEdgeInsets(top: 0, left: 6, bottom: 0, right: 10)
-            // Fixed width (not a maximum) so the title block doesn't change with the name length.
-            // Low compression resistance lets long names truncate in the middle, like the sidebar.
-            titleWidthConstraints = [titleLabel, subtitleLabel].map { label in
-                label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-                let constraint = label.widthAnchor.constraint(equalToConstant: Self.titleTextWidthRange.lowerBound)
-                constraint.isActive = true
-                return constraint
-            }
+            // Fixed width on the title keeps the toolbar block from shifting with name length;
+            // max-width on the subtitle keeps the chevron snug next to short branch names while
+            // middle-truncating long ones.
+            titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            let titleConstraint = titleLabel.widthAnchor.constraint(equalToConstant: Self.titleTextWidthRange.lowerBound)
+            let subtitleConstraint = subtitleButton.widthAnchor.constraint(lessThanOrEqualToConstant: Self.titleTextWidthRange.lowerBound)
+            titleConstraint.isActive = true
+            subtitleConstraint.isActive = true
+            titleWidthConstraints = [titleConstraint, subtitleConstraint]
             titleRow = row
             updateTitleWidth()
 
@@ -527,6 +558,138 @@ private struct WelcomeWindowContent: View {
             }
             WelcomeView(workspace: workspace, onOpened: onOpened)
         }
+    }
+}
+
+/// Clickable top-bar subtitle showing the active branch and a trailing chevron.
+/// Highlights subtly on hover and while its branch switcher popover is open.
+final class BranchSubtitleButton: NSView {
+    var onClick: (() -> Void)?
+
+    var branchName: String = "" {
+        didSet {
+            guard branchName != oldValue else { return }
+            label.stringValue = branchName
+            invalidateIntrinsicContentSize()
+        }
+    }
+
+    var isActive = false {
+        didSet {
+            guard isActive != oldValue else { return }
+            updateAppearance()
+        }
+    }
+
+    private var isHovered = false {
+        didSet {
+            guard isHovered != oldValue else { return }
+            updateAppearance()
+        }
+    }
+
+    private let label: NSTextField = {
+        let field = NSTextField(labelWithString: "")
+        field.font = .systemFont(ofSize: 11)
+        field.textColor = .secondaryLabelColor
+        field.lineBreakMode = .byTruncatingMiddle
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        return field
+    }()
+
+    private let chevron: NSImageView = {
+        let view = NSImageView()
+        view.image = PhosphorIcon.nsImage(for: .chevronDown)
+            ?? NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)
+        view.imageScaling = .scaleProportionallyDown
+        view.contentTintColor = .secondaryLabelColor
+        view.translatesAutoresizingMaskIntoConstraints = false
+        view.setContentCompressionResistancePriority(.required, for: .horizontal)
+        view.setContentHuggingPriority(.required, for: .horizontal)
+        NSLayoutConstraint.activate([
+            view.widthAnchor.constraint(equalToConstant: 8),
+            view.heightAnchor.constraint(equalToConstant: 8),
+        ])
+        return view
+    }()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 4
+
+        let stack = NSStackView(views: [label, chevron])
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 3
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 1),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -1),
+        ])
+
+        setAccessibilityElement(true)
+        setAccessibilityRole(.popUpButton)
+        setAccessibilityIdentifier("toolbar-branch-switcher")
+        setAccessibilityLabel("Switch Branch")
+    }
+
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) { fatalError("not used") }
+
+    override func accessibilityValue() -> Any? {
+        branchName
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        onClick?()
+        return true
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas {
+            removeTrackingArea(area)
+        }
+        addTrackingArea(NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        ))
+    }
+
+    override func mouseEntered(with _: NSEvent) {
+        isHovered = true
+    }
+
+    override func mouseExited(with _: NSEvent) {
+        isHovered = false
+    }
+
+    override func mouseDown(with _: NSEvent) {
+        onClick?()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAppearance()
+    }
+
+    private func updateAppearance() {
+        let fillAlpha: CGFloat = isActive ? 0.11 : (isHovered ? 0.06 : 0)
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = fillAlpha > 0
+                ? NSColor.labelColor.withAlphaComponent(fillAlpha).cgColor
+                : nil
+        }
+        let tint: NSColor = (isActive || isHovered) ? .labelColor : .secondaryLabelColor
+        label.textColor = tint
+        chevron.contentTintColor = tint
     }
 }
 
