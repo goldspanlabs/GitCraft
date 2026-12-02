@@ -56,7 +56,21 @@ final class PTYSession: ObservableObject, Identifiable {
     var onOutput: ((Data) -> Void)?
 
     private var managedFD: ManagedPTYDescriptor?
-    private(set) var childPID: pid_t = -1
+    private var rawChildPID: pid_t = -1
+    /// Active shell/foreground PID for port detection and process teardown.
+    var childPID: pid_t {
+        #if canImport(GhosttyKit)
+        if let surfaceView = ghosttySurfaceView {
+            return surfaceView.shellPID
+        }
+        #endif
+        return rawChildPID
+    }
+    #if canImport(GhosttyKit)
+    /// Persistent Ghostty Metal surface view when `libghostty` is bundled and enabled.
+    private(set) var ghosttySurfaceView: GhosttyMetalSurfaceView?
+    #endif
+    private let preferGhostty: Bool
     private var readSource: DispatchSourceRead?
     private let writeQueue = DispatchQueue(label: "com.gitcraft.pty.write", qos: .userInteractive)
     private var oscParser = TerminalOSCParser()
@@ -78,10 +92,11 @@ final class PTYSession: ObservableObject, Identifiable {
         "GITHUB_OAUTH_TOKEN",
     ]
 
-    init(worktreePath: String, title: String = "Terminal") {
+    init(worktreePath: String, title: String = "Terminal", preferGhostty: Bool = false) {
         self.worktreePath = worktreePath
         self.title = title
         self.currentWorkingDirectory = worktreePath
+        self.preferGhostty = preferGhostty
     }
 
     /// Builds a sanitized child environment combining the current process environment (minus
@@ -109,6 +124,22 @@ final class PTYSession: ObservableObject, Identifiable {
     /// child executes only async-signal-safe syscalls (`chdir`, `execve`, `_exit`).
     func start(workspaceEnv: [EnvVar], initialCommand: String? = nil, cols: UInt16 = 100, rows: UInt16 = 28) {
         guard !isRunning else { return }
+
+        #if canImport(GhosttyKit)
+        if preferGhostty, GhosttyAppRuntime.shared.isAvailable {
+            let surfaceView = GhosttyMetalSurfaceView(
+                session: self,
+                worktreePath: worktreePath,
+                workspaceEnv: workspaceEnv,
+                initialCommand: initialCommand
+            )
+            if surfaceView.surface != nil {
+                ghosttySurfaceView = surfaceView
+                isRunning = true
+                return
+            }
+        }
+        #endif
 
         screenBuffer.resize(cols: Int(cols), rows: Int(rows))
 
@@ -166,7 +197,7 @@ final class PTYSession: ObservableObject, Identifiable {
 
         let descriptor = ManagedPTYDescriptor(fd: master)
         managedFD = descriptor
-        childPID = pid
+        rawChildPID = pid
         isRunning = true
 
         let source = DispatchSource.makeReadSource(fileDescriptor: master, queue: .global(qos: .userInteractive))
@@ -270,6 +301,11 @@ final class PTYSession: ObservableObject, Identifiable {
     @discardableResult
     func sendBracketedPaste(_ text: String, pressEnter: Bool = false) -> Bool {
         guard isRunning else { return false }
+        #if canImport(GhosttyKit)
+        if let surfaceView = ghosttySurfaceView {
+            return surfaceView.pasteText(text, pressEnter: pressEnter)
+        }
+        #endif
         let isMultiline = text.contains("\n") || text.contains("\r")
 
         if isBracketedPasteEnabled {
@@ -338,8 +374,16 @@ final class PTYSession: ObservableObject, Identifiable {
     /// Terminates the shell AND every foreground/background job process group spawned inside this
     /// terminal before closing the master FD, waiting for group disappearance + `SIGKILL` escalation.
     func terminate(synchronous: Bool = false) {
-        let pid = childPID
-        childPID = -1
+        #if canImport(GhosttyKit)
+        if let surfaceView = ghosttySurfaceView {
+            ghosttySurfaceView = nil
+            isRunning = false
+            surfaceView.terminate(synchronous: synchronous)
+            return
+        }
+        #endif
+        let pid = rawChildPID
+        rawChildPID = -1
         isRunning = false
         pendingBracketedPastes.removeAll()
         pendingSingleLinePastes.removeAll()
@@ -365,8 +409,21 @@ final class PTYSession: ObservableObject, Identifiable {
         }
     }
 
+    /// Delivers an OSC event decoded by an external renderer (e.g. `libghostty`).
+    func receiveExternalOSCEvent(_ event: TerminalOSCEvent) {
+        if case let .workingDirectory(path) = event {
+            currentWorkingDirectory = path
+        }
+        onOSCEvent?(event)
+    }
+
+    /// Marks the session as exited when an external renderer (`libghostty`) reports child exit.
+    func markExternalExited() {
+        isRunning = false
+    }
+
     deinit {
-        let pid = childPID
+        let pid = rawChildPID
         managedFD?.closeOnce()
         if pid > 0 {
             let jobPGIDs = Self.collectJobProcessGroups(forShellPID: pid)
@@ -376,7 +433,7 @@ final class PTYSession: ObservableObject, Identifiable {
         }
     }
 
-    nonisolated private static func collectJobProcessGroups(forShellPID pid: pid_t) -> [pid_t] {
+    nonisolated static func collectJobProcessGroups(forShellPID pid: pid_t) -> [pid_t] {
         guard pid > 0 else { return [] }
         var pgids: Set<pid_t> = [pid]
         let ownPGID = getpgrp()
@@ -414,7 +471,7 @@ final class PTYSession: ObservableObject, Identifiable {
         return Array(pgids)
     }
 
-    nonisolated private static func terminateShellAndJobs(
+    nonisolated static func terminateShellAndJobs(
         shellPID: pid_t,
         jobPGIDs: [pid_t],
         timeoutMs: Int
@@ -489,8 +546,8 @@ final class PTYSession: ObservableObject, Identifiable {
         isRunning = false
         pendingBracketedPastes.removeAll()
         pendingSingleLinePastes.removeAll()
-        let pid = childPID
-        childPID = -1
+        let pid = rawChildPID
+        rawChildPID = -1
         // Snapshot any surviving job process groups in this PTY's session BEFORE closing the
         // master FD so background jobs started via `disown; exit` cannot outlive PTY closure.
         let jobPGIDs = pid > 0 ? Self.collectJobProcessGroups(forShellPID: pid) : []

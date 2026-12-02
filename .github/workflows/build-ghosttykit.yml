@@ -1,0 +1,61 @@
+name: Build GhosttyKit
+
+on:
+  workflow_dispatch:
+    inputs:
+      upload_release:
+        description: "Publish GhosttyKit.xcframework.tar.gz to GitHub Releases"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-ghosttykit:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read Ghostty version
+        id: version
+        run: |
+          ver="$(sed -n 's/^GHOSTTY_VERSION="\([^"]*\)"/\1/p' scripts/build_ghosttykit.sh | head -n 1)"
+          echo "ghostty_version=${ver}" >> "$GITHUB_OUTPUT"
+          echo "tag=ghosttykit-${ver}" >> "$GITHUB_OUTPUT"
+
+      - name: Ensure Metal Toolchain
+        run: |
+          if ! xcrun -sdk macosx metal -v >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+
+      - name: Build universal GhosttyKit.xcframework
+        run: |
+          scripts/build_ghosttykit.sh --universal --archive "${PWD}/build/GhosttyKit.xcframework.tar.gz"
+          sha="$(shasum -a 256 build/GhosttyKit.xcframework.tar.gz | awk '{print $1}')"
+          echo "sha256=${sha}" >> "$GITHUB_OUTPUT"
+          echo "Pin this line in scripts/ghosttykit-checksums.txt:"
+          echo "${{ steps.version.outputs.ghostty_version }} ${sha}"
+        id: build
+
+      - name: Publish GitHub Release asset
+        if: inputs.upload_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ steps.version.outputs.tag }}"
+          ver="${{ steps.version.outputs.ghostty_version }}"
+          sha="${{ steps.build.outputs.sha256 }}"
+          notes="Prebuilt universal (arm64 + x86_64) GhosttyKit.xcframework built from upstream Ghostty ${ver}.\n\nChecksum (\`scripts/ghosttykit-checksums.txt\`):\n\`\`\`\n${ver} ${sha}\n\`\`\`"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" build/GhosttyKit.xcframework.tar.gz --clobber
+            gh release edit "$tag" --latest=false
+          else
+            gh release create "$tag" build/GhosttyKit.xcframework.tar.gz \
+              --title "GhosttyKit ${ver}" \
+              --notes "$(printf '%b' "$notes")" \
+              --latest=false
+          fi

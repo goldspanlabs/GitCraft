@@ -12,9 +12,18 @@ let hasGhosttyKit = FileManager.default.fileExists(
 
 var appDependencies: [Target.Dependency] = []
 var extraTargets: [Target] = []
+var extraLinkerSettings: [LinkerSetting] = []
 if hasGhosttyKit {
     appDependencies.append("GhosttyKit")
     extraTargets.append(.binaryTarget(name: "GhosttyKit", path: ghosttyFrameworkPath))
+    extraLinkerSettings.append(contentsOf: [
+        .linkedFramework("Carbon"),
+        .linkedFramework("CoreText"),
+        .linkedFramework("IOSurface"),
+        .linkedFramework("Metal"),
+        .linkedFramework("QuartzCore"),
+        .linkedLibrary("c++"),
+    ])
 }
 
 let package = Package(
@@ -32,7 +41,7 @@ let package = Package(
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("WebKit"),
                 .linkedLibrary("gitcraft_core", .when(platforms: [.macOS])),
-            ]
+            ] + extraLinkerSettings
         ),
         .testTarget(
             name: "GitCraftTests",

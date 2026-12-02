@@ -577,57 +577,99 @@ extension RepoTab {
                 + "of this repository is available to switch to."
             return
         }
-        // Prepare service stop + [teardown] cleanup on main actor, then execute it OFF the main
-        // actor inside `performMutation` BEFORE `session.removeWorktree` deletes the directory.
-        let stopCleanup = WorkspaceServiceRunner.shared.prepareStopCleanup(
-            for: canonical,
-            in: self,
-            runTeardown: true,
-            synchronous: false
-        )
-        let prepared = SendableBox<RepoSession?>(nil)
-        performMutation({ session in
-            stopCleanup?()
-            if wasActive, let fallback {
-                // Opening runs `git worktree list`, so it stays off the main actor. The fallback
-                // must still be a checkout of this repository: its own worktree list has to
-                // include the checkout being removed.
-                let next = try RepoSession(path: fallback)
-                let sameRepository = FileManager.default.fileExists(atPath: fallback)
-                    && (try? next.listWorktreeEntries())?
-                        .contains(where: { $0.path == canonical }) == true
-                guard sameRepository else {
-                    throw GitCraftError.Message(
-                        msg: "Can't remove the checkout this tab shows, because \(fallback) is no longer "
-                            + "a checkout of this repository to switch to."
-                    )
+        let session = self.session
+        isBusy = true
+        busyLabel = nil
+        errorMessage = nil
+        Task {
+            defer { isBusy = false }
+            do {
+                let nextSession = try await Task.detached { () throws -> RepoSession? in
+                    var prepared: RepoSession?
+                    if wasActive, let fallback {
+                        // Opening runs `git worktree list`, so it stays off the main actor. The
+                        // fallback must still be a checkout of this repository: its own worktree
+                        // list has to include the checkout being removed.
+                        let next = try RepoSession(path: fallback)
+                        let sameRepository = FileManager.default.fileExists(atPath: fallback)
+                            && (try? next.listWorktreeEntries())?
+                                .contains(where: { $0.path == canonical }) == true
+                        guard sameRepository else {
+                            throw GitCraftError.Message(
+                                msg: "Can't remove the checkout this tab shows, because \(fallback) is no longer "
+                                    + "a checkout of this repository to switch to."
+                            )
+                        }
+                        prepared = next
+                    }
+                    // Verify the worktree is removable (and clean when `!force`) BEFORE stopping
+                    // services or running `[teardown]`, so a refused or cancelled safe remove
+                    // leaves running services and workspace state intact.
+                    let entries = try session.listWorktreeEntries()
+                    guard let target = entries.first(where: {
+                        $0.path == canonical || Self.canonicalPath(for: $0.path) == canonical
+                    }) else {
+                        throw GitCraftError.Message(msg: "\(canonical) is not a worktree of this repository")
+                    }
+                    if target.isMain {
+                        throw GitCraftError.Message(msg: "cannot remove the primary checkout")
+                    }
+                    if target.isLocked {
+                        throw GitCraftError.Message(msg: "worktree is locked; unlock it before removing")
+                    }
+                    if !force, FileManager.default.fileExists(atPath: canonical) {
+                        let targetSession = wasActive ? session : try RepoSession(path: canonical)
+                        let targetStatus = try targetSession.status()
+                        if !targetStatus.isClean {
+                            throw GitCraftError.Message(
+                                msg: "'\(canonical)' contains modified or untracked files, use --force to delete it"
+                            )
+                        }
+                    }
+                    return prepared
+                }.value
+
+                // Prepare service stop + [teardown] cleanup on main actor, then execute it OFF the
+                // main actor BEFORE `session.removeWorktree` deletes the directory.
+                let stopCleanup = WorkspaceServiceRunner.shared.prepareStopCleanup(
+                    for: canonical,
+                    in: self,
+                    runTeardown: true,
+                    synchronous: false
+                )
+                try await Task.detached {
+                    stopCleanup?()
+                    try session.removeWorktree(path: canonical, force: force)
+                }.value
+
+                isBusy = false
+                if self.repoPath == canonical, let fallback {
+                    self.repoPath = fallback
                 }
-                prepared.value = next
+                if let fallback, let next = nextSession {
+                    self.switchCheckout(to: fallback, using: next)
+                }
+                WorkspaceTerminalStore.shared.closeDeck(for: canonical)
+                if self.session === session {
+                    refresh()
+                }
+            } catch {
+                // A safe remove refused because the worktree has modified, staged, or untracked
+                // files: ask for explicit confirmation before force-removing.
+                if !force,
+                   error.displayMessage.contains("modified or untracked files")
+                   || error.displayMessage.contains("--force")
+                {
+                    pendingConfirmation = .forceRemoveWorktree(
+                        path: canonical,
+                        label: label,
+                        isActive: wasActive
+                    )
+                    return
+                }
+                showError(error)
             }
-            try session.removeWorktree(path: canonical, force: force)
-        }, onSuccess: { [weak self] in
-            guard let self else { return }
-            if self.repoPath == canonical, let fallback {
-                self.repoPath = fallback
-            }
-            if let fallback, let next = prepared.value {
-                self.switchCheckout(to: fallback, using: next)
-            }
-            WorkspaceTerminalStore.shared.closeDeck(for: canonical)
-        }, onFailure: { [weak self] error in
-            // A safe remove refused because the worktree has modified, staged, or untracked
-            // files: ask for explicit confirmation before force-removing.
-            guard !force,
-                  error.displayMessage.contains("modified or untracked files")
-                  || error.displayMessage.contains("--force")
-            else { return false }
-            self?.pendingConfirmation = .forceRemoveWorktree(
-                path: canonical,
-                label: label,
-                isActive: wasActive
-            )
-            return true
-        })
+        }
     }
 
     func lockWorktree(_ path: String) {
