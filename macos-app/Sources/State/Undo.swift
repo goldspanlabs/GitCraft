@@ -274,8 +274,8 @@ extension RepoTab {
 
     private func pushUndo(_ entry: UndoEntry, message: String) {
         undoStack.append(entry)
-        if undoStack.count > Self.maxUndoSteps {
-            let dropped = undoStack.prefix(undoStack.count - Self.maxUndoSteps).map(\.id)
+        if undoStack.count > maxUndoSteps {
+            let dropped = undoStack.prefix(undoStack.count - maxUndoSteps).map(\.id)
             undoStack.removeFirst(dropped.count)
             dropped.forEach(dismissToasts(forUndo:))
         }
@@ -287,8 +287,8 @@ extension RepoTab {
 
     private func pushRedo(_ entry: UndoEntry) {
         redoStack.append(entry)
-        if redoStack.count > Self.maxUndoSteps {
-            redoStack.removeFirst(redoStack.count - Self.maxUndoSteps)
+        if redoStack.count > maxUndoSteps {
+            redoStack.removeFirst(redoStack.count - maxUndoSteps)
         }
     }
 

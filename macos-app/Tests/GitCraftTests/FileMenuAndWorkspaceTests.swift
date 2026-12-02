@@ -52,8 +52,11 @@ final class FileMenuAndWorkspaceTests: XCTestCase {
     }
 
     @MainActor
-    func testClearRecentRepositoriesEmptiesList() {
-        let workspace = WorkspaceState()
+    func testClearRecentRepositoriesEmptiesList() throws {
+        let suite = "gitcraft-workspace-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let workspace = WorkspaceState(defaults: defaults)
         workspace.recentPaths = ["/tmp/repo-a", "/tmp/repo-b"]
         workspace.clearRecentRepositories()
         XCTAssertTrue(workspace.recentPaths.isEmpty)
@@ -61,15 +64,15 @@ final class FileMenuAndWorkspaceTests: XCTestCase {
 
     @MainActor
     func testSwitchingToAnotherRepositoryTabRestoresAMaximizedBottomPanel() throws {
-        let defaults = UserDefaults.standard
+        let suite = "gitcraft-workspace-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
         let key = BottomPanelDefaults.maximizedKey
-        let saved = defaults.object(forKey: key)
-        defer { defaults.set(saved, forKey: key) }
         let root = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: root) }
         let first = try RepoTab(url: makeRepo(at: root.appendingPathComponent("repo-a", isDirectory: true)))
         let second = try RepoTab(url: makeRepo(at: root.appendingPathComponent("repo-b", isDirectory: true)))
-        let workspace = WorkspaceState()
+        let workspace = WorkspaceState(defaults: defaults)
 
         workspace.activate(first)
         defaults.set(true, forKey: key)
@@ -91,13 +94,16 @@ final class FileMenuAndWorkspaceTests: XCTestCase {
     @MainActor
     func testClosedTabHistoryRecordsSkipsMissingAndRestores() throws {
         _ = NSApplication.shared
+        let suite = "gitcraft-workspace-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
         let root = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: root) }
 
         let repoA = try makeRepo(at: root.appendingPathComponent("repo-a", isDirectory: true))
         let repoB = try makeRepo(at: root.appendingPathComponent("repo-b", isDirectory: true))
 
-        let workspace = WorkspaceState()
+        let workspace = WorkspaceState(defaults: defaults)
         XCTAssertTrue(workspace.closedTabPaths.isEmpty)
 
         XCTAssertTrue(workspace.openRepository(at: repoA))

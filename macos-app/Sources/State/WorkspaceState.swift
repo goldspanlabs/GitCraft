@@ -35,6 +35,7 @@ final class WorkspaceState: ObservableObject {
     private weak var lastActiveRepoTab: RepoTab?
     private var isRestoringTabs = false
 
+    private let defaults: UserDefaults
     private let gitAvailabilityProvider: @Sendable () -> GitAvailability
     private var hasDeferredTabRestore = false
 
@@ -50,12 +51,16 @@ final class WorkspaceState: ObservableObject {
         }
     }
 
-    init(gitAvailabilityProvider: @escaping @Sendable () -> GitAvailability = {
-        WorkspaceState.uiTestGitAvailabilityOverride ?? checkGitAvailability()
-    }) {
+    init(
+        defaults: UserDefaults = .standard,
+        gitAvailabilityProvider: @escaping @Sendable () -> GitAvailability = {
+            WorkspaceState.uiTestGitAvailabilityOverride ?? checkGitAvailability()
+        }
+    ) {
+        self.defaults = defaults
         self.gitAvailabilityProvider = gitAvailabilityProvider
-        recentPaths = UserDefaults.standard.stringArray(forKey: Self.recentKey) ?? []
-        if let legacy = UserDefaults.standard.string(forKey: Self.legacyRecentKey),
+        recentPaths = defaults.stringArray(forKey: Self.recentKey) ?? []
+        if let legacy = defaults.string(forKey: Self.legacyRecentKey),
            !recentPaths.contains(legacy)
         {
             recentPaths.insert(legacy, at: 0)
@@ -91,7 +96,7 @@ final class WorkspaceState: ObservableObject {
         if let tab, tab !== lastActiveRepoTab {
             // Not for the first tab, or while reopening tabs: a relaunch keeps the panel as it was.
             if lastActiveRepoTab != nil, !isRestoringTabs {
-                UserDefaults.standard.set(false, forKey: BottomPanelDefaults.maximizedKey)
+                defaults.set(false, forKey: BottomPanelDefaults.maximizedKey)
             }
             lastActiveRepoTab = tab
         }
@@ -143,7 +148,7 @@ final class WorkspaceState: ObservableObject {
     /// Reopens the repositories that were open when the app last quit.
     /// Returns true if it opened any.
     func restoreTabs() -> Bool {
-        let saved = UserDefaults.standard.stringArray(forKey: Self.openTabsKey) ?? []
+        let saved = defaults.stringArray(forKey: Self.openTabsKey) ?? []
         var opened = false
         isRestoringTabs = true
         defer { isRestoringTabs = false }
@@ -314,8 +319,8 @@ final class WorkspaceState: ObservableObject {
     func clearRecentRepositories() {
         recentPaths = []
         guard !Self.isUITestRun else { return }
-        UserDefaults.standard.removeObject(forKey: Self.recentKey)
-        UserDefaults.standard.removeObject(forKey: Self.legacyRecentKey)
+        defaults.removeObject(forKey: Self.recentKey)
+        defaults.removeObject(forKey: Self.legacyRecentKey)
     }
 
     func focusCommitFilter() {
@@ -387,12 +392,12 @@ final class WorkspaceState: ObservableObject {
             updated = Array(updated.prefix(8))
         }
         recentPaths = updated
-        UserDefaults.standard.set(updated, forKey: Self.recentKey)
+        defaults.set(updated, forKey: Self.recentKey)
     }
 
     /// Saves the checkout each open tab shows, so relaunch returns to the same worktree.
     func saveOpenTabs() {
         guard !Self.isUITestRun else { return }
-        UserDefaults.standard.set(repoControllers.map { $0.tab.activeCheckoutPath }, forKey: Self.openTabsKey)
+        defaults.set(repoControllers.map { $0.tab.activeCheckoutPath }, forKey: Self.openTabsKey)
     }
 }

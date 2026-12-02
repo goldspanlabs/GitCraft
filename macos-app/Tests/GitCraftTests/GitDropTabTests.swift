@@ -25,7 +25,7 @@ final class GitDropTabTests: XCTestCase {
         let end = Date().addingTimeInterval(15)
         while Date() < end {
             if condition() { return }
-            try await Task.sleep(nanoseconds: 50_000_000)
+            try await Task.sleep(nanoseconds: 10_000_000)
         }
         XCTFail("Timed out waiting for the drop flow")
     }

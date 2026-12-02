@@ -19,15 +19,19 @@ struct ReviewAgentStandIn {
         (try? String(contentsOf: stdinFile, encoding: .utf8)) ?? ""
     }
 
+    private static let repoTemplate = CachedRepoTemplate("review-agent-repo") { url in
+        try makeTestRepository(at: url)
+        try git(["switch", "-c", "topic"], in: url)
+        try "bravo\n".write(to: url.appendingPathComponent("b.txt"), atomically: true, encoding: .utf8)
+        try git(["add", "b.txt"], in: url)
+        try git(["commit", "-m", "topic"], in: url)
+        try git(["switch", "main"], in: url)
+    }
+
     /// `topic` is one commit ahead of `main` and is not checked out.
     init() throws {
         root = temporaryFolderURL("review-agent")
-        repo = try makeTestRepository(at: root.appendingPathComponent("repo", isDirectory: true))
-        try git(["switch", "-c", "topic"], in: repo)
-        try "bravo\n".write(to: repo.appendingPathComponent("b.txt"), atomically: true, encoding: .utf8)
-        try git(["add", "b.txt"], in: repo)
-        try git(["commit", "-m", "topic"], in: repo)
-        try git(["switch", "main"], in: repo)
+        repo = try Self.repoTemplate.clone(to: root.appendingPathComponent("repo", isDirectory: true))
     }
 
     func remove() {
@@ -53,7 +57,7 @@ struct ReviewAgentStandIn {
             cat > '\(stdinFile.path)'
             echo '{"type":"system","subtype":"init","model":"claude-test"}'
             echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"b.txt"}}]}}'
-            while [ ! -f '\(go.path)' ]; do sleep 0.05; done
+            while [ ! -f '\(go.path)' ]; do sleep 0.01; done
             \(before)
             printf '{"type":"result","is_error":false,"structured_output":'
             cat '\(answerFile.path)'
@@ -115,7 +119,7 @@ struct ReviewAgentStandIn {
         let deadline = Date().addingTimeInterval(20)
         while Date() < deadline {
             if condition() { return }
-            try await Task.sleep(nanoseconds: 20_000_000)
+            try await Task.sleep(nanoseconds: 10_000_000)
         }
         throw TimedOut(what: what)
     }

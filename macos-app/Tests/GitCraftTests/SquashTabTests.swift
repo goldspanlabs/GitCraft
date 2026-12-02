@@ -38,7 +38,7 @@ final class SquashTabTests: XCTestCase {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if try condition() { return }
-            try await Task.sleep(nanoseconds: 50_000_000)
+            try await Task.sleep(nanoseconds: 10_000_000)
         }
         XCTFail("timed out waiting for \(what)")
     }
@@ -217,10 +217,10 @@ final class SquashTabTests: XCTestCase {
 
     @MainActor
     func testTheMultiSelectionPanelOpensACollapsedPane() async throws {
-        let defaults = UserDefaults.standard
+        let suite = "gitcraft-squash-panel-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
         let keys = [BottomPanelDefaults.collapsedKey, BottomPanelDefaults.maximizedKey]
-        let saved = keys.map { defaults.object(forKey: $0) }
-        defer { zip(keys, saved).forEach { defaults.set($1, forKey: $0) } }
         keys.forEach { defaults.set(true, forKey: $0) }
         let tab = try RepoTab(url: repo)
         defer { tab.stopWatcher() }
@@ -230,7 +230,7 @@ final class SquashTabTests: XCTestCase {
             styleMask: [.borderless], backing: .buffered, defer: false
         )
         window.isReleasedWhenClosed = false
-        window.contentView = NSHostingView(rootView: MultiCommitInspectorView(tab: tab))
+        window.contentView = NSHostingView(rootView: MultiCommitInspectorView(tab: tab).defaultAppStorage(defaults))
         window.orderFrontRegardless()
         defer { window.close() }
 

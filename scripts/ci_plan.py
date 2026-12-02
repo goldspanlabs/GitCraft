@@ -26,7 +26,7 @@ UI_TEST_FILE = re.compile(re.escape(UI_DIR) + r"/[A-Za-z0-9_]+UITests\.swift$")
 # The macOS build and tests run on main, on manual runs, and on pull requests carrying this
 # label. Other pull requests only get the Linux Rust checks.
 RUN_TESTS_LABEL = "run-ui-tests"
-MAX_SHARDS = 3
+MAX_SHARDS = 4
 TESTS_PER_SHARD = 10  # don't spin up another macOS runner for fewer tests than this
 
 # Files that can never affect a build or test result.
