@@ -324,7 +324,8 @@ final class GhosttyAppRuntime {
 
     private nonisolated static func surfaceView(from userdata: UnsafeMutableRawPointer?) -> GhosttyMetalSurfaceView? {
         guard let userdata else { return nil }
-        return Unmanaged<GhosttyMetalSurfaceView>.fromOpaque(userdata).takeUnretainedValue()
+        let view = Unmanaged<GhosttyMetalSurfaceView>.fromOpaque(userdata).takeUnretainedValue()
+        return view.isClosing ? nil : view
     }
 
     private nonisolated static func surfaceView(from target: ghostty_target_s) -> GhosttyMetalSurfaceView? {
@@ -729,6 +730,13 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
     private var isFocused = false
     private var activeCursor: NSCursor = .iBeam
     private var cachedShellPID: pid_t = -1
+    private let closingLock = NSLock()
+    private nonisolated(unsafe) var _isClosing = false
+    nonisolated var isClosing: Bool {
+        closingLock.lock()
+        defer { closingLock.unlock() }
+        return _isClosing
+    }
     var isProgrammaticPaste = false
     var programmaticPasteRejected = false
 
@@ -883,8 +891,16 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
         return pid_t(ghostty_surface_foreground_pid(surface))
     }
 
+    private func beginClosing() -> Bool {
+        closingLock.lock()
+        defer { closingLock.unlock() }
+        if _isClosing { return false }
+        _isClosing = true
+        return true
+    }
+
     func terminate(synchronous: Bool = false) {
-        guard let surface else { return }
+        guard beginClosing(), let surface else { return }
         let leaderPID = shellPID
         let fgPID = foregroundPID
         var jobPGIDs = leaderPID > 0 ? PTYSession.collectJobProcessGroups(forShellPID: leaderPID) : []
@@ -895,6 +911,10 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
             }
         }
 
+        paneActions = nil
+        onFocusOrInput = nil
+        session = nil
+        removeFromSuperview()
         self.surface = nil
         cachedShellPID = -1
         let sendableSurface = UncheckedSendablePointer(rawValue: surface)
@@ -909,6 +929,9 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
                 ghostty_surface_free(ptr)
             }
         } else {
+            // Keep `self` alive until `ghostty_surface_free` completes on the main queue so
+            // `userdata` (`Unmanaged.passUnretained(self)`) never dangles while Ghostty tears down.
+            let retainedView = self
             DispatchQueue.global(qos: .utility).async {
                 if rootPID > 0 {
                     PTYSession.terminateShellAndJobs(shellPID: rootPID, jobPGIDs: jobPGIDs, timeoutMs: timeoutMs)
@@ -917,6 +940,7 @@ final class GhosttyMetalSurfaceView: NSView, @preconcurrency NSTextInputClient {
                     if let ptr = sendableSurface.rawValue {
                         ghostty_surface_free(ptr)
                     }
+                    withExtendedLifetime(retainedView) {}
                 }
             }
         }
