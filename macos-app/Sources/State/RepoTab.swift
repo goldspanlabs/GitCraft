@@ -145,6 +145,8 @@ final class RepoTab: ObservableObject, Identifiable {
     @Published var undoStack: [UndoEntry] = []
     /// Undone actions that Redo can do again, oldest first. Emptied by any new action.
     @Published var redoStack: [UndoEntry] = []
+    /// The most steps kept on each stack; tests may lower this to exercise eviction quickly.
+    var maxUndoSteps = RepoTab.maxUndoSteps
     /// Whether a text field or text view in this tab's window has the keyboard, which keeps
     /// ⌘Z and ⇧⌘Z for editing text. Set by the window controller.
     @Published var isEditingText = false

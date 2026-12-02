@@ -54,14 +54,17 @@ final class FirstLoadTests: XCTestCase {
         tab.refresh()
         try await waitForRefresh(of: tab)
         // The selected file's diff and the worktree counts load on their own tasks.
-        try await Task.sleep(nanoseconds: 1_000_000_000)
+        for _ in 0 ..< 200 where tab.diffRows.isEmpty {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        try await Task.sleep(nanoseconds: 150_000_000)
         XCTAssertFalse(tab.diffRows.isEmpty)
 
         var publishes = 0
         let observer = tab.objectWillChange.sink { publishes += 1 }
         defer { observer.cancel() }
         tab.refreshStatus()
-        try await Task.sleep(nanoseconds: 1_000_000_000)
+        try await Task.sleep(nanoseconds: 300_000_000)
 
         XCTAssertEqual(publishes, 0)
     }
@@ -114,8 +117,8 @@ final class FirstLoadTests: XCTestCase {
 
     @MainActor
     private func waitForRefresh(of tab: RepoTab) async throws {
-        for _ in 0 ..< 200 where tab.refreshInFlight || tab.refreshPending {
-            try await Task.sleep(nanoseconds: 50_000_000)
+        for _ in 0 ..< 1000 where tab.refreshInFlight || tab.refreshPending {
+            try await Task.sleep(nanoseconds: 10_000_000)
         }
         XCTAssertFalse(tab.refreshInFlight)
     }

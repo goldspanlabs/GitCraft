@@ -10,8 +10,10 @@ protocol UserDefaultsEnum: RawRepresentable, CaseIterable, Identifiable where Ra
 extension UserDefaultsEnum {
     var id: String { rawValue }
 
-    static var current: Self {
-        UserDefaults.standard.string(forKey: storageKey).flatMap(Self.init(rawValue:)) ?? defaultValue
+    static var current: Self { current(in: .standard) }
+
+    static func current(in defaults: UserDefaults) -> Self {
+        defaults.string(forKey: storageKey).flatMap(Self.init(rawValue:)) ?? defaultValue
     }
 }
 

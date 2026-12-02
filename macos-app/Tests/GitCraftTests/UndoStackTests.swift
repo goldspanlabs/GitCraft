@@ -7,14 +7,18 @@ final class UndoStackTests: XCTestCase {
     private var root: URL!
     private var repo: URL!
 
+    private static let repoTemplate = CachedRepoTemplate("gitcraft-undo-repo") { url in
+        try makeTestRepository(at: url)
+        try git(["checkout", "-q", "-b", "other"], in: url)
+        try "picked\n".write(to: url.appendingPathComponent("picked.txt"), atomically: true, encoding: .utf8)
+        try git(["add", "picked.txt"], in: url)
+        try git(["commit", "-q", "-m", "pick me"], in: url)
+        try git(["checkout", "-q", "main"], in: url)
+    }
+
     override func setUpWithError() throws {
         root = temporaryFolderURL("gitcraft-undo-test")
-        repo = try makeTestRepository(at: root.appendingPathComponent("repo", isDirectory: true))
-        try git(["checkout", "-q", "-b", "other"], in: repo)
-        try "picked\n".write(to: repo.appendingPathComponent("picked.txt"), atomically: true, encoding: .utf8)
-        try git(["add", "picked.txt"], in: repo)
-        try git(["commit", "-q", "-m", "pick me"], in: repo)
-        try git(["checkout", "-q", "main"], in: repo)
+        repo = try Self.repoTemplate.clone(to: root.appendingPathComponent("repo", isDirectory: true))
     }
 
     override func tearDownWithError() throws {
@@ -30,7 +34,7 @@ final class UndoStackTests: XCTestCase {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if try condition() { return }
-            try await Task.sleep(nanoseconds: 50_000_000)
+            try await Task.sleep(nanoseconds: 10_000_000)
         }
         XCTFail("timed out waiting for \(what)")
     }
@@ -65,7 +69,7 @@ final class UndoStackTests: XCTestCase {
         XCTAssertNotEqual(try rev("main"), before)
 
         tab.undo()
-        try await waitFor("the undo") { try self.rev("main") == before && !tab.isBusy }
+        try await waitFor("the undo") { try !tab.isBusy && self.rev("main") == before }
 
         XCTAssertTrue(tab.undoStack.isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: repo.appendingPathComponent("picked.txt").path))
@@ -92,12 +96,12 @@ final class UndoStackTests: XCTestCase {
         XCTAssertEqual(tab.undoStack.count, 2, "undoing an older step directly does nothing")
 
         tab.undo()
-        try await waitFor("the revert to be undone") { try self.rev("main") == afterPick && !tab.isBusy }
+        try await waitFor("the revert to be undone") { try !tab.isBusy && self.rev("main") == afterPick }
         XCTAssertEqual(tab.latestUndo?.id, first.id)
         XCTAssertTrue(tab.toastActionEnabled(olderToast))
 
         tab.undo()
-        try await waitFor("the cherry-pick to be undone") { try self.rev("main") == start && !tab.isBusy }
+        try await waitFor("the cherry-pick to be undone") { try !tab.isBusy && self.rev("main") == start }
         XCTAssertTrue(tab.undoStack.isEmpty)
     }
 
@@ -162,11 +166,11 @@ final class UndoStackTests: XCTestCase {
         let statusBefore = try porcelain()
 
         tab.resetTo(first, mode: .soft)
-        try await waitFor("the soft reset") { try self.rev("main") == first && tab.latestUndo != nil && !tab.isBusy }
+        try await waitFor("the soft reset") { try !tab.isBusy && self.rev("main") == first && tab.latestUndo != nil }
         XCTAssertEqual(tab.undoMenuTitle, "Undo Reset")
 
         tab.undo()
-        try await waitFor("the undo") { try self.rev("main") == second && tab.undoStack.isEmpty && !tab.isBusy }
+        try await waitFor("the undo") { try !tab.isBusy && self.rev("main") == second && tab.undoStack.isEmpty }
         XCTAssertEqual(try porcelain(), statusBefore, "staged and unstaged changes are as they were")
         XCTAssertEqual(try read("README.md"), "unstaged edit\n")
         XCTAssertNil(tab.errorMessage)
@@ -179,17 +183,17 @@ final class UndoStackTests: XCTestCase {
         defer { tab.stopWatcher() }
 
         tab.resetTo(first, mode: .mixed)
-        try await waitFor("the mixed reset") { try self.rev("main") == first && tab.latestUndo != nil && !tab.isBusy }
+        try await waitFor("the mixed reset") { try !tab.isBusy && self.rev("main") == first && tab.latestUndo != nil }
 
         tab.undo()
-        try await waitFor("the undo") { try self.rev("main") == second && tab.undoStack.isEmpty && !tab.isBusy }
+        try await waitFor("the undo") { try !tab.isBusy && self.rev("main") == second && tab.undoStack.isEmpty }
         // Git doesn't keep the earlier staging, so the staged file comes back unstaged.
         XCTAssertEqual(try porcelain(), [" M README.md", "?? staged.txt"])
         XCTAssertEqual(try read("README.md"), "unstaged edit\n")
         XCTAssertEqual(try read("staged.txt"), "staged\n")
         tab.redo()
         try await waitFor("the mixed reset to be redone") {
-            try self.rev("main") == first && !tab.isBusy
+            try !tab.isBusy && self.rev("main") == first
         }
         XCTAssertEqual(try porcelain(), [" M README.md", "?? staged.txt"])
         XCTAssertEqual(try read("README.md"), "unstaged edit\n")
@@ -211,12 +215,12 @@ final class UndoStackTests: XCTestCase {
         let reverted = try rev("main")
 
         tab.undo()
-        try await waitFor("the undo") { try self.rev("main") == change && tab.undoStack.isEmpty && !tab.isBusy }
+        try await waitFor("the undo") { try !tab.isBusy && self.rev("main") == change && tab.undoStack.isEmpty }
         XCTAssertEqual(try read("README.md"), "changed\n")
         XCTAssertEqual(try porcelain(), [])
         tab.redo()
         try await waitFor("the revert to be redone") {
-            try self.rev("main") == reverted && !tab.isBusy
+            try !tab.isBusy && self.rev("main") == reverted
         }
         XCTAssertEqual(try read("README.md"), "hello\n")
         XCTAssertEqual(try porcelain(), [])
@@ -231,7 +235,7 @@ final class UndoStackTests: XCTestCase {
 
         try await cherryPickOther(tab)
         tab.undo()
-        try await waitFor("the undo") { try self.rev("main") == before && tab.undoStack.isEmpty && !tab.isBusy }
+        try await waitFor("the undo") { try !tab.isBusy && self.rev("main") == before && tab.undoStack.isEmpty }
 
         XCTAssertFalse(FileManager.default.fileExists(atPath: repo.appendingPathComponent("picked.txt").path))
         XCTAssertEqual(try read("README.md"), "local edit\n", "an edit to another file survives the undo")
@@ -249,7 +253,7 @@ final class UndoStackTests: XCTestCase {
         tab.resetTo(first, mode: .hard)
         let confirmation = try XCTUnwrap(tab.pendingConfirmation, "a hard reset asks first")
         tab.executeConfirmed(confirmation)
-        try await waitFor("the hard reset") { try self.rev("main") == first && !tab.isBusy }
+        try await waitFor("the hard reset") { try !tab.isBusy && self.rev("main") == first }
 
         XCTAssertTrue(tab.undoStack.isEmpty, "the discarded changes can't be brought back")
         XCTAssertFalse(tab.canUndo)
@@ -354,7 +358,7 @@ final class UndoStackTests: XCTestCase {
         try git(["checkout", "--", "picked.txt"], in: repo)
         tab.errorMessage = nil
         tab.undo()
-        try await waitFor("the undo") { try self.rev("main") == before && tab.undoStack.isEmpty && !tab.isBusy }
+        try await waitFor("the undo") { try !tab.isBusy && self.rev("main") == before && tab.undoStack.isEmpty }
     }
 
     @MainActor
@@ -377,7 +381,7 @@ final class UndoStackTests: XCTestCase {
         try git(["reset", "-q", "README.md"], in: repo)
         tab.errorMessage = nil
         tab.undo()
-        try await waitFor("the undo") { try self.rev("main") == before && !tab.isBusy }
+        try await waitFor("the undo") { try !tab.isBusy && self.rev("main") == before }
     }
 
     @MainActor
@@ -451,12 +455,12 @@ final class UndoStackTests: XCTestCase {
         try await cherryPickOther(tab)
         let picked = try rev("main")
         tab.undo()
-        try await waitFor("the undo") { try self.rev("main") == before && tab.latestRedo != nil && !tab.isBusy }
+        try await waitFor("the undo") { try !tab.isBusy && self.rev("main") == before && tab.latestRedo != nil }
         XCTAssertEqual(tab.redoMenuTitle, "Redo Cherry Pick")
         XCTAssertTrue(tab.canRedo)
 
         tab.redo()
-        try await waitFor("the redo") { try self.rev("main") == picked && tab.latestUndo != nil && !tab.isBusy }
+        try await waitFor("the redo") { try !tab.isBusy && self.rev("main") == picked && tab.latestUndo != nil }
 
         XCTAssertTrue(tab.redoStack.isEmpty)
         XCTAssertEqual(tab.undoMenuTitle, "Undo Cherry Pick")
@@ -474,13 +478,13 @@ final class UndoStackTests: XCTestCase {
         defer { tab.stopWatcher() }
 
         tab.resetTo(first, mode: .soft)
-        try await waitFor("the reset") { try self.rev("main") == first && tab.latestUndo != nil && !tab.isBusy }
+        try await waitFor("the reset") { try !tab.isBusy && self.rev("main") == first && tab.latestUndo != nil }
         let statusAfterReset = try porcelain()
         tab.undo()
-        try await waitFor("the undo") { try self.rev("main") == second && tab.latestRedo != nil && !tab.isBusy }
+        try await waitFor("the undo") { try !tab.isBusy && self.rev("main") == second && tab.latestRedo != nil }
 
         tab.redo()
-        try await waitFor("the redo") { try self.rev("main") == first && !tab.isBusy }
+        try await waitFor("the redo") { try !tab.isBusy && self.rev("main") == first }
         XCTAssertEqual(try porcelain(), statusAfterReset, "the reset's changes are staged again")
     }
 
@@ -645,13 +649,13 @@ final class UndoStackTests: XCTestCase {
 
         tab.undo()
         try await waitFor("the commit to be undone") {
-            try self.rev("main") == start && !tab.isBusy
+            try !tab.isBusy && self.rev("main") == start
         }
         XCTAssertTrue(try porcelain().contains("A  note.txt"), "soft reset keeps the file staged")
 
         tab.redo()
         try await waitFor("the commit to be redone") {
-            try self.rev("main") == committed && !tab.isBusy
+            try !tab.isBusy && self.rev("main") == committed
         }
 
         // Amend the commit, then undo back to the pre-amend commit.
@@ -666,12 +670,12 @@ final class UndoStackTests: XCTestCase {
 
         tab.undo()
         try await waitFor("the amend to be undone") {
-            try self.rev("main") == committed && !tab.isBusy
+            try !tab.isBusy && self.rev("main") == committed
         }
 
         tab.redo()
         try await waitFor("the amend to be redone") {
-            try self.rev("main") == amended && !tab.isBusy
+            try !tab.isBusy && self.rev("main") == amended
         }
         XCTAssertEqual(try porcelain(), [])
     }
@@ -691,18 +695,18 @@ final class UndoStackTests: XCTestCase {
 
         tab.undo()
         try await waitFor("the merge to be undone") {
-            try self.rev("main") == start && !tab.isBusy
+            try !tab.isBusy && self.rev("main") == start
         }
 
         tab.redo()
         try await waitFor("the merge to be redone") {
-            try self.rev("main") == merged && !tab.isBusy
+            try !tab.isBusy && self.rev("main") == merged
         }
 
         // Rebase onto a new branch commit.
         tab.undo()
         try await waitFor("reset before rebase") {
-            try self.rev("main") == start && !tab.isBusy
+            try !tab.isBusy && self.rev("main") == start
         }
         try write("main.txt", "main\n")
         try git(["add", "main.txt"], in: repo)
@@ -720,12 +724,12 @@ final class UndoStackTests: XCTestCase {
 
         tab.undo()
         try await waitFor("the rebase to be undone") {
-            try self.rev("main") == beforeRebase && !tab.isBusy
+            try !tab.isBusy && self.rev("main") == beforeRebase
         }
 
         tab.redo()
         try await waitFor("the rebase to be redone") {
-            try self.rev("main") == rebased && !tab.isBusy
+            try !tab.isBusy && self.rev("main") == rebased
         }
         XCTAssertEqual(try read("main.txt"), "main\n")
         XCTAssertEqual(try read("picked.txt"), "picked\n")
@@ -838,11 +842,11 @@ final class UndoStackTests: XCTestCase {
 
         tab.fastForwardBranch("main")
         try await waitFor("the fast-forward") {
-            try self.rev("main") == upstream && tab.latestUndo?.actionName == "Fast-Forward" && !tab.isBusy
+            try !tab.isBusy && self.rev("main") == upstream && tab.latestUndo?.actionName == "Fast-Forward"
         }
         tab.undo()
         try await waitFor("the fast-forward undo") {
-            try self.rev("main") == before && tab.canRedo && !tab.isBusy
+            try !tab.isBusy && self.rev("main") == before && tab.canRedo
         }
         XCTAssertEqual(try rev("HEAD"), upstream)
         XCTAssertEqual(try read("README.md"), "local edit\n")
@@ -850,7 +854,7 @@ final class UndoStackTests: XCTestCase {
 
         tab.redo()
         try await waitFor("the fast-forward redo") {
-            try self.rev("main") == upstream && tab.latestUndo?.actionName == "Fast-Forward" && !tab.isBusy
+            try !tab.isBusy && self.rev("main") == upstream && tab.latestUndo?.actionName == "Fast-Forward"
         }
         XCTAssertEqual(try git(["symbolic-ref", "--short", "HEAD"], in: repo).trimmed, "other")
         XCTAssertEqual(try read("README.md"), "local edit\n")
@@ -885,7 +889,7 @@ final class UndoStackTests: XCTestCase {
             tab.errorMessage = nil
         }
         tab.redo()
-        try await waitFor("redo retry") { try self.rev("HEAD") == picked && !tab.isBusy }
+        try await waitFor("redo retry") { try !tab.isBusy && self.rev("HEAD") == picked }
         XCTAssertTrue(tab.redoStack.isEmpty)
     }
 
@@ -907,7 +911,7 @@ final class UndoStackTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: repo.appendingPathComponent("picked.txt").path))
         try FileManager.default.removeItem(at: lock)
         tab.redo()
-        try await waitFor("redo retry") { try self.rev("HEAD") == picked && !tab.isBusy }
+        try await waitFor("redo retry") { try !tab.isBusy && self.rev("HEAD") == picked }
     }
 
     @MainActor
@@ -957,30 +961,33 @@ final class UndoStackTests: XCTestCase {
 
     @MainActor
     func testStackCapacitySurvivesUndoAllAndRedoAll() async throws {
+        XCTAssertEqual(RepoTab.maxUndoSteps, 20)
         let tab = try RepoTab(url: repo)
         defer { tab.stopWatcher() }
-        for index in 0..<(RepoTab.maxUndoSteps + 1) {
+        let capacity = 3
+        tab.maxUndoSteps = capacity
+        for index in 0..<(capacity + 1) {
             try write("cycle.txt", "\(index)\n")
             tab.stagePath("cycle.txt")
-            try await waitFor("stage") { !tab.stagedFiles.isEmpty && !tab.isBusy }
+            try await waitFor("stage") { !tab.isBusy && !tab.stagedFiles.isEmpty }
             tab.commitSummary = "step \(index)"
             let before = try rev("HEAD")
             tab.commitChanges()
-            try await waitFor("commit") { try self.rev("HEAD") != before && !tab.isBusy }
+            try await waitFor("commit") { try !tab.isBusy && self.rev("HEAD") != before }
         }
         let final = try rev("HEAD")
-        XCTAssertEqual(tab.undoStack.count, RepoTab.maxUndoSteps)
-        for remaining in stride(from: RepoTab.maxUndoSteps - 1, through: 0, by: -1) {
+        XCTAssertEqual(tab.undoStack.count, capacity)
+        for remaining in stride(from: capacity - 1, through: 0, by: -1) {
             tab.undo()
-            try await waitFor("undo") { tab.undoStack.count == remaining && !tab.isBusy }
+            try await waitFor("undo") { !tab.isBusy && tab.undoStack.count == remaining }
         }
-        XCTAssertEqual(tab.redoStack.count, RepoTab.maxUndoSteps)
-        for remaining in stride(from: RepoTab.maxUndoSteps - 1, through: 0, by: -1) {
+        XCTAssertEqual(tab.redoStack.count, capacity)
+        for remaining in stride(from: capacity - 1, through: 0, by: -1) {
             tab.redo()
-            try await waitFor("redo") { tab.redoStack.count == remaining && !tab.isBusy }
+            try await waitFor("redo") { !tab.isBusy && tab.redoStack.count == remaining }
         }
         XCTAssertEqual(try rev("HEAD"), final)
-        XCTAssertEqual(try read("cycle.txt"), "\(RepoTab.maxUndoSteps)\n")
+        XCTAssertEqual(try read("cycle.txt"), "\(capacity)\n")
         XCTAssertEqual(try porcelain(), [])
     }
 
@@ -1079,14 +1086,14 @@ final class UndoStackTests: XCTestCase {
         let rebased = try rev("main")
 
         tab.undo()
-        try await waitFor("the undo") { try self.rev("main") == original && tab.undoStack.isEmpty && !tab.isBusy }
+        try await waitFor("the undo") { try !tab.isBusy && self.rev("main") == original && tab.undoStack.isEmpty }
         XCTAssertNil(tab.errorMessage)
         XCTAssertEqual(try git(["symbolic-ref", "--short", "HEAD"], in: repo), "main\n")
         XCTAssertEqual(try read("README.md"), "main side\n")
         XCTAssertEqual(try read("untracked.txt"), "keep me\n")
 
         tab.redo()
-        try await waitFor("the redo") { try self.rev("main") == rebased && tab.latestUndo != nil && !tab.isBusy }
+        try await waitFor("the redo") { try !tab.isBusy && self.rev("main") == rebased && tab.latestUndo != nil }
         XCTAssertNil(tab.errorMessage)
         XCTAssertEqual(try read("README.md"), "resolved\n")
         XCTAssertEqual(try read("untracked.txt"), "keep me\n")
@@ -1113,7 +1120,7 @@ final class UndoStackTests: XCTestCase {
             try git(["add", "README.md"], in: repo)
             if reverting { tab.continueRevert() } else { tab.continueCherryPick() }
             try await waitFor("continuation") {
-                try self.rev("HEAD") != main && !tab.isBusy
+                try !tab.isBusy && self.rev("HEAD") != main
             }
             XCTAssertNil(tab.errorMessage)
             XCTAssertFalse(tab.canUndo)
@@ -1135,10 +1142,10 @@ final class UndoStackTests: XCTestCase {
         XCTAssertEqual(try read("untracked.txt"), "keep me\n")
         XCTAssertFalse(tab.canUndo)
         tab.stashApply(0)
-        try await waitFor("apply stash") { try self.read("README.md") == "stash me\n" && !tab.isBusy }
+        try await waitFor("apply stash") { try !tab.isBusy && self.read("README.md") == "stash me\n" }
         XCTAssertFalse(tab.canUndo)
         tab.discardFile("README.md")
-        try await waitFor("discard") { try self.read("README.md") == "hello\n" && !tab.isBusy }
+        try await waitFor("discard") { try !tab.isBusy && self.read("README.md") == "hello\n" }
         XCTAssertFalse(tab.canUndo)
         XCTAssertEqual(try rev("HEAD"), head)
         XCTAssertEqual(try read("untracked.txt"), "keep me\n")

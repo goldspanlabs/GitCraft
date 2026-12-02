@@ -142,7 +142,7 @@ final class WorktreeTabTests: XCTestCase {
 
         let deadline = Date().addingTimeInterval(10)
         while Date() < deadline && tab.activeCheckoutPath != tab.repoPath {
-            try await Task.sleep(nanoseconds: 50_000_000)
+            try await Task.sleep(nanoseconds: 10_000_000)
         }
 
         XCTAssertEqual(tab.activeCheckoutPath, tab.repoPath)
@@ -174,7 +174,7 @@ final class WorktreeTabTests: XCTestCase {
 
         let deadline = Date().addingTimeInterval(10)
         while Date() < deadline, !tab.isForceRemovePrompt {
-            try await Task.sleep(nanoseconds: 50_000_000)
+            try await Task.sleep(nanoseconds: 10_000_000)
         }
         guard case let .forceRemoveWorktree(path, label, isActive) = tab.pendingConfirmation else {
             return XCTFail("expected the force-remove confirmation, got \(String(describing: tab.pendingConfirmation))")
@@ -193,7 +193,7 @@ final class WorktreeTabTests: XCTestCase {
         tab.executeConfirmed(try XCTUnwrap(tab.pendingConfirmation))
         let removalDeadline = Date().addingTimeInterval(10)
         while Date() < removalDeadline, FileManager.default.fileExists(atPath: linked.path) {
-            try await Task.sleep(nanoseconds: 50_000_000)
+            try await Task.sleep(nanoseconds: 10_000_000)
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: linked.path))
         XCTAssertTrue(try git(["branch", "--list", "linked"], in: repo).contains("linked"))
@@ -280,7 +280,7 @@ final class WorktreeTabTests: XCTestCase {
 
         let deadline = Date().addingTimeInterval(10)
         while Date() < deadline && tab.activeCheckoutPath != expected {
-            try await Task.sleep(nanoseconds: 50_000_000)
+            try await Task.sleep(nanoseconds: 10_000_000)
         }
 
         XCTAssertEqual(tab.activeCheckoutPath, expected)
@@ -313,7 +313,7 @@ final class WorktreeTabTests: XCTestCase {
 
         let deadline = Date().addingTimeInterval(10)
         while Date() < deadline && tab.activeCheckoutPath != secondWt.path {
-            try await Task.sleep(nanoseconds: 50_000_000)
+            try await Task.sleep(nanoseconds: 10_000_000)
         }
 
         XCTAssertEqual(tab.activeCheckoutPath, secondWt.path)
@@ -323,7 +323,7 @@ final class WorktreeTabTests: XCTestCase {
         // Wait for the surviving tab's worktree list to reflect that only one checkout remains.
         let listDeadline = Date().addingTimeInterval(10)
         while Date() < listDeadline && tab.worktrees.count != 1 {
-            try await Task.sleep(nanoseconds: 50_000_000)
+            try await Task.sleep(nanoseconds: 10_000_000)
         }
         let sole = try XCTUnwrap(tab.worktrees.first)
         XCTAssertFalse(tab.canRemoveWorktree(sole), "cannot remove the sole remaining checkout")
@@ -355,7 +355,7 @@ final class WorktreeTabTests: XCTestCase {
         tab.removeWorktree(path: active, label: "main", force: false)
         let deadline = Date().addingTimeInterval(10)
         while Date() < deadline && tab.isBusy {
-            try await Task.sleep(nanoseconds: 50_000_000)
+            try await Task.sleep(nanoseconds: 10_000_000)
         }
         XCTAssertFalse(tab.isBusy)
         XCTAssertNotNil(tab.errorMessage)
@@ -425,7 +425,7 @@ final class WorktreeTabTests: XCTestCase {
         tab.removeWorktree(path: active, label: "main", force: false)
         let deadline = Date().addingTimeInterval(10)
         while Date() < deadline && tab.isBusy {
-            try await Task.sleep(nanoseconds: 50_000_000)
+            try await Task.sleep(nanoseconds: 10_000_000)
         }
 
         XCTAssertNotNil(tab.errorMessage)
@@ -453,7 +453,7 @@ final class WorktreeTabTests: XCTestCase {
 
         let deadline = Date().addingTimeInterval(15)
         while Date() < deadline && tab.activeCheckoutPath != primary {
-            try await Task.sleep(nanoseconds: 100_000_000)
+            try await Task.sleep(nanoseconds: 25_000_000)
         }
         XCTAssertEqual(tab.activeCheckoutPath, primary)
         XCTAssertFalse(tab.toasts.isEmpty)
@@ -481,7 +481,7 @@ final class WorktreeTabTests: XCTestCase {
 
         let deadline = Date().addingTimeInterval(15)
         while Date() < deadline && tab.activeCheckoutPath != primary {
-            try await Task.sleep(nanoseconds: 100_000_000)
+            try await Task.sleep(nanoseconds: 25_000_000)
         }
         XCTAssertEqual(tab.activeCheckoutPath, primary)
         XCTAssertNil(tab.errorMessage)
@@ -513,7 +513,7 @@ final class WorktreeTabTests: XCTestCase {
 
         let deadline = Date().addingTimeInterval(15)
         while Date() < deadline && tab.activeCheckoutPath != survivor.path {
-            try await Task.sleep(nanoseconds: 100_000_000)
+            try await Task.sleep(nanoseconds: 25_000_000)
         }
         XCTAssertEqual(tab.activeCheckoutPath, survivor.path)
         XCTAssertEqual(tab.repoPath, survivor.path)
@@ -540,7 +540,7 @@ final class WorktreeTabTests: XCTestCase {
 
         let deadline = Date().addingTimeInterval(15)
         while Date() < deadline && tab.errorMessage == nil {
-            try await Task.sleep(nanoseconds: 100_000_000)
+            try await Task.sleep(nanoseconds: 25_000_000)
         }
         XCTAssertNotNil(tab.errorMessage)
         XCTAssertEqual(tab.activeCheckoutPath, active)
