@@ -131,7 +131,7 @@ impl RepoSession {
             target_ref,
             source_ref,
             base_oid,
-            head_oid: if working { WORKTREE.into() } else { head_oid },
+            head_oid: (!working).then_some(head_oid),
             merge_base_oid,
             ahead,
             behind,
@@ -201,20 +201,20 @@ impl RepoSession {
     pub fn get_compare_diff(
         &self,
         merge_base_oid: String,
-        head_oid: String,
+        head_oid: Option<String>,
         file: CompareFile,
     ) -> Result<Vec<DiffRow>, GitCraftError> {
-        let head = compare_file_args(&merge_base_oid, &head_oid, &file)?;
+        let head = compare_file_args(&merge_base_oid, head_oid.as_deref(), &file)?;
         diff::compare_file_diff(&self.path, &merge_base_oid, head, &file)
     }
 
     pub fn get_compare_file_contents(
         &self,
         merge_base_oid: String,
-        head_oid: String,
+        head_oid: Option<String>,
         file: CompareFile,
     ) -> Result<FileContentPair, GitCraftError> {
-        let head = compare_file_args(&merge_base_oid, &head_oid, &file)?;
+        let head = compare_file_args(&merge_base_oid, head_oid.as_deref(), &file)?;
         diff::compare_file_content_pair(&self.path, &self.sync_repo, &merge_base_oid, head, &file)
     }
 }
@@ -293,7 +293,7 @@ fn validate_oid(oid: &str) -> Result<(), GitCraftError> {
 
 fn compare_file_args<'a>(
     base: &str,
-    head: &'a str,
+    head: Option<&'a str>,
     file: &CompareFile,
 ) -> Result<Option<&'a str>, GitCraftError> {
     validate_oid(base)?;
@@ -307,10 +307,8 @@ fn compare_file_args<'a>(
             ));
         }
     }
-    if head == WORKTREE {
-        Ok(None)
-    } else {
-        validate_oid(head)?;
-        Ok(Some(head))
+    if let Some(oid) = head {
+        validate_oid(oid)?;
     }
+    Ok(head)
 }

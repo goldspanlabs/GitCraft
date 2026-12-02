@@ -19,9 +19,10 @@ impl RepoSession {
         )
     }
 
-    /// Lists worktree metadata without querying `git status` per checkout.
+    /// Lists user-visible worktree metadata without querying `git status` per checkout.
+    /// Internal review worktrees under `<common-dir>/gitcraft/worktrees/` are omitted.
     pub fn list_worktree_entries(&self) -> Result<Vec<WorktreeInfo>, GitCraftError> {
-        worktree::list_entries(&self.path)
+        worktree::list_user_entries(&self.path, &self.review_worktrees_root())
     }
 
     /// Creates a linked worktree at `path`.
@@ -79,7 +80,7 @@ impl RepoSession {
     /// linked worktree never deletes its working directory out from under `git`.
     pub fn remove_worktree(&self, path: String, force: bool) -> Result<(), GitCraftError> {
         self.with_mutation_lock(|| {
-            let entries = worktree::list_entries(&self.path)?;
+            let entries = worktree::list_user_entries(&self.path, &self.review_worktrees_root())?;
             let target = entries
                 .iter()
                 .find(|w| w.path == path)
@@ -130,9 +131,9 @@ impl RepoSession {
         self.mutate(&["worktree", "prune"])
     }
 
-    /// Rejects paths git does not list as a worktree of this repository.
+    /// Rejects paths git does not list as a user-visible worktree of this repository.
     fn require_listed_worktree(&self, path: &str) -> Result<(), GitCraftError> {
-        if worktree::contains_path(&self.path, path)? {
+        if worktree::contains_path(&self.path, path, Some(&self.review_worktrees_root()))? {
             Ok(())
         } else {
             Err(not_a_worktree(path))

@@ -154,6 +154,7 @@ pub struct StyleSpan {
 
 #[derive(Clone, Debug)]
 pub struct DiffRow {
+    /// One of `"addition"`, `"deletion"`, `"context"`, `"hunk"`, `"header"`, or `"notice"`.
     pub kind: String,
     pub text: String,
     pub old_line: Option<u32>,
@@ -194,10 +195,10 @@ pub struct CompareSummary {
     pub target_ref: String,
     pub source_ref: String,
     pub base_oid: String,
-    /// The right-hand commit, or WORKTREE for a working-tree comparison.
-    pub head_oid: String,
+    /// The right-hand commit OID, or `None` for a working-tree comparison.
+    pub head_oid: Option<String>,
     pub merge_base_oid: String,
-    /// Commit counts for the right-hand tip (HEAD for WORKTREE) relative to base_oid.
+    /// Commit counts for the right-hand tip (`HEAD` for a working-tree comparison) relative to `base_oid`.
     pub ahead: u32,
     pub behind: u32,
     pub files: Vec<CompareFile>,
@@ -252,6 +253,24 @@ pub struct BranchInfo {
     pub is_merged: bool,
     /// The local branch pinned to the top of the sidebar: origin's default branch, else main or master.
     pub is_default: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeInfo {
+    /// Absolute path of the checkout's working directory.
+    pub path: String,
+    /// Short branch name (`main`, not `refs/heads/main`), or `None` when detached.
+    pub branch: Option<String>,
+    pub head_oid_hex: String,
+    /// The primary checkout that owns `.git/`. It is always listed first by git.
+    pub is_main: bool,
+    pub is_detached: bool,
+    pub is_locked: bool,
+    pub lock_reason: Option<String>,
+    /// The folder is gone, so git can prune this entry.
+    pub is_prunable: bool,
+    /// Number of entries in `git status` for this checkout. Zero when the folder is missing.
+    pub dirty_count: u32,
 }
 
 #[derive(Clone, Debug)]

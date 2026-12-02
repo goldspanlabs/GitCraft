@@ -110,7 +110,7 @@ fn the_worktree_is_detached_at_the_head_locked_and_under_the_git_directory() {
         fs::read_to_string(tree.path().join("b.txt")).unwrap(),
         "bravo\n"
     );
-    let listed = f.session.list_worktree_entries().unwrap();
+    let listed = crate::worktree::list_entries(f.path()).unwrap();
     let entry = listed.iter().find(|w| !w.is_main).unwrap();
     assert!(entry.is_detached && entry.is_locked);
     assert_eq!(entry.lock_reason.as_deref(), Some(LOCK_REASON));
@@ -715,21 +715,30 @@ fn listing_worktrees_does_not_run_git_in_a_review_copy() {
     put(tree.path(), "scratch.txt", "the agent's file\n");
     put(tree.path(), "b.txt", "changed by the agent\n");
 
+    let review_path = tree.path().canonicalize().unwrap();
+    let linked_path = linked.canonicalize().unwrap();
     for listed in [
         f.session.list_worktrees().unwrap(),
         f.session.list_worktrees_with_sibling_counts().unwrap(),
     ] {
-        let review = listed
-            .iter()
-            .find(|w| Path::new(&w.path) == tree.path().canonicalize().unwrap())
-            .expect("the copy is still listed, for the app to filter out");
-        assert_eq!(review.dirty_count, 0, "Git was run in the review copy");
+        assert!(
+            !listed.iter().any(|w| Path::new(&w.path) == review_path),
+            "internal review copy must be filtered out by the core"
+        );
         let mine = listed
             .iter()
-            .find(|w| Path::new(&w.path) == linked.canonicalize().unwrap())
+            .find(|w| Path::new(&w.path) == linked_path)
             .unwrap();
         assert!(mine.dirty_count > 0, "the user's worktree is still counted");
     }
+    assert!(
+        !f.session
+            .list_worktree_entries()
+            .unwrap()
+            .iter()
+            .any(|w| Path::new(&w.path) == review_path),
+        "internal review copy must be filtered out of entry listings too"
+    );
 }
 
 // Git's names are bytes. Two that are not valid text must not be read as the same name.

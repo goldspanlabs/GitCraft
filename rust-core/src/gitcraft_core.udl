@@ -114,6 +114,7 @@ dictionary StyleSpan {
 };
 
 dictionary DiffRow {
+  // One of "addition", "deletion", "context", "hunk", "header", or "notice".
   string kind;
   string text;
   u32? old_line;
@@ -137,7 +138,8 @@ dictionary CompareSummary {
   string target_ref;
   string source_ref;
   string base_oid;
-  string head_oid;
+  // Right-hand commit OID, or null for a working-tree comparison.
+  string? head_oid;
   string merge_base_oid;
   u32 ahead;
   u32 behind;
@@ -624,14 +626,26 @@ interface ReviewRunResult {
   Tampered(ReviewRun run, sequence<ReviewTamperFailure> failures);
 };
 
+// Handle to one open checkout (primary repo or linked worktree).
+// All mutating methods acquire a repository-wide lock keyed by `common_dir`.
+// Every throwing method may block on Git/disk/network and must be called off the main thread.
 interface RepoSession {
   [Throws=GitCraftError]
   constructor(string path);
 
+  // --- Repository identity, status & file watcher ---
+
+  // Canonical path of the shared Git directory (identical across all worktrees of one repo).
+  string common_dir();
+
   [Throws=GitCraftError]
   RepoStatus status();
 
-  string common_dir();
+  boolean take_dirty();
+  boolean take_graph_dirty();
+  boolean take_worktrees_dirty();
+
+  // --- Commit graph & history ---
 
   void set_commit_sort(CommitSort sort);
 
@@ -655,17 +669,13 @@ interface RepoSession {
   [Throws=GitCraftError]
   CommitDetail get_commit_detail(string oid_hex);
 
+  // --- Diffs, file versions & assets ---
+
   [Throws=GitCraftError]
   sequence<DiffRow> get_commit_diff(string oid_hex, string? path);
 
   [Throws=GitCraftError]
   sequence<DiffRow> get_working_diff(string? path, boolean staged);
-
-  [Throws=GitCraftError]
-  string? get_commit_file_content(string oid_hex, string path);
-
-  [Throws=GitCraftError]
-  string? get_working_file_content(string path, boolean staged);
 
   [Throws=GitCraftError]
   FileContentPair get_commit_file_versions(string oid_hex, string path);
@@ -676,8 +686,7 @@ interface RepoSession {
   [Throws=GitCraftError]
   bytes? get_repo_asset(string path, string? commit_oid, boolean staged, boolean old_side);
 
-  [Throws=GitCraftError]
-  sequence<BranchInfo> list_branches();
+  // --- Branch & working-tree comparison ---
 
   [Throws=GitCraftError]
   CompareSummary compare_branches(string base_ref, string head_ref);
@@ -685,67 +694,61 @@ interface RepoSession {
   [Throws=GitCraftError]
   CompareSummary compare_working_tree(string base_ref);
 
+  // Pass `head_oid = null` to diff against the working tree.
   [Throws=GitCraftError]
-  sequence<DiffRow> get_compare_diff(string merge_base_oid, string head_oid, CompareFile file);
+  sequence<DiffRow> get_compare_diff(string merge_base_oid, string? head_oid, CompareFile file);
 
+  // Pass `head_oid = null` to read the working-tree version on the right side.
   [Throws=GitCraftError]
-  FileContentPair get_compare_file_contents(string merge_base_oid, string head_oid, CompareFile file);
+  FileContentPair get_compare_file_contents(string merge_base_oid, string? head_oid, CompareFile file);
 
   [Throws=GitCraftError]
   sequence<string> comparable_branch_tips(sequence<string> tips);
 
   string? compare_default_branch();
 
-  [Throws=GitCraftError]
-  sequence<TagInfo> list_tags();
+  // --- Working tree, staging & commits ---
 
   [Throws=GitCraftError]
-  RefMove? create_tag(string tag_name, string? target, string? message, boolean push_to_remote);
+  void stage(string path);
 
   [Throws=GitCraftError]
-  RefMove? delete_tag(string tag_name, boolean delete_remote);
+  void unstage(string path);
 
   [Throws=GitCraftError]
-  void push_tag(string tag_name);
+  void stage_all();
 
   [Throws=GitCraftError]
-  sequence<WorktreeInfo> list_worktrees();
+  void unstage_all();
 
   [Throws=GitCraftError]
-  sequence<WorktreeInfo> list_worktrees_with_sibling_counts();
+  void discard_file(string path);
 
   [Throws=GitCraftError]
-  sequence<WorktreeInfo> list_worktree_entries();
+  void discard_all();
+
+  // Like `discard_all`, but refuses (returns false) if a merge/rebase/cherry-pick/revert is active.
+  [Throws=GitCraftError]
+  boolean discard_all_if_idle();
 
   [Throws=GitCraftError]
-  void add_worktree(string path, string? branch_name, string? start_point, boolean detach);
+  void ignore_path(string path, boolean local_only);
 
   [Throws=GitCraftError]
-  void remove_worktree(string path, boolean force);
+  HeadMove? commit_with_options(string message, boolean skip_hooks, boolean amend);
 
   [Throws=GitCraftError]
-  void lock_worktree(string path, string? reason);
+  string head_commit_message();
+
+  // The staged changes as input for an AI commit message. Files that look like secrets, binary
+  // files, lock files and generated files are left out and listed in `excluded_paths`.
+  [Throws=GitCraftError]
+  CommitMessageInput commit_message_input(CommitMessageOptions options);
+
+  // --- Branches, integration & history rewrites ---
 
   [Throws=GitCraftError]
-  void unlock_worktree(string path);
-
-  [Throws=GitCraftError]
-  void prune_worktrees();
-
-  [Throws=GitCraftError]
-  sequence<StashInfo> list_stashes();
-
-  [Throws=GitCraftError]
-  void stash_push(string? message, boolean include_untracked);
-
-  [Throws=GitCraftError]
-  void stash_apply(u32 index);
-
-  [Throws=GitCraftError]
-  void stash_pop(u32 index);
-
-  [Throws=GitCraftError]
-  void stash_drop(u32 index);
+  sequence<BranchInfo> list_branches();
 
   [Throws=GitCraftError]
   HeadMove? checkout_branch(string branch_name);
@@ -766,41 +769,46 @@ interface RepoSession {
   HeadMove? merge_branch(string branch_name);
 
   [Throws=GitCraftError]
-  void abort_merge();
-
-  [Throws=GitCraftError]
   HeadMove? merge_commit(string commit, MergeType merge_type);
 
   [Throws=GitCraftError]
   boolean merge_has_conflicts(string commit);
 
   [Throws=GitCraftError]
+  void abort_merge();
+
+  [Throws=GitCraftError]
   HeadMove? rebase_onto(string commit);
 
   [Throws=GitCraftError]
+  void abort_rebase();
+
+  [Throws=GitCraftError]
+  HeadMove? continue_rebase_with_move();
+
+  [Throws=GitCraftError]
   HeadMove? reset_to(string commit, ResetMode mode);
-
-  HeadPosition? head_position();
-
-  [Throws=GitCraftError]
-  void undo_head_move(HeadPosition expected, string target, ResetMode mode);
-
-  [Throws=GitCraftError]
-  void undo_checkout(HeadPosition expected, HeadPosition target);
-
-  string? ref_oid(string full_ref);
-
-  [Throws=GitCraftError]
-  void undo_ref_move(string? expected_oid, string full_ref, string? target_oid, sequence<BranchConfigEntry> branch_config);
 
   [Throws=GitCraftError]
   HeadMove? cherry_pick(string commit);
 
   [Throws=GitCraftError]
-  HeadMove? integrate_drop(string commit, string? source_ref, DropIntegration action, HeadPosition expected);
+  void abort_cherry_pick();
+
+  [Throws=GitCraftError]
+  void continue_cherry_pick();
 
   [Throws=GitCraftError]
   HeadMove? revert_commit(string commit);
+
+  [Throws=GitCraftError]
+  void abort_revert();
+
+  [Throws=GitCraftError]
+  void continue_revert();
+
+  [Throws=GitCraftError]
+  HeadMove? integrate_drop(string commit, string? source_ref, DropIntegration action, HeadPosition expected);
 
   [Throws=GitCraftError]
   SquashPreview squash_preview(sequence<string> oids);
@@ -812,28 +820,81 @@ interface RepoSession {
   SquashResult fixup_commits(sequence<string> oids, HeadPosition expected);
 
   [Throws=GitCraftError]
-  sequence<DiffRow> diff();
+  ReorderPreview reorder_preview(string commit, string? after_oid);
 
   [Throws=GitCraftError]
-  void stage(string path);
+  HeadMove reorder_commit(string commit, string? after_oid, HeadPosition expected);
+
+  // --- Undo primitives (optimistically guarded against concurrent repo moves) ---
+
+  HeadPosition? head_position();
+
+  string? ref_oid(string full_ref);
 
   [Throws=GitCraftError]
-  void unstage(string path);
+  void undo_head_move(HeadPosition expected, string target, ResetMode mode);
 
   [Throws=GitCraftError]
-  void stage_all();
+  void undo_checkout(HeadPosition expected, HeadPosition target);
 
   [Throws=GitCraftError]
-  void unstage_all();
+  void undo_ref_move(string? expected_oid, string full_ref, string? target_oid, sequence<BranchConfigEntry> branch_config);
+
+  // --- Tags & stashes ---
 
   [Throws=GitCraftError]
-  void discard_file(string path);
+  sequence<TagInfo> list_tags();
 
   [Throws=GitCraftError]
-  void discard_all();
+  RefMove? create_tag(string tag_name, string? target, string? message, boolean push_to_remote);
 
   [Throws=GitCraftError]
-  boolean discard_all_if_idle();
+  RefMove? delete_tag(string tag_name, boolean delete_remote);
+
+  [Throws=GitCraftError]
+  void push_tag(string tag_name);
+
+  [Throws=GitCraftError]
+  sequence<StashInfo> list_stashes();
+
+  [Throws=GitCraftError]
+  void stash_push(string? message, boolean include_untracked);
+
+  [Throws=GitCraftError]
+  void stash_apply(u32 index);
+
+  [Throws=GitCraftError]
+  void stash_pop(u32 index);
+
+  [Throws=GitCraftError]
+  void stash_drop(u32 index);
+
+  // --- Worktrees (internal review worktrees are excluded automatically) ---
+
+  // Lists user-visible worktrees with dirty counts for sibling checkouts (skips this checkout).
+  [Throws=GitCraftError]
+  sequence<WorktreeInfo> list_worktrees_with_sibling_counts();
+
+  // Lists user-visible worktree metadata without querying `git status`.
+  [Throws=GitCraftError]
+  sequence<WorktreeInfo> list_worktree_entries();
+
+  [Throws=GitCraftError]
+  void add_worktree(string path, string? branch_name, string? start_point, boolean detach);
+
+  [Throws=GitCraftError]
+  void remove_worktree(string path, boolean force);
+
+  [Throws=GitCraftError]
+  void lock_worktree(string path, string? reason);
+
+  [Throws=GitCraftError]
+  void unlock_worktree(string path);
+
+  [Throws=GitCraftError]
+  void prune_worktrees();
+
+  // --- Remotes & sync ---
 
   [Throws=GitCraftError]
   sequence<RemoteInfo> list_remotes();
@@ -851,51 +912,16 @@ interface RepoSession {
   void remove_remote(string name);
 
   [Throws=GitCraftError]
+  void fetch(boolean include_tags);
+
+  [Throws=GitCraftError]
   void fetch_remote(string name, boolean include_tags);
+
   [Throws=GitCraftError]
   void test_remote_connection(string url);
 
   [Throws=GitCraftError]
-  void ignore_path(string path, boolean local_only);
-
-  [Throws=GitCraftError]
-  HeadMove? commit(string message);
-
-  [Throws=GitCraftError]
-  HeadMove? commit_with_options(string message, boolean skip_hooks, boolean amend);
-
-  [Throws=GitCraftError]
-  string head_commit_message();
-
-  [Throws=GitCraftError]
-  boolean head_is_pushed();
-
-  [Throws=GitCraftError]
-  void fetch(boolean include_tags);
-
-  [Throws=GitCraftError]
   void pull(PullStrategy strategy);
-  [Throws=GitCraftError]
-  void abort_rebase();
-  [Throws=GitCraftError]
-  void continue_rebase();
-
-  [Throws=GitCraftError]
-  ReorderPreview reorder_preview(string commit, string? after_oid);
-
-  [Throws=GitCraftError]
-  HeadMove reorder_commit(string commit, string? after_oid, HeadPosition expected);
-
-  [Throws=GitCraftError]
-  HeadMove? continue_rebase_with_move();
-  [Throws=GitCraftError]
-  void abort_cherry_pick();
-  [Throws=GitCraftError]
-  void continue_cherry_pick();
-  [Throws=GitCraftError]
-  void abort_revert();
-  [Throws=GitCraftError]
-  void continue_revert();
 
   [Throws=GitCraftError]
   PushResult push();
@@ -906,16 +932,7 @@ interface RepoSession {
   [Throws=GitCraftError]
   PushResult force_push(ForcePushPlan plan);
 
-  // The staged changes as input for a commit message. Files that look like secrets, binary
-  // files, lock files and generated files are left out and listed in excluded_paths.
-  [Throws=GitCraftError]
-  CommitMessageInput commit_message_input(CommitMessageOptions options);
-
-  boolean take_dirty();
-  boolean take_graph_dirty();
-  boolean take_worktrees_dirty();
-
-  // Reviews. All of these can block, so call them off the main thread.
+  // --- Reviews (phase 2; see docs/agent-phase2-spec.md) ---
   [Throws=GitCraftError]
   sequence<ReviewBaseCandidate> review_base_candidates([ByRef] ReviewRefChoice branch);
   [Throws=GitCraftError]
