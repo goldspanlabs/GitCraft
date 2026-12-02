@@ -533,6 +533,9 @@ private struct TerminalPaneSurface: NSViewRepresentable {
             let dims = Self.gridDimensions(for: size)
             session.resize(cols: dims.cols, rows: dims.rows)
         }
+        scrollView.session = session
+        scrollView.onFocusOrInput = onFocusOrInput
+        scrollView.registerForDraggedTypes(TerminalDropHandler.supportedPasteboardTypes)
 
         let textView = InteractiveTerminalTextView()
         textView.session = session
@@ -556,7 +559,7 @@ private struct TerminalPaneSurface: NSViewRepresentable {
             width: CGFloat.greatestFiniteMagnitude,
             height: CGFloat.greatestFiniteMagnitude
         )
-        textView.registerForDraggedTypes(TerminalDropHandler.supportedPasteboardTypes)
+        textView.unregisterDraggedTypes()
 
         scrollView.documentView = textView
         return scrollView
@@ -565,6 +568,8 @@ private struct TerminalPaneSurface: NSViewRepresentable {
     func updateNSView(_ scrollView: NSScrollView, context _: Context) {
         scrollView.backgroundColor = backgroundNSColor
         if let resizing = scrollView as? ResizingTerminalScrollView {
+            resizing.session = session
+            resizing.onFocusOrInput = onFocusOrInput
             resizing.onResize = { [weak session] size in
                 guard let session else { return }
                 let dims = Self.gridDimensions(for: size)
@@ -593,11 +598,74 @@ private struct TerminalPaneSurface: NSViewRepresentable {
 }
 
 private final class ResizingTerminalScrollView: NSScrollView {
+    weak var session: PTYSession?
+    var onFocusOrInput: (() -> Void)?
     var onResize: ((NSSize) -> Void)?
+    private var dropHighlightOverlay: TerminalDropHighlightOverlay?
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         onResize?(contentView.bounds.size)
+        dropHighlightOverlay?.frame = bounds
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard TerminalDropHandler.canAcceptDrag(from: sender.draggingPasteboard) else {
+            setDropHighlightVisible(false)
+            return []
+        }
+        setDropHighlightVisible(true)
+        return .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard TerminalDropHandler.canAcceptDrag(from: sender.draggingPasteboard) else {
+            setDropHighlightVisible(false)
+            return []
+        }
+        setDropHighlightVisible(true)
+        return .copy
+    }
+
+    override func draggingExited(_: NSDraggingInfo?) {
+        setDropHighlightVisible(false)
+    }
+
+    override func draggingEnded(_: NSDraggingInfo) {
+        setDropHighlightVisible(false)
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        TerminalDropHandler.canAcceptDrag(from: sender.draggingPasteboard)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        setDropHighlightVisible(false)
+        guard let text = TerminalDropHandler.extractDropText(from: sender.draggingPasteboard),
+              !text.isEmpty
+        else { return false }
+
+        if let documentView {
+            window?.makeFirstResponder(documentView)
+        }
+        onFocusOrInput?()
+        return session?.sendBracketedPaste(text, pressEnter: false) ?? false
+    }
+
+    private func setDropHighlightVisible(_ visible: Bool) {
+        if visible {
+            if let overlay = dropHighlightOverlay {
+                overlay.frame = bounds
+                overlay.isHidden = false
+            } else {
+                let overlay = TerminalDropHighlightOverlay(frame: bounds)
+                addSubview(overlay)
+                dropHighlightOverlay = overlay
+            }
+        } else {
+            dropHighlightOverlay?.removeFromSuperview()
+            dropHighlightOverlay = nil
+        }
     }
 }
 
@@ -617,28 +685,6 @@ private final class InteractiveTerminalTextView: NSTextView {
         window?.makeFirstResponder(self)
         onFocusOrInput?()
         super.mouseDown(with: event)
-    }
-
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        TerminalDropHandler.canAcceptDrag(from: sender.draggingPasteboard) ? .copy : []
-    }
-
-    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        TerminalDropHandler.canAcceptDrag(from: sender.draggingPasteboard) ? .copy : []
-    }
-
-    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        TerminalDropHandler.canAcceptDrag(from: sender.draggingPasteboard)
-    }
-
-    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        guard let text = TerminalDropHandler.extractDropText(from: sender.draggingPasteboard),
-              !text.isEmpty
-        else { return false }
-
-        window?.makeFirstResponder(self)
-        onFocusOrInput?()
-        return session?.sendBracketedPaste(text, pressEnter: false) ?? false
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {

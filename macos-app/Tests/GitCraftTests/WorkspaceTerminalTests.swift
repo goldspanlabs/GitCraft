@@ -353,4 +353,62 @@ final class WorkspaceTerminalTests: XCTestCase {
         XCTAssertFalse(TerminalDropHandler.canAcceptDrag(from: pb))
         XCTAssertNil(TerminalDropHandler.extractDropText(from: pb))
     }
+
+    func testFocusedTerminalRoutesFileDragHitTestToScrollContainer() async throws {
+        await TestWindows.keepOutOfSight()
+        _ = NSApplication.shared
+        let suite = "gitcraft-term-drop-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let root = temporaryFolderURL("gitcraft-term-drop")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repo = try makeTestRepository(at: root.appendingPathComponent("repo", isDirectory: true))
+        let workspace = WorkspaceState(defaults: defaults)
+        XCTAssertTrue(workspace.openRepository(at: URL(fileURLWithPath: RepoTab.canonicalPath(for: repo.path))))
+        let window = try XCTUnwrap(NSApp.windows.first {
+            ($0.windowController as? RepoWindowController)?.tab.repoPath.hasSuffix(root.lastPathComponent + "/repo") == true
+        })
+        defer { window.close() }
+        let controller = try XCTUnwrap(window.windowController as? RepoWindowController)
+        controller.tab.isTerminalTabSelected = true
+
+        func findTerminalTextView(in view: NSView) -> NSTextView? {
+            if let tv = view as? NSTextView, !(tv is NSTextField) { return tv }
+            for sub in view.subviews {
+                if let found = findTerminalTextView(in: sub) { return found }
+            }
+            return nil
+        }
+
+        let deadline = Date().addingTimeInterval(3.0)
+        var foundTV: NSTextView?
+        while Date() < deadline {
+            window.layoutIfNeeded()
+            window.update()
+            if let cv = window.contentView,
+               let tv = findTerminalTextView(in: cv),
+               tv.bounds.width > 10,
+               tv.bounds.height > 10 {
+                foundTV = tv
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
+        let tv = try XCTUnwrap(foundTV)
+        let scrollView = try XCTUnwrap(tv.enclosingScrollView)
+        window.makeFirstResponder(tv)
+        XCTAssertTrue(window.firstResponder === tv)
+        XCTAssertTrue(tv.registeredDraggedTypes.isEmpty)
+        XCTAssertTrue(scrollView.registeredDraggedTypes.contains(.fileURL))
+
+        let frameView = try XCTUnwrap(window.contentView?.superview)
+        var pt = scrollView.convert(NSPoint(x: scrollView.bounds.midX, y: scrollView.bounds.midY), to: frameView.superview)
+        let sel = NSSelectorFromString("_hitTest:dragTypes:")
+        typealias HitFn = @convention(c) (AnyObject, Selector, UnsafeMutablePointer<NSPoint>, NSSet) -> AnyObject?
+        let imp = frameView.method(for: sel)!
+        let fn = unsafeBitCast(imp, to: HitFn.self)
+        let hit = fn(frameView, sel, &pt, NSSet(array: [NSPasteboard.PasteboardType.fileURL.rawValue]))
+        XCTAssertTrue(hit === scrollView)
+    }
 }
