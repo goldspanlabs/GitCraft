@@ -240,6 +240,69 @@ final class ReviewTabModelTests: XCTestCase {
         XCTAssertEqual(shownWhenListed, [true])
     }
 
+    private func scope(_ checkout: String, on branch: String?) -> ReviewScope {
+        ReviewScope(checkout: checkout, branch: branch)
+    }
+
+    func testEachWorkspaceShowsOnlyTheReviewOfItsBranch() async throws {
+        let onTopic = try create(topic)
+        let onOther = try create(other)
+        let model = tabModel()
+        model.setScope(scope("/a", on: "topic"))
+        await model.reload()
+        XCTAssertEqual(model.summaries.map(\.id), [onTopic.id])
+        XCTAssertEqual(model.shownID, onTopic.id)
+        XCTAssertEqual(Set(model.allSummaries.map(\.id)), [onTopic.id, onOther.id])
+
+        // Switching to another workspace on another branch shows that branch's review.
+        model.setScope(scope("/b", on: "other"))
+        XCTAssertEqual(model.summaries.map(\.id), [onOther.id], "at once")
+        XCTAssertEqual(model.shownID, onOther.id)
+
+        // Switching branches inside the same workspace hides the previous branch's review.
+        model.setScope(scope("/a", on: "main"))
+        XCTAssertFalse(model.hasReviews)
+        XCTAssertNil(model.shownID)
+
+        // Detached workspace shows nothing.
+        model.setScope(scope("/c", on: nil))
+        XCTAssertFalse(model.hasReviews)
+        XCTAssertNil(model.shownID)
+    }
+
+    func testAReviewOpenedForAnotherBranchStaysWithItsWorkspaceAndBranch() async throws {
+        let review = try create(other)
+        let model = tabModel()
+        model.setScope(scope("/b", on: "main"))
+        await model.reload()
+        XCTAssertFalse(model.hasReviews, "not shown until opened in this workspace")
+
+        model.claim(review.id)
+        XCTAssertEqual(model.shownID, review.id)
+
+        // Another workspace does not see it.
+        model.setScope(scope("/a", on: "topic"))
+        XCTAssertFalse(model.hasReviews)
+
+        // Switching branches in the same workspace hides it too.
+        model.setScope(scope("/b", on: "topic"))
+        XCTAssertFalse(model.hasReviews)
+
+        // Checking the reviewed branch out in a workspace shows it there.
+        model.setScope(scope("/c", on: "other"))
+        XCTAssertEqual(model.shownID, review.id)
+
+        // Returning to the originating workspace and branch remembers it across reload.
+        let again = tabModel()
+        again.setScope(scope("/b", on: "main"))
+        await again.reload()
+        XCTAssertEqual(again.shownID, review.id, "remembered")
+
+        await again.delete(review.id)
+        let origins = defaults.dictionary(forKey: ReviewTabModel.originsKey)?[session.commonDir()]
+        XCTAssertNil(origins, "a deleted review's origin is forgotten")
+    }
+
     func testNoReviewsMeansNoTab() async {
         let model = tabModel()
         model.isSelected = true

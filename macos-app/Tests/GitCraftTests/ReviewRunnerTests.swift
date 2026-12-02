@@ -694,6 +694,7 @@ final class ReviewRunnerTests: XCTestCase {
         let tab = try RepoTab(url: stand.repo, reviewRunner: runner)
         tab.reviewTab.isSelected = true
         await tab.reviewTab.reload()
+        tab.reviewTab.claim(review.id)
         await tab.reviewTab.show(review.id)
         let comment = try XCTUnwrap(session.readReview(reviewId: review.id).comments.first)
         return (tab, review, comment.id)
