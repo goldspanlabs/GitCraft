@@ -354,6 +354,37 @@ final class WorkspaceTerminalTests: XCTestCase {
         XCTAssertNil(TerminalDropHandler.extractDropText(from: pb))
     }
 
+    func testTerminalDropHandlerExtractsLegacyFilenamesPasteboardAndRejectsInvalidPayloads() {
+        let legacyType = NSPasteboard.PasteboardType("NSFilenamesPboardType")
+        XCTAssertTrue(TerminalDropHandler.supportedPasteboardTypes.contains(legacyType))
+
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+
+        pb.clearContents()
+        pb.setPropertyList(["/tmp/first file.png", "/tmp/second&item.txt"], forType: legacyType)
+        XCTAssertTrue(TerminalDropHandler.canAcceptDrag(from: pb))
+        XCTAssertEqual(
+            TerminalDropHandler.extractDropText(from: pb),
+            "/tmp/first\\ file.png /tmp/second\\&item.txt "
+        )
+
+        pb.clearContents()
+        pb.setPropertyList([String](), forType: legacyType)
+        XCTAssertFalse(TerminalDropHandler.canAcceptDrag(from: pb))
+        XCTAssertNil(TerminalDropHandler.extractDropText(from: pb))
+
+        pb.clearContents()
+        pb.setPropertyList([""], forType: legacyType)
+        XCTAssertFalse(TerminalDropHandler.canAcceptDrag(from: pb))
+        XCTAssertNil(TerminalDropHandler.extractDropText(from: pb))
+
+        pb.clearContents()
+        pb.setData(Data("not-a-plist".utf8), forType: legacyType)
+        XCTAssertFalse(TerminalDropHandler.canAcceptDrag(from: pb))
+        XCTAssertNil(TerminalDropHandler.extractDropText(from: pb))
+    }
+
     func testFocusedTerminalRoutesFileDragHitTestToScrollContainer() async throws {
         await TestWindows.keepOutOfSight()
         _ = NSApplication.shared

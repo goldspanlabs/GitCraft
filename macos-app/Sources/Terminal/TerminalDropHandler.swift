@@ -166,11 +166,7 @@ enum TerminalDropHandler {
         ) {
             return true
         }
-        if let paths = pasteboard.propertyList(forType: legacyFilenamesPasteboardType) as? [String],
-           !paths.isEmpty {
-            return true
-        }
-        return false
+        return !legacyFilePaths(from: pasteboard).isEmpty
     }
 
     private static func readFilePaths(from pasteboard: NSPasteboard) -> [String] {
@@ -180,11 +176,14 @@ enum TerminalDropHandler {
         ) as? [URL], !urls.isEmpty {
             return urls.map { ($0 as NSURL).filePathURL?.path ?? $0.path }
         }
-        if let paths = pasteboard.propertyList(forType: legacyFilenamesPasteboardType) as? [String],
-           !paths.isEmpty {
-            return paths
+        return legacyFilePaths(from: pasteboard)
+    }
+
+    private static func legacyFilePaths(from pasteboard: NSPasteboard) -> [String] {
+        guard let paths = pasteboard.propertyList(forType: legacyFilenamesPasteboardType) as? [String] else {
+            return []
         }
-        return []
+        return paths.filter { !$0.isEmpty }
     }
 
     private static func hasImageData(on pasteboard: NSPasteboard) -> Bool {
