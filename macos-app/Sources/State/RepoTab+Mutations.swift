@@ -617,14 +617,14 @@ extension RepoTab {
                     if target.isLocked {
                         throw GitCraftError.Message(msg: "worktree is locked; unlock it before removing")
                     }
-                    if !force, FileManager.default.fileExists(atPath: canonical),
-                       let targetSession = wasActive ? session : (try? RepoSession(path: canonical)),
-                       let targetStatus = try? targetSession.status(),
-                       !targetStatus.isClean
-                    {
-                        throw GitCraftError.Message(
-                            msg: "'\(canonical)' contains modified or untracked files, use --force to delete it"
-                        )
+                    if !force, FileManager.default.fileExists(atPath: canonical) {
+                        let targetSession = wasActive ? session : try RepoSession(path: canonical)
+                        let targetStatus = try targetSession.status()
+                        if !targetStatus.isClean {
+                            throw GitCraftError.Message(
+                                msg: "'\(canonical)' contains modified or untracked files, use --force to delete it"
+                            )
+                        }
                     }
                     return prepared
                 }.value
