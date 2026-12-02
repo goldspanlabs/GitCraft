@@ -32,6 +32,7 @@ extension RepoTab {
         case newStash
         case addRemote
         case editRemote(RemoteInfo)
+        case startReview(branch: ReviewRefChoice)
 
         var id: String {
             switch self {
@@ -50,6 +51,8 @@ extension RepoTab {
             case .newStash: return "new-stash"
             case .addRemote: return "add-remote"
             case let .editRemote(remote): return "edit-remote-\(remote.name)"
+            case let .startReview(branch):
+                return "review-\(ReviewPreferences.name(of: branch.kind))-\(branch.name)"
             }
         }
     }

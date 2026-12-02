@@ -29,8 +29,62 @@ struct ExpandedDescriptionSheet: View {
 
 struct InspectorView: View {
     @ObservedObject var tab: RepoTab
+    @ObservedObject private var reviews: ReviewTabModel
+    @AppStorage(BottomPanelDefaults.collapsedKey) private var isCollapsed = false
+    @AppStorage(BottomPanelDefaults.maximizedKey) private var isMaximized = false
+
+    init(tab: RepoTab) {
+        self.tab = tab
+        _reviews = ObservedObject(wrappedValue: tab.reviewTab)
+    }
+
+    private var isSingleCommit: Bool {
+        !tab.compareState.isActive && tab.selectedCommits.isEmpty && tab.selectedCommit != nil
+    }
+
+    private var tabs: [BottomPaneTab] {
+        BottomPaneTab.tabs(singleCommit: isSingleCommit, hasReviews: reviews.hasReviews)
+    }
+
+    private var selection: Binding<BottomPaneTab> {
+        Binding(
+            get: {
+                if reviews.isSelected { return .review }
+                return isSingleCommit ? tab.commitPane : .changes
+            },
+            set: { chosen in
+                if chosen == .review {
+                    reviews.beginNavigation()
+                    reviews.isSelected = true
+                } else {
+                    reviews.leave()
+                    if isSingleCommit { tab.commitPane = chosen }
+                }
+            })
+    }
 
     var body: some View {
+        VStack(spacing: 0) {
+            if !tabs.isEmpty {
+                BottomPaneBar(tabs: tabs, selection: selection)
+                Divider()
+            }
+            if reviews.isSelected && reviews.hasReviews {
+                ReviewPaneView(tab: tab)
+            } else {
+                selectionView
+            }
+        }
+        .onChange(of: reviews.hasReviews) {
+            // Without the bar there is nothing to reopen or restore the pane with.
+            if tabs.isEmpty {
+                isCollapsed = false
+                isMaximized = false
+            }
+        }
+    }
+
+    @ViewBuilder private var selectionView: some View {
         if tab.compareState.isActive {
             CompareInspectorView(tab: tab)
         } else if !tab.selectedCommits.isEmpty {
@@ -56,8 +110,6 @@ private struct WorkingChangesInspectorView: View {
         tab.canCommit(autoStage: autoStageOnCommit)
     }
 
-    // This view has no tab strip or maximize button, so a collapsed or maximized panel would
-    // have no way to reopen or restore.
     @AppStorage(BottomPanelDefaults.collapsedKey) private var isCollapsed = false
     @AppStorage(BottomPanelDefaults.maximizedKey) private var isMaximized = false
 
@@ -249,7 +301,8 @@ private struct WorkingChangesInspectorView: View {
 
                 // Commit Composer
                 VStack(alignment: .leading, spacing: 8) {
-                    CommitMessageFields(tab: tab, draft: tab.commitDraft)
+                    CommitMessageFields(
+                        tab: tab, draft: tab.commitDraft, hasStagedChanges: !tab.stagedFiles.isEmpty)
 
                     // Wide: everything on one row. Narrow: options on top, actions below, so
                     // labels never wrap and the Commit button keeps its size.
@@ -303,6 +356,8 @@ private struct WorkingChangesInspectorView: View {
             collapsedUnstagedFolders = []
         }
         .onAppear {
+            // With no review there is no tab bar here to reopen or restore the pane with.
+            guard !tab.hasReviews else { return }
             if isCollapsed { isCollapsed = false }
             if isMaximized { isMaximized = false }
         }
@@ -313,6 +368,7 @@ private struct WorkingChangesInspectorView: View {
 private struct CommitMessageFields: View {
     let tab: RepoTab
     @ObservedObject var draft: CommitDraft
+    let hasStagedChanges: Bool
     @State private var isExpandingDescription = false
 
     /// Writes go through the tab, which tracks whether there is a summary to commit.
@@ -322,20 +378,23 @@ private struct CommitMessageFields: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            TextField("Commit summary…", text: summary)
-                .textFieldStyle(.plain)
-                .lineLimit(1)
-                .onChange(of: draft.summary) { _, newValue in
-                    // Pasted text can carry line breaks; a summary is one line.
-                    if newValue.contains(where: \.isNewline) {
-                        tab.commitSummary = newValue.joinedOntoOneLine
+            HStack(spacing: 6) {
+                TextField("Commit summary…", text: summary)
+                    .textFieldStyle(.plain)
+                    .lineLimit(1)
+                    .onChange(of: draft.summary) { _, newValue in
+                        // Pasted text can carry line breaks; a summary is one line.
+                        if newValue.contains(where: \.isNewline) {
+                            tab.commitSummary = newValue.joinedOntoOneLine
+                        }
                     }
-                }
-                .font(.system(size: 12))
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
-                .inputFieldBox()
-                .accessibilityIdentifier("commit-summary")
+                    .font(.system(size: 12))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .inputFieldBox()
+                    .accessibilityIdentifier("commit-summary")
+                GenerateCommitMessageControls(tab: tab, draft: draft, hasStagedChanges: hasStagedChanges)
+            }
 
             ZStack(alignment: .topLeading) {
                 CommitBodyTextEditor(text: $draft.body)
@@ -368,6 +427,98 @@ private struct CommitMessageFields: View {
                 ExpandedDescriptionSheet(text: $draft.body)
             }
             .inputFieldBox()
+        }
+    }
+}
+
+/// The Generate button and its style menu. Shown disabled, saying why, when a message can't
+/// be written.
+private struct GenerateCommitMessageControls: View {
+    let tab: RepoTab
+    @ObservedObject var draft: CommitDraft
+    let hasStagedChanges: Bool
+    @ObservedObject private var model = AgentModel.shared
+    @ObservedObject private var generation: CommitMessageGeneration
+    @State private var confirmReplace = false
+    @State private var pendingPreset: String?
+
+    init(tab: RepoTab, draft: CommitDraft, hasStagedChanges: Bool) {
+        self.tab = tab
+        self.draft = draft
+        self.hasStagedChanges = hasStagedChanges
+        _generation = ObservedObject(wrappedValue: tab.commitMessageGeneration)
+    }
+
+    private var adapter: AgentAdapter {
+        AgentSettings.adapter(forKey: model.settings.commitMessageAdapter)
+    }
+
+    private var unavailableReason: String? {
+        GenerateAvailability.unavailableReason(
+            enabled: model.isEnabled, hasStagedChanges: hasStagedChanges,
+            probe: model.probe(for: adapter), agent: agentDisplayName(adapter: adapter))
+    }
+
+    var body: some View {
+        HStack(spacing: 2) {
+            // A draft already being made keeps its Cancel button even if AI features are turned off.
+            if generation.isActive {
+                ProgressView().controlSize(.small)
+                Button("Cancel") { tab.cancelCommitMessageGeneration() }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                    .accessibilityIdentifier("cancel-commit-message")
+            } else {
+                Button {
+                    start(preset: nil)
+                } label: {
+                    Image(systemName: "sparkles")
+                }
+                .buttonStyle(.plain)
+                .disabled(unavailableReason != nil)
+                .accessibilityLabel("Generate commit message")
+                .accessibilityIdentifier("generate-commit-message")
+
+                Menu {
+                    ForEach(commitMessagePresets(), id: \.id) { preset in
+                        Button(preset.title) { start(preset: preset.id) }
+                    }
+                    if !model.settings.customPrompt.trimmed.isEmpty {
+                        Button("Custom prompt") { start(preset: AgentSettings.customPresetID) }
+                    }
+                } label: {
+                    Image(systemName: "chevron.down")
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .disabled(unavailableReason != nil)
+                .accessibilityLabel("Commit message style")
+                .accessibilityIdentifier("commit-message-preset")
+            }
+        }
+        // On the row, since a disabled control shows no tooltip of its own.
+        .contentShape(Rectangle())
+        .help(unavailableReason ?? "Write a commit message from the staged changes")
+        // So the button can say that the agent is missing or signed out before it is pressed.
+        // Only with AI features on: checking runs the program.
+        .task(id: "\(model.isEnabled) \(model.settings.commitMessageAdapter)") {
+            if model.isEnabled { _ = await model.ensureProbe(for: adapter) }
+        }
+        .confirmationDialog(
+            "Replace the message you have typed?", isPresented: $confirmReplace
+        ) {
+            Button("Replace", role: .destructive) { tab.generateCommitMessage(presetID: pendingPreset) }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    private func start(preset: String?) {
+        if draft.summary.trimmed.isEmpty && draft.body.trimmed.isEmpty {
+            tab.generateCommitMessage(presetID: preset)
+        } else {
+            pendingPreset = preset
+            confirmReplace = true
         }
     }
 }
@@ -531,6 +682,10 @@ struct DiffPaneContainer: View {
     var previewBaseOid: String? = nil
     var previewStaged: Bool = false
     var onToggleMarkdownPreview: (() -> Void)? = nil
+    /// Cards between the diff's lines.
+    var cards: [DiffCard] = []
+    var cardView: ((String) -> AnyView)? = nil
+    var jump: DiffJump? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -571,7 +726,8 @@ struct DiffPaneContainer: View {
             } else if diffRows.isEmpty {
                 EmptyDiffView(message: emptyMessage)
             } else {
-                DiffTableView(rows: diffRows, revision: diffRevision)
+                DiffTableView(
+                    rows: diffRows, revision: diffRevision, cards: cards, cardView: cardView, jump: jump)
             }
         }
     }

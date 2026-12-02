@@ -190,7 +190,7 @@ final class ShortcutUITests: XCTestCase {
         XCTAssertTrue(appearance.waitForNonExistence(timeout: 10), "⌘W closes Settings")
     }
 
-    func testSettingsHasGeneralAndGitTabs() throws {
+    func testSettingsHasGeneralGitAndAgentsTabs() throws {
         try launch(fixture: FixtureRepository.make())
 
         app.typeKey("w", modifierFlags: .command)
@@ -202,6 +202,10 @@ final class ShortcutUITests: XCTestCase {
 
         selectSettingsTab("Git")
         XCTAssertTrue(app.staticTexts["When pulling"].firstMatch.waitForExistence(timeout: 10))
+
+        // Whether AI features are on depends on this machine, so only the switch is looked for.
+        selectSettingsTab("Agents")
+        XCTAssertTrue(app.element("agents-enable").waitForExistence(timeout: 10))
     }
 
     /// macOS reopens Settings on the tab last used, which another test may have chosen.

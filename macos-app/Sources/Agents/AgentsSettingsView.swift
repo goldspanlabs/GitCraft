@@ -1,0 +1,267 @@
+import AppKit
+import SwiftUI
+
+/// Settings ▸ Agents: turn AI features on, choose how commit messages are written, see which
+/// agents were found and whether they are signed in, and set each one up.
+struct AgentsSettingsView: View {
+    @ObservedObject private var model: AgentModel
+    @State private var showPrivacyNotice = false
+    @State private var showProfiles = false
+    @State private var testResult: [String: String] = [:]
+    @State private var testing: Set<String> = []
+    /// Measured from the form. Starts non-zero so the form is laid out before the first measurement.
+    @State private var contentHeight: CGFloat = 160
+
+    private let adapters: [AgentAdapter] = [.claudeCode, .codex]
+
+    init(model: AgentModel? = nil) {
+        _model = ObservedObject(wrappedValue: model ?? .shared)
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle(isOn: enabledBinding) {
+                    Text("Enable AI features")
+                    if !model.settings.enabled {
+                        Text(
+                            "GitCraft runs the agent programs you already have installed, such as Claude Code or Codex, on this computer. They are only asked to read, never to change your files."
+                        )
+                    }
+                }
+                .accessibilityIdentifier("agents-enable")
+            }
+
+            if model.settings.enabled {
+                commitMessageSection
+                reviewSection
+
+                ForEach(adapters, id: \.self) { adapter in
+                    AgentRow(
+                        adapter: adapter, showsTitle: adapter == adapters.first, model: model,
+                        testResult: testResult[AgentSettings.key(for: adapter)],
+                        isTesting: testing.contains(AgentSettings.key(for: adapter)),
+                        onTest: { test(adapter) })
+                }
+
+                Section {
+                    LabeledContent {
+                        Button("Manage…") { showProfiles = true }
+                    } label: {
+                        Text("Environment profiles")
+                        Text("Proxy addresses and API keys.")
+                    }
+                } header: {
+                    Text("Advanced")
+                }
+            }
+
+            if let error = model.settingsError {
+                Section { Text(error).foregroundStyle(.red).font(.caption) }
+            }
+        }
+        .formStyle(.grouped)
+        // The window is as tall as the form's content, up to a limit past which it scrolls.
+        // The content insets are left out: they move with the window's height, so counting them
+        // resizes the window without end, which crashes AppKit.
+        .onScrollGeometryChange(for: CGFloat.self) { geometry in
+            geometry.contentSize.height.rounded(.up)
+        } action: { _, height in
+            if height > 0 { contentHeight = height }
+        }
+        .frame(width: SettingsLayout.width, height: min(contentHeight, SettingsLayout.maxHeight))
+        .task(id: model.settings.enabled) { await model.checkAgentsIfEnabled() }
+        .sheet(isPresented: $showProfiles) { ProfilesSheet(model: model) }
+        .alert("Before you turn this on", isPresented: $showPrivacyNotice) {
+            Button("Turn On") {
+                model.update {
+                    $0.privacyNoticeAcknowledged = true
+                    $0.enabled = true
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(Self.privacyNotice(agent: commitMessageAgentName))
+        }
+    }
+
+    /// What is shown before AI features are turned on for the first time.
+    static func privacyNotice(agent: String) -> String {
+        "To write a commit message, GitCraft sends your staged changes to \(agent) (you can choose another agent after turning this on), and that agent sends them to its provider under your own account or key. Files that look like secrets, binaries, and lock files are left out. Nothing is sent until you press Generate or Test agent."
+    }
+
+    private var commitMessageSection: some View {
+        Section {
+            Picker("Agent", selection: adapterBinding) {
+                ForEach(adapters, id: \.self) { adapter in
+                    Text(agentDisplayName(adapter: adapter)).tag(AgentSettings.key(for: adapter))
+                }
+            }
+            Picker("Style", selection: presetBinding) {
+                ForEach(commitMessagePresets(), id: \.id) { preset in
+                    Text(preset.title).tag(preset.id)
+                }
+                Text("Custom prompt").tag(AgentSettings.customPresetID)
+            }
+            if model.settings.commitMessagePresetID == AgentSettings.customPresetID {
+                TextEditor(text: customPromptBinding)
+                    .font(.system(size: 12))
+                    .frame(height: 72)
+                    .accessibilityIdentifier("commit-message-custom-prompt")
+                Text(
+                    "This replaces the built-in instruction. GitCraft still asks for a summary and a description. While it is empty, the default style is used."
+                )
+                .font(.caption).foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("Commit messages")
+        }
+    }
+
+    private var reviewSection: some View {
+        Section {
+            Picker("Agent", selection: reviewAdapterBinding) {
+                ForEach(adapters, id: \.self) { adapter in
+                    Text(agentDisplayName(adapter: adapter)).tag(AgentSettings.key(for: adapter))
+                }
+            }
+            .accessibilityIdentifier("review-agent")
+        } header: {
+            Text("Reviews")
+        }
+    }
+
+    private var reviewAdapterBinding: Binding<String> {
+        Binding(
+            get: { model.settings.reviewAdapter },
+            set: { value in model.update { $0.reviewAdapter = value } })
+    }
+
+    private var commitMessageAgentName: String {
+        agentDisplayName(adapter: AgentSettings.adapter(forKey: model.settings.commitMessageAdapter))
+    }
+
+    private var enabledBinding: Binding<Bool> {
+        Binding(
+            get: { model.settings.enabled },
+            set: { on in
+                if on && !model.settings.privacyNoticeAcknowledged {
+                    showPrivacyNotice = true
+                } else {
+                    model.update { $0.enabled = on }
+                }
+            })
+    }
+
+    private var adapterBinding: Binding<String> {
+        Binding(
+            get: { model.settings.commitMessageAdapter },
+            set: { value in model.update { $0.commitMessageAdapter = value } })
+    }
+
+    private var customPromptBinding: Binding<String> {
+        Binding(
+            get: { model.settings.customPrompt },
+            set: { value in model.update { $0.customPrompt = value } })
+    }
+
+    private var presetBinding: Binding<String> {
+        Binding(
+            get: { model.settings.commitMessagePresetID },
+            set: { value in model.update { $0.commitMessagePresetID = value } })
+    }
+
+    /// Runs a tiny commit message request so the person can see the agent work end to end.
+    private func test(_ adapter: AgentAdapter) {
+        let key = AgentSettings.key(for: adapter)
+        testing.insert(key)
+        testResult[key] = nil
+        Task {
+            let result = await AgentTest.run(adapter: adapter, model: model)
+            testResult[key] = result
+            testing.remove(key)
+        }
+    }
+}
+
+/// A fixed, harmless request used by the Test button.
+enum AgentTest {
+    @MainActor
+    static func run(adapter: AgentAdapter, model: AgentModel) async -> String {
+        // A probe that matches the current path and profile, made now if the choice changed.
+        let probe = await model.ensureProbe(for: adapter)
+        // Read after the wait, so the program, model, profile and secrets match.
+        let setting = model.modelSetting(for: adapter)
+        let input = CommitMessageInput(
+            patch: "diff --git a/hello.txt b/hello.txt\n--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-hello\n+hello, world\n",
+            filesChanged: 1, insertions: 1, deletions: 1, truncated: false, excludedPaths: [],
+            branch: "main", recentSubjects: [], guidance: nil)
+        do {
+            let env = try model.environment(for: adapter)
+            let request = buildCommitMessageRequest(
+                adapter: adapter, binaryPath: probe?.binaryPath, input: input,
+                instruction: commitMessagePresets().first?.instruction ?? "", model: setting.model,
+                effort: setting.effort, profileEnv: env.profileEnv, secretEnv: env.secretEnv,
+                timeoutSecs: 120)
+            let id = try model.startRun(request)
+            guard let snapshot = await model.finish(id) else { return "The test did not finish." }
+            switch snapshot.state {
+            case .succeeded:
+                if let text = snapshot.resultText, let draft = try? parseCommitMessageResult(resultText: text) {
+                    return "Worked. It wrote: \(draft.summary)"
+                }
+                return "The agent ran, but its answer could not be read."
+            case .cancelled: return "Cancelled."
+            case .timedOut: return "Timed out."
+            default: return snapshot.error ?? "The agent failed."
+            }
+        } catch {
+            return "Could not start: \(error.localizedDescription)"
+        }
+    }
+}
+
+/// Why a commit message can't be generated right now, or nil when it can be tried.
+enum GenerateAvailability {
+    /// `probe` is nil when the agent has not been checked, which does not stop an attempt.
+    static func unavailableReason(
+        enabled: Bool, hasStagedChanges: Bool, probe: AgentProbe?, agent: String
+    ) -> String? {
+        guard enabled else { return "Turn on AI features in Settings ▸ Agents to write commit messages." }
+        if let probe {
+            if probe.binaryPath == nil { return "\(agent) was not found. Set it up in Settings ▸ Agents." }
+            if probe.auth == .signedOut {
+                return "\(agent) is signed out. Sign in, then press Re-check in Settings ▸ Agents."
+            }
+        }
+        guard hasStagedChanges else {
+            return "Stage some changes first. The message is written from what is staged."
+        }
+        return nil
+    }
+}
+
+/// The words on an agent's state badge.
+enum AgentBadge {
+    /// How the program was found.
+    static func found(via: AgentFoundVia) -> String {
+        switch via {
+        case .customPath: return "At your custom path"
+        case .path: return "On your PATH"
+        case .knownLocation: return "In a usual install folder"
+        case .loginShell: return "Through your login shell"
+        }
+    }
+
+    static func text(probe: AgentProbe?, isChecking: Bool) -> String {
+        // A changed path or profile drops the old result, and nothing is checked until asked.
+        guard let probe else { return isChecking ? "Checking…" : "Not checked" }
+        if probe.binaryPath == nil { return probe.problem == nil ? "Not installed" : "Can't use" }
+        switch probe.auth {
+        case .ready: return "Ready"
+        case .signedOut: return "Signed out"
+        case .configuredByProfile: return "Using key or endpoint"
+        case .cannotTell, .none: return "Can't tell"
+        }
+    }
+}

@@ -1,3 +1,4 @@
+import Combine
 import AppKit
 import SwiftUI
 
@@ -153,6 +154,18 @@ final class RepoTab: ObservableObject, Identifiable {
     @Published var searchQuery = ""
     /// The commit message being typed. Only the composer's fields watch it.
     let commitDraft = CommitDraft()
+    /// Progress of an agent-written commit message. Only the composer's controls watch it.
+    let commitMessageGeneration = CommitMessageGeneration()
+    /// Which saved review the Review tab shows, and its diff.
+    let reviewTab: ReviewTabModel
+    /// Carries this app's review runs.
+    let reviewRunner: ReviewRunner
+    private var runsObserver: AnyCancellable?
+    /// Mirrors `reviewTab.hasReviews`, for the views that only need to know there is a tab.
+    @Published private(set) var hasReviews = false
+    private var reviewsObserver: AnyCancellable?
+    /// Which of a single commit's two views the bottom pane shows.
+    @Published var commitPane = BottomPaneTab.changes
     /// Whether the draft has no summary to commit, the one thing about the message that the
     /// rest of the tab's views depend on.
     @Published private(set) var isCommitSummaryBlank = true
@@ -245,7 +258,7 @@ final class RepoTab: ObservableObject, Identifiable {
     /// The repository's shared Git directory, read when the tab opened. Every checkout of the
     /// repository has the same one, so it still identifies the repository after a linked
     /// worktree has been deleted or pruned.
-    private let commonDir: String
+    let commonDir: String
     /// Set while a switch away from a checkout whose folder disappeared is being prepared.
     private var recoveringMissingCheckout = false
     private var recoveryTask: Task<Void, Never>?
@@ -281,7 +294,7 @@ final class RepoTab: ObservableObject, Identifiable {
         return url.standardizedFileURL.path
     }
 
-    init(url: URL) throws {
+    init(url: URL, reviewRunner: ReviewRunner? = nil) throws {
         let canonical = Self.canonicalPath(for: url.path)
         let session = try RepoSession(path: canonical)
         self.url = URL(fileURLWithPath: canonical)
@@ -291,10 +304,28 @@ final class RepoTab: ObservableObject, Identifiable {
         // Metadata-only lookup avoids running `git status` per checkout on the main actor;
         // `refresh()` fills in dirty counts asynchronously.
         let listed = (try? session.listWorktreeEntries()) ?? []
-        self.worktrees = listed
+        self.worktrees = Self.withoutReviewCopies(listed, commonDir: self.commonDir)
         // Git lists the primary checkout first, so a tab opened on a linked worktree still
         // names the repository after its main folder.
         self.repoPath = listed.first?.path ?? canonical
+        self.reviewTab = ReviewTabModel(session: session)
+        self.reviewRunner = reviewRunner ?? .shared
+        reviewsObserver = reviewTab.$summaries
+            .map { !$0.isEmpty }
+            .removeDuplicates()
+            .sink { [weak self] in self?.hasReviews = $0 }
+        // Copies of the code left by reviews cancelled as the app last quit. Removing them
+        // can take long, so nothing waits for it.
+        Task.detached(priority: .utility) {
+            _ = try? session.removeDiscardedReviewWorktrees()
+        }
+        // A run of this repository ending, whoever started it, changes what its review holds.
+        let repository = self.commonDir
+        runsObserver = self.reviewRunner.ended
+            .filter { $0.repository == repository }
+            .sink { [weak self] _ in
+                Task { await self?.reviewTab.reload(force: true) }
+            }
     }
 
     /// Adds a note below any already showing. The same text again moves that note to the
@@ -581,6 +612,9 @@ final class RepoTab: ObservableObject, Identifiable {
     }
 
     func stopWatcher() {
+        // A commit message being drafted is stopped with the tab, along with its agent run.
+        // A review carries on: the app stays running without its windows.
+        cancelCommitMessageGeneration()
         autoFetchTask?.cancel()
         autoFetchTask = nil
         if let sortObserver {
@@ -648,7 +682,10 @@ final class RepoTab: ObservableObject, Identifiable {
         closeCompare()
         comparableBranchTips = []
         compareDefaultBranch = nil
+        // A draft being written was for the old checkout, and would block this one.
+        cancelCommitMessageGeneration()
         session = next
+        reviewTab.attach(next)
         activeCheckoutPath = canonical
         // Steps name a commit and branch, not a checkout, so they mustn't follow the tab to
         // another worktree that happens to be at the same place.
@@ -748,6 +785,7 @@ final class RepoTab: ObservableObject, Identifiable {
             guard self.session === session else { return }
             worktreesRefreshTask = nil
             if var worktreeList {
+                worktreeList = Self.withoutReviewCopies(worktreeList, commonDir: commonDir)
                 // The shown checkout isn't counted by the sweep: its status already says.
                 if let index = worktreeList.firstIndex(where: { $0.path == activeCheckoutPath }) {
                     worktreeList[index].dirtyCount = UInt32(totalChangesCount)
@@ -833,15 +871,22 @@ final class RepoTab: ObservableObject, Identifiable {
                     loadWorkingDiffSelection()
                 }
 
-                let (branchList, tagList, stashList, remoteList) = try await (
-                    branchesTask,
+                let branchList = try await branchesTask
+                guard self.session === session else { return }
+                branches = branchList
+                refreshCompareBranches(branchList)
+                // As soon as the branches are known: the other lists say nothing about
+                // reviews, and one of them failing must not stop this.
+                let tips = Dictionary(
+                    branchList.map { ($0.fullRef, $0.targetOidHex) }, uniquingKeysWith: { first, _ in first })
+                Task { await reviewTab.reload(branchTips: tips) }
+
+                let (tagList, stashList, remoteList) = try await (
                     tagsTask,
                     stashesTask,
                     remotesTask
                 )
                 guard self.session === session else { return }
-                branches = branchList
-                refreshCompareBranches(branchList)
                 // The core already returns tags newest-created first.
                 tags = tagList
                 stashes = stashList
@@ -851,6 +896,8 @@ final class RepoTab: ObservableObject, Identifiable {
                 guard self.session === session else { return }
                 // A failure after the history arrived leaves it showing as loaded.
                 if historyState == .loading { historyState = .failed }
+                // Whatever failed, the saved reviews can still be read.
+                Task { await reviewTab.reload() }
                 showError(error)
             }
         }

@@ -3,8 +3,6 @@ import SwiftUI
 /// The bottom pane while several commits are selected: what they are.
 struct MultiCommitInspectorView: View {
     @ObservedObject var tab: RepoTab
-    // This view has no tab strip or maximize button, so a collapsed or maximized panel would
-    // have no way to reopen or restore.
     @AppStorage(BottomPanelDefaults.collapsedKey) private var isCollapsed = false
     @AppStorage(BottomPanelDefaults.maximizedKey) private var isMaximized = false
 
@@ -44,6 +42,8 @@ struct MultiCommitInspectorView: View {
         .padding(14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear {
+            // With no review there is no tab bar here to reopen or restore the pane with.
+            guard !tab.hasReviews else { return }
             if isCollapsed { isCollapsed = false }
             if isMaximized { isMaximized = false }
         }

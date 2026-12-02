@@ -12,9 +12,10 @@ GitCraft is a native macOS Git client. Git work happens in a Rust core; the UI i
   - `src/graph/` — commit graph traversal, lane layout, ref/branch/tag queries, and commit detail (`mod.rs`, `lanes.rs`, `refs.rs`, `detail.rs`).
   - `src/gitcraft_core.udl` — UniFFI interface definition. The Swift bindings are generated from it.
   - `src/bin/uniffi-bindgen` — binary used to generate the bindings.
+  - `src/review/` — branch reviews: the data model and file store, prompts and parsing, the review worktree and its safety checks, run lifecycle, exports. `src/agents/` runs the agent programs.
   - `tests/` — Rust integration tests (with shared helpers in `tests/common/mod.rs`).
 - `macos-app/` — Swift package for the app.
-  - `Sources/` — UI and state organized by feature (`App/`, `State/`, `Graph/`, `Sidebar/`, `Inspector/`, `Sheets/`, `Components/`, `Settings/`).
+  - `Sources/` — UI and state organized by feature (`App/`, `State/`, `Graph/`, `Sidebar/`, `Inspector/`, `Sheets/`, `Components/`, `Settings/`, `Agents/`, `Review/`).
   - `Sources/Generated/` — **generated, gitignored. Do not edit or commit.** Regenerate with `make bindings`.
   - `Tests/` — Swift unit tests. `UITests/` — XcodeGen project for UI tests.
 - `.githooks/` — local git hooks (see below).
@@ -32,6 +33,7 @@ Run from the repository root.
 | Rust lint | `cargo clippy --manifest-path rust-core/Cargo.toml --all-targets -- -D warnings` | Warnings are errors |
 | Regenerate bindings | `make bindings` | Required after changing `gitcraft_core.udl` |
 | Swift tests | `make test-swift` | Builds Rust and regenerates bindings first. macOS only |
+| Swift tests, filtered | `cd macos-app && swift test -Xswiftc "-I$PWD/Sources/Generated" -Xcc "-fmodule-map-file=$PWD/Sources/Generated/gitcraft_coreFFI.modulemap" -Xlinker "-L$PWD/../rust-core/target/release" --filter ReviewRunnerTests` | Much faster while working. Run `make bindings` first, and again after Rust changes. Never pass `SWIFT_FLAGS` to `make`: it replaces the include paths. macOS only |
 | Full app bundle | `make` | Produces `build/GitCraft.app`. macOS only |
 | UI tests | `make ui-tests` | Needs `xcodegen` and `xcodebuild`. macOS only |
 
@@ -57,6 +59,10 @@ These only run after you enable them with `git config core.hooksPath .githooks`.
 - **Swift:** match the existing patterns in the file you're editing.
 
 ## Things to be careful about
+
+- **Branch reviews** (`rust-core/src/review/`, `macos-app/Sources/Review/`). A review is a set of files under `<git-common-dir>/gitcraft/`, shared by a repository's linked worktrees. Never stage, commit, or write to that folder by hand, and never put anything under it into a test fixture that is committed. The agent runs in a temporary worktree under `gitcraft/worktrees/` with checks that the run changed nothing: do not weaken `verify_review_worktree` or run Git in a review worktree outside it. Text from the repository, from replies, and from instructions goes into prompts only as quoted data blocks. A test that shows a window, directly or through the app, must call `TestWindows.keepOutOfSight()` first. While working, run filtered Swift tests rather than the whole suite (see the table above). The design is in `docs/agent-phase2-spec.md`; what is still open is in `docs/agent-open-items.md`.
+
+- **Secrets and the agent features.** Never put a real credential in the code, tests, fixtures, docs, or logs. Test secrets must be obvious fakes. Secrets reach the core only per run (`RunRequest.secret_env`, read from the Keychain by `AgentModel`) and are never stored by the core. Agent profile files (`agents.json`) hold no secret values. Service tokens (GitHub and the like) are never given to an agent. Where the Swift code needs a secret store in tests, use `InMemoryAgentSecretStore`.
 
 - Don't edit `Sources/Generated/` by hand. Change the UDL or the Rust code and regenerate.
 - Destructive Git operations (discard, hard reset, force push, amend on pushed commits) need explicit user confirmation and a clear test. Check the flow end to end, including staged and untracked state.

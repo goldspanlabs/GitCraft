@@ -1,5 +1,7 @@
 #![allow(clippy::empty_line_after_doc_comments)]
 
+mod agents;
+mod commit_message;
 mod compare;
 mod diff;
 mod git_cli;
@@ -8,13 +10,47 @@ mod highlight;
 mod markdown;
 mod models;
 mod ops;
+mod review;
 mod status;
 mod validation;
 mod watcher;
 mod worktree;
 
+pub use agents::interface::{
+    agent_binary_name, agent_display_name, agent_install_hint, agent_sign_in_command,
+    build_commit_message_request, commit_message_presets, parse_commit_message_result, probe_agent,
+    resolve_agent_model, stop_agent_probes,
+};
+pub use agents::tasks::commit_message::{
+    CommitMessageDraft, CommitMessageInput, CommitMessageOptions, CommitMessagePreset,
+};
+pub use agents::tasks::review::ReviewRunOptions;
+pub use agents::AgentSupervisor;
+pub use agents::{
+    AgentAdapter, AgentAuthState, AgentError, AgentFoundVia, AgentListedModel, AgentModelSetting,
+    AgentModelTier, AgentProbe, AgentTaskKind, EnvVar, RunEvent, RunEventKind, RunRequest,
+    RunSnapshot, RunState,
+};
 pub use models::*;
 pub use ops::{clone_repository, init_repository};
+pub use review::{
+    context::{
+        ReviewBaseCandidate, ReviewBlockSize, ReviewContextPreview, ReviewExcludedFile, ReviewPlan,
+        ReviewPlanProblem, ReviewRefChoice, ReviewRefKind, ReviewSizeLevel,
+    },
+    interface::NewReviewComment,
+    lifecycle::{PreparedReviewRun, ReviewLeftoverWorktree, ReviewRunResult},
+    view::{ReviewBranchState, ReviewChanges, ReviewPlacedComment, ReviewView, ReviewViewFile},
+    worktree_run::{ReviewTamperCheck, ReviewTamperFailure},
+    FinishedReview, Review, ReviewAgent, ReviewAnchor, ReviewBranchKind, ReviewComment,
+    ReviewCommentCheck, ReviewCommentOrigin, ReviewCommentPatch, ReviewCommentStatus,
+    ReviewConversation, ReviewCounts, ReviewDecision, ReviewDepth, ReviewDetail, ReviewDiffRow,
+    ReviewFocusToggles, ReviewInstruction, ReviewIntent, ReviewIntentSource, ReviewMessage,
+    ReviewMessageKind, ReviewMessageRole, ReviewMessageState, ReviewPhase, ReviewPointer,
+    ReviewProblem, ReviewProposal, ReviewProposalKind, ReviewProposalState, ReviewReport,
+    ReviewResolver, ReviewRun, ReviewRunKind, ReviewRunOutcome, ReviewSettings, ReviewSeverity,
+    ReviewSnapshotKey, ReviewState, ReviewSummary, ReviewViewedFile,
+};
 pub use worktree::WorktreeInfo;
 
 /// Checks whether the `git` CLI is installed, runnable and recent enough.
@@ -78,6 +114,8 @@ fn mutation_lock_for(common_dir: PathBuf) -> Arc<Mutex<()>> {
 pub struct RepoSession {
     pub(crate) path: PathBuf,
     pub(crate) git_dir: PathBuf,
+    /// The shared Git directory, resolved while the checkout is certainly there.
+    common_dir: String,
     pub(crate) sync_repo: gix::ThreadSafeRepository,
     mutation_lock: Arc<Mutex<()>>,
     dirty: Arc<AtomicBool>,
@@ -105,9 +143,7 @@ impl RepoSession {
     /// repository reports the same value, so it identifies the repository itself and stays
     /// valid after a linked worktree is deleted or pruned.
     pub fn common_dir(&self) -> String {
-        validation::canonical_or_given(self.sync_repo.to_thread_local().common_dir())
-            .to_string_lossy()
-            .into_owned()
+        self.common_dir.clone()
     }
 
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, GitCraftError> {
@@ -139,9 +175,15 @@ impl RepoSession {
             },
         );
         highlight::prewarm();
+        // A linked worktree's own spelling of it goes through the worktree's git directory,
+        // which is gone once the worktree is removed.
+        let resolved_common_dir = validation::canonical_or_given(&common_dir)
+            .to_string_lossy()
+            .into_owned();
         Ok(Self {
             path,
             git_dir,
+            common_dir: resolved_common_dir,
             sync_repo,
             mutation_lock: mutation_lock_for(common_dir),
             dirty,

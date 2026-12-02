@@ -7,19 +7,36 @@ enum SettingsLayout {
     static let maxHeight: CGFloat = 560
 }
 
-/// Contents of the app's Settings window (GitCraft ▸ Settings… / ⌘,): General and Git tabs.
+/// Contents of the app's Settings window (GitCraft ▸ Settings… / ⌘,): General, Git and Agents tabs.
 struct SettingsView: View {
+    /// Which tab is showing, so another window can open Settings on one.
+    static let tabKey = "settingsTab"
+    static let generalTab = "general"
+    static let gitTab = "git"
+    static let agentsTab = "agents"
+    static let githubTab = "github"
+
+    @AppStorage(SettingsView.tabKey) private var selectedTab = SettingsView.generalTab
     @AppStorage(AppearancePreference.storageKey)
     private var appearanceRaw = AppearancePreference.system.rawValue
 
     var body: some View {
-        TabView {
+        TabView(selection: $selectedTab) {
             GeneralSettingsView()
                 .tabItem { Label("General", systemImage: "gearshape") }
+                .tag(Self.generalTab)
             GitSettingsView()
                 .tabItem { Label("Git", systemImage: "arrow.triangle.branch") }
+                .tag(Self.gitTab)
+            AgentsSettingsView()
+                .tabItem { Label("Agents", systemImage: "sparkles") }
+                // A container of its own, so the identifier does not replace the controls' ones.
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("agents-settings")
+                .tag(Self.agentsTab)
             GitHubSettingsView()
                 .tabItem { Label("GitHub", systemImage: "person.crop.circle") }
+                .tag(Self.githubTab)
         }
         .preferredColorScheme((AppearancePreference(rawValue: appearanceRaw) ?? .system).colorScheme)
     }

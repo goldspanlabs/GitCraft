@@ -83,10 +83,6 @@ private struct ActiveTabBottomPanelItems: View {
     @AppStorage(BottomPanelDefaults.maximizedKey) private var isMaximized = false
 
     var body: some View {
-        // Only a selected commit's inspector can be collapsed or maximized; the working-changes
-        // inspector has neither control.
-        let hasCommit = tab.selectedCommit != nil
-
         Button(isMaximized ? "Restore Bottom Panel Size" : "Maximize Bottom Panel") {
             withAnimation(BottomPanelDefaults.animation) {
                 // Same steps as the pane header's button: a collapsed pane reopens first.
@@ -98,7 +94,7 @@ private struct ActiveTabBottomPanelItems: View {
             }
         }
         .keyboardShortcut("m", modifiers: [.command, .shift])
-        .disabled(!hasCommit)
+        .disabled(!tab.canResizeBottomPanel)
 
         Button(isCollapsed ? "Show Bottom Panel" : "Hide Bottom Panel") {
             withAnimation(BottomPanelDefaults.animation) {
@@ -107,6 +103,6 @@ private struct ActiveTabBottomPanelItems: View {
             }
         }
         .keyboardShortcut("j", modifiers: .command)
-        .disabled(!hasCommit)
+        .disabled(!tab.canResizeBottomPanel)
     }
 }

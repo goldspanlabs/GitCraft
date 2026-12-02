@@ -726,6 +726,29 @@ fn remove_worktree_works_in_bare_backed_repository_from_removed_session() {
     assert_eq!(remaining[0].path, wt2_path);
 }
 
+/// The path a session holds must outlive its checkout: a review run started from a linked
+/// worktree is saved through it after the worktree is removed.
+#[test]
+fn common_dir_stays_valid_after_the_sessions_worktree_is_removed() {
+    let repo = repo_with_commit();
+    let linked_parent = tempfile::tempdir().unwrap();
+    let linked = linked_parent.path().join("gone");
+    run_git(
+        repo.path(),
+        &["worktree", "add", "-b", "gone", linked.to_str().unwrap()],
+    );
+    let session = RepoSession::new(linked.to_str().unwrap().into()).unwrap();
+    let before = session.common_dir();
+
+    run_git(
+        repo.path(),
+        &["worktree", "remove", linked.to_str().unwrap()],
+    );
+
+    assert_eq!(session.common_dir(), before);
+    assert!(std::path::Path::new(&session.common_dir()).is_dir());
+}
+
 #[test]
 fn common_dir_identifies_the_repository_across_checkouts() {
     let repo = repo_with_commit();

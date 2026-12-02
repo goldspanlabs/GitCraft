@@ -4,6 +4,10 @@ import XCTest
 
 /// Selecting several commits and squashing them, against a real repository.
 final class SquashTabTests: XCTestCase {
+    override func setUp() async throws {
+        await TestWindows.keepOutOfSight()
+    }
+
     private var root: URL!
     private var repo: URL!
 

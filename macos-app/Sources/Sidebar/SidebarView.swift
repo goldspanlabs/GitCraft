@@ -821,6 +821,9 @@ private struct LocalBranchRowView: View {
             entries.append(.separator)
         }
         entries.append(tab.branchCompareMenuItem(branch))
+        if let review = tab.reviewMenuItem(branch) {
+            entries.append(review)
+        }
         entries.append(.separator)
         entries.append(.item("New Branch…") {
             tab.presentNewBranch(startPoint: branch.name)
@@ -861,6 +864,7 @@ private struct RemoteBranchRowView: View {
                     tab.checkoutBranch(branch.name)
                 },
                 tab.branchCompareMenuItem(branch),
+            ] + [tab.reviewMenuItem(branch)].compactMap { $0 } + [
                 .item("New Branch…") {
                     tab.presentNewBranch(startPoint: branch.name)
                 },

@@ -128,14 +128,24 @@ pub(crate) fn contains_path(repo: &Path, path: &str) -> Result<bool, GitCraftErr
 }
 
 /// Lists worktrees with their dirty counts. The checkout at `skip` is not queried and keeps a
-/// count of zero.
-pub(crate) fn list(repo: &Path, skip: Option<&Path>) -> Result<Vec<WorktreeInfo>, GitCraftError> {
+/// count of zero, and neither is one under `untouched`: a review's copy of the code, where an
+/// agent works and where Git is run only after its checks (`verify_review_worktree`).
+pub(crate) fn list(
+    repo: &Path,
+    skip: Option<&Path>,
+    untouched: Option<&Path>,
+) -> Result<Vec<WorktreeInfo>, GitCraftError> {
     let mut worktrees = list_entries(repo)?;
     // Git lists resolved paths, so the skipped one is compared in the same form.
     let skip = skip.map(canonical_or_given);
     let fill_dirty = |worktree: &mut WorktreeInfo| {
         let checkout = Path::new(&worktree.path);
-        if !worktree.is_prunable && Some(checkout) != skip.as_deref() && checkout.is_dir() {
+        let untouched = untouched.is_some_and(|root| checkout.starts_with(root));
+        if !worktree.is_prunable
+            && !untouched
+            && Some(checkout) != skip.as_deref()
+            && checkout.is_dir()
+        {
             worktree.dirty_count = dirty_count(checkout);
         }
     };

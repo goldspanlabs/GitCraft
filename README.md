@@ -34,6 +34,8 @@
 ## Features
 
 - **Drag and drop Git actions:** Drag a single unpublished commit between history rows to preview and reorder linear HEAD history. Drag branches onto HEAD to merge (hold Option to rebase), commits onto Working Changes or HEAD to cherry-pick, and consecutive commits onto their oldest commit to squash (Option to fixup). Drop a commit or branch onto the Local Branches or Tags heading to create a ref. Actions open a review sheet before changing Git.
+- **AI commit messages (optional, off by default):** Draft a commit message from your staged changes with the Claude Code or Codex you already have installed. GitCraft runs them locally and read-only, discovers them automatically, and never commits for you. Set it up under Settings ▸ Agents.
+- **AI branch review (optional, off by default):** Ask Claude Code or Codex to review a branch against a base, read its comments on the lines of the diff, reply to them, resolve them, and copy the open ones as a prompt for your coding agent. The review runs in a separate copy of the code, so your files and checked-out branch are never touched, and nothing is posted anywhere. Set it up under Settings ▸ Agents, then right-click a branch and choose Review.
 - **Basic Features:** Everyday Git workflows alongside merge, rebase, cherry-pick, revert, reset, squash, stashes, and tags.
 - **Undo & Redo for most local Git actions:** Undo or redo changes (`⌘Z` / `⇧⌘Z`), including commits, merges, rebases, resets, cherry-picks, and branch or tag updates.
 - **First-class Git worktrees:** Create, lock, prune, and switch between linked worktrees with live dirty counts across sibling checkouts.
