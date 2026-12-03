@@ -32,45 +32,53 @@ struct PersistentVSplit<Top: View, Bottom: View>: View {
             let expandedHeight = min(max(targetHeight, minBottom), maxBottom)
             let bottomHeight = isCollapsed ? BottomPanelDefaults.collapsedHeight : expandedHeight
 
-            VStack(spacing: 0) {
-                top()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipped()
+            ZStack(alignment: .bottom) {
+                VStack(spacing: 0) {
+                    top()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipped()
+                        .allowsHitTesting(!isMaximized)
+                        .accessibilityHidden(isMaximized)
 
-                Divider()
-                    .overlay {
-                        // Wider invisible grab area around the 1pt line. It stays active while
-                        // collapsed so the panel can be dragged back open.
-                        if !isMaximized {
-                            Color.clear
-                                .frame(height: 9)
-                                .contentShape(Rectangle())
-                                .onHover { inside in
-                                    if inside { NSCursor.resizeUpDown.push() } else { NSCursor.pop() }
-                                }
-                                .gesture(
-                                    DragGesture(minimumDistance: 0, coordinateSpace: .global)
-                                        .onChanged { value in
-                                            handleDrag(
-                                                translation: value.translation.height,
-                                                currentHeight: bottomHeight,
-                                                maxBottom: maxBottom
-                                            )
-                                        }
-                                        .onEnded { _ in dragStartHeight = nil }
-                                )
+                    Divider()
+                        .overlay {
+                            // Wider invisible grab area around the 1pt line. It stays active while
+                            // collapsed so the panel can be dragged back open.
+                            if !isMaximized {
+                                Color.clear
+                                    .frame(height: 9)
+                                    .contentShape(Rectangle())
+                                    .onHover { inside in
+                                        if inside { NSCursor.resizeUpDown.push() } else { NSCursor.pop() }
+                                    }
+                                    .gesture(
+                                        DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                                            .onChanged { value in
+                                                handleDrag(
+                                                    translation: value.translation.height,
+                                                    currentHeight: bottomHeight,
+                                                    maxBottom: maxBottom
+                                                )
+                                            }
+                                            .onEnded { _ in dragStartHeight = nil }
+                                    )
+                            }
                         }
-                    }
+                        .accessibilityHidden(isMaximized)
 
-                // The layout never changes when maximizing: the top pane keeps its size and the
-                // bottom pane grows upward, over it, to fill the whole split. That way nothing
-                // of the top pane (or the divider) peeks out above the pane's tab strip.
+                    Color.clear
+                        .frame(height: bottomHeight)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+
+                // The layout never changes when maximizing: the top pane keeps its size in the
+                // underlying VStack while the bottom pane grows upward over it to fill the split.
                 bottom()
                     .frame(maxWidth: .infinity)
                     .frame(height: isMaximized ? geo.size.height : bottomHeight, alignment: .top)
                     .background(isMaximized ? Color(nsColor: .windowBackgroundColor) : Color.clear)
                     .clipped()
-                    .frame(height: bottomHeight, alignment: .bottom)
             }
         }
     }
