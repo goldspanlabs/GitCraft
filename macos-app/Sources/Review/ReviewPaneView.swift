@@ -245,19 +245,9 @@ struct ReviewPaneView: View {
             }
             if let view, !view.detail.comments.isEmpty || ReviewResults.currentDecision(view.detail) != nil {
                 copyButton(view)
-                copyMarkdownButton(view)
             }
             if let view, view.branch == .moved || isLookingAtChanges || sinceReason != nil {
                 sinceButton
-            }
-            if let view, ReviewResults.canFinish(view.detail) {
-                if view.detail.review.branchKind == .local {
-                    localMarkReadyButton(view)
-                } else {
-                    Button("Finish Review…") { openFinishSheet() }
-                        .help("Submit review decision (Approve, Request changes, or Comment)")
-                        .accessibilityIdentifier("review-finish")
-                }
             }
             if let status = runStatus, let key = runKey {
                 ReviewRunButton(
@@ -266,7 +256,7 @@ struct ReviewPaneView: View {
                     onCancel: { runner.cancel(key) })
             }
             Menu {
-                if let view, ReviewResults.canFinish(view.detail), view.detail.review.branchKind == .local {
+                if let view, ReviewResults.canFinish(view.detail) {
                     Button("Finish Review…") { openFinishSheet() }
                         .accessibilityIdentifier("review-finish")
                 }
@@ -394,18 +384,6 @@ struct ReviewPaneView: View {
         .accessibilityIdentifier("review-send-to-terminal")
     }
 
-    private func localMarkReadyButton(_ view: ReviewView) -> some View {
-        let isReady = view.detail.phase == .ready
-        return Button {
-            Task { _ = await reviews.markLocalReady(reviewID: view.detail.review.id) }
-        } label: {
-            Label(isReady ? "Ready" : "Mark Ready", systemImage: isReady ? "checkmark.circle.fill" : "checkmark.circle")
-        }
-        .disabled(reviews.isFinishing || isReady)
-        .help(isReady ? "This local review is marked ready" : "Mark this local review ready")
-        .accessibilityIdentifier("review-mark-ready")
-    }
-
     private func copyButton(_ view: ReviewView) -> some View {
         let anyOpen = view.detail.comments.contains { $0.status == .open }
         let copied = reviews.copiedID == view.detail.review.id && reviews.copiedKind == .prompt
@@ -417,20 +395,6 @@ struct ReviewPaneView: View {
             ? "Copies the unresolved comments as instructions for a coding agent"
             : "Every comment is resolved.")
         .accessibilityIdentifier("review-copy-prompt")
-    }
-
-    private func copyMarkdownButton(_ view: ReviewView) -> some View {
-        let anyOpen = view.detail.comments.contains { $0.status == .open }
-        let decided = ReviewResults.currentDecision(view.detail) != nil
-        let copied = reviews.copiedID == view.detail.review.id && reviews.copiedKind == .markdown
-        return Button(copied ? "Copied" : "Copy as Markdown") {
-            Task { await reviews.copyMarkdown() }
-        }
-        .disabled(!anyOpen && !decided)
-        .help(anyOpen || decided
-            ? "Copies the unresolved comments and your decision as Markdown"
-            : "Every comment is resolved.")
-        .accessibilityIdentifier("review-copy-markdown")
     }
 
     @ViewBuilder private func decisionLine(_ view: ReviewView) -> some View {
