@@ -180,7 +180,10 @@ enum TerminalDropHandler {
     }
 
     private static func legacyFilePaths(from pasteboard: NSPasteboard) -> [String] {
-        guard let paths = pasteboard.propertyList(forType: legacyFilenamesPasteboardType) as? [String] else {
+        guard let data = pasteboard.data(forType: legacyFilenamesPasteboardType),
+              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+              let paths = plist as? [String]
+        else {
             return []
         }
         return paths.filter { !$0.isEmpty }

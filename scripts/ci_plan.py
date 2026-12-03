@@ -70,23 +70,16 @@ def test_counts():
 # Measured CI durations (seconds) per UI test class, used to balance shards evenly.
 # Classes not listed here fall back to test_count * 12s.
 CLASS_WEIGHTS = {
-    "DragDropUITests": 229,
     "ShortcutUITests": 197,
-    "WorktreeUITests": 185,
     "RemoteUITests": 111,
     "ConfirmationUITests": 101,
     "AgentSettingsUITests": 79,
     "AgentCommitMessageUITests": 72,
     "RepositoryStateUITests": 72,
     "RepositoryMenuUITests": 67,
-    "MergeRebaseUITests": 66,
-    "StashUITests": 66,
-    "MergeTypeUITests": 54,
     "ConflictUITests": 49,
-    "BranchUITests": 49,
     "DiscardAllUITests": 44,
     "StagingUITests": 41,
-    "BranchDeleteUITests": 39,
     "SquashUITests": 35,
     "CommitGatingUITests": 29,
     "IgnoreAndWatchUITests": 29,

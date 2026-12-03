@@ -86,7 +86,7 @@ final class WorktreeTabTests: XCTestCase {
             repoPath: "/Users/me/code/GitCraft",
             suffix: "   "
         )
-        XCTAssertEqual(fallback, "/Users/me/code/GitCraft-worktree")
+        XCTAssertEqual(fallback, "/Users/me/code/GitCraft-workspace")
     }
 
     @MainActor

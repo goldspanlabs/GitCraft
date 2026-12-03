@@ -15,63 +15,6 @@ final class RemoteUITests: XCTestCase {
         if let fixture { try? FileManager.default.removeItem(at: fixture.root) }
     }
 
-    // MARK: Remote branches
-
-    func testOriginFolderCanBeCollapsedAndExpanded() throws {
-        try launch(fixture: FixtureRepository.make(twoBranches: true, bareRemote: true))
-        let remoteFeature = element("branch-row:origin/\(FixtureRepository.featureBranch)")
-        let originFolder = app.staticTexts["origin"].firstMatch
-        XCTAssertTrue(originFolder.waitForExistence(timeout: 60), "the origin folder is listed")
-        XCTAssertFalse(remoteFeature.exists, "remote folders start collapsed")
-
-        originFolder.click()
-        XCTAssertTrue(remoteFeature.waitForExistence(timeout: 10), "clicking origin expands its remote branches")
-
-        originFolder.click()
-        XCTAssertTrue(
-            wait(for: remoteFeature, toSatisfy: "exists == false", timeout: 10),
-            "clicking origin again collapses it"
-        )
-    }
-
-    func testDeletingARemoteBranchKeepsTheLocalOne() throws {
-        try launch(fixture: FixtureRepository.make(twoBranches: true, bareRemote: true))
-        let featureBefore = try fixture.commitID(FixtureRepository.featureBranch)
-        XCTAssertNotNil(fixture.remoteCommitID("refs/heads/\(FixtureRepository.featureBranch)"))
-
-        let remoteRow = element("branch-row:origin/\(FixtureRepository.featureBranch)")
-        let originFolder = app.staticTexts["origin"].firstMatch
-        XCTAssertTrue(originFolder.waitForExistence(timeout: 60), "the origin folder is listed")
-        originFolder.click()
-        XCTAssertTrue(remoteRow.waitForExistence(timeout: 10), "the remote branch is listed once origin is expanded")
-        rightClick(remoteRow)
-        let item = app.menuItems["Delete 'origin/\(FixtureRepository.featureBranch)'…"]
-        XCTAssertTrue(item.waitForExistence(timeout: 10))
-        item.click()
-
-        let confirm = app.sheets.buttons["Delete"]
-        XCTAssertTrue(confirm.waitForExistence(timeout: 10), "deleting a remote branch asks first")
-        XCTAssertNotNil(
-            fixture.remoteCommitID("refs/heads/\(FixtureRepository.featureBranch)"),
-            "nothing is deleted while the dialog is open"
-        )
-        confirm.click()
-
-        XCTAssertTrue(
-            waitUntil(timeout: 30) {
-                self.fixture.remoteCommitID("refs/heads/\(FixtureRepository.featureBranch)") == nil
-            },
-            "the branch is deleted on the remote"
-        )
-        XCTAssertEqual(
-            try fixture.commitID(FixtureRepository.featureBranch),
-            featureBefore,
-            "the local branch is kept where it was"
-        )
-        XCTAssertTrue(wait(for: remoteRow, toSatisfy: "exists == false", timeout: 20), "the remote row goes away")
-        XCTAssertTrue(element("branch-row:\(FixtureRepository.featureBranch)").exists, "the local row stays")
-    }
-
     // MARK: Commit and Push
 
     func testCommitAndPushPushesTheNewCommit() throws {
@@ -213,75 +156,6 @@ final class RemoteUITests: XCTestCase {
             "the pull failure is explained too: \(toast.debugDescription)"
         )
         XCTAssertEqual(try fixture.commitID("HEAD"), headBefore)
-    }
-
-    // MARK: Remote modal & context menus
-
-    func testRemotesHeaderMenuAddsRemoteAndTestsConnection() throws {
-        let fixture = try FixtureRepository.make(bareRemote: true)
-        let remotePath = fixture.remotePath
-        try fixture.git(["remote", "remove", "origin"])
-        try launch(fixture: fixture)
-
-        XCTAssertTrue(app.staticTexts["LOCAL BRANCHES"].waitForExistence(timeout: 60))
-        let remotesHeader = app.staticTexts["REMOTES"]
-        XCTAssertTrue(remotesHeader.waitForExistence(timeout: 10))
-        rightClick(remotesHeader)
-
-        // The menu bar's Repository ▸ Add Remote… has the same title, so take the one in the
-        // open context menu.
-        let addItem = openMenuItem("Add Remote…", in: app)
-        XCTAssertTrue(addItem.exists)
-        XCTAssertFalse(app.menuItems["Manage Remotes…"].exists)
-        addItem.click()
-
-        XCTAssertTrue(app.staticTexts["Add new remote repository reference"].waitForExistence(timeout: 10))
-        let urlField = app.textFields["Git Repository URL"]
-        XCTAssertTrue(urlField.waitForExistence(timeout: 10))
-        urlField.click()
-        urlField.typeText(remotePath)
-
-        app.buttons["Test Connection"].click()
-        XCTAssertTrue(app.staticTexts["Connection succeeded"].waitForExistence(timeout: 20))
-
-        app.buttons["Add New Remote"].click()
-        XCTAssertTrue(
-            waitUntil(timeout: 20) { (try? fixture.git(["remote"]))?.contains("origin") == true },
-            "adding via the modal records the remote"
-        )
-    }
-
-    func testRemoteRowContextMenuItemsAndEditDeleteFlow() throws {
-        let fixture = try FixtureRepository.make(twoBranches: true, bareRemote: true)
-        try launch(fixture: fixture)
-
-        let originFolder = app.staticTexts["origin"].firstMatch
-        XCTAssertTrue(originFolder.waitForExistence(timeout: 60))
-        rightClick(originFolder)
-
-        XCTAssertTrue(app.menuItems["Fetch origin"].waitForExistence(timeout: 10))
-        XCTAssertTrue(app.menuItems["Edit origin"].exists)
-        XCTAssertTrue(app.menuItems["Remove origin…"].exists)
-        XCTAssertTrue(app.menuItems["Fetch Origin Automatically"].exists)
-        XCTAssertTrue(app.menuItems["Add New Remote…"].exists)
-
-        app.menuItems["Edit origin"].click()
-        XCTAssertTrue(app.staticTexts["Edit URL of the remote repository"].waitForExistence(timeout: 10))
-        let editButton = app.buttons["Edit"]
-        XCTAssertTrue(editButton.exists)
-        XCTAssertFalse(editButton.isEnabled, "Edit stays disabled until a field changes")
-        app.buttons["Cancel"].click()
-
-        rightClick(originFolder)
-        app.menuItems["Remove origin…"].click()
-        let confirmRemove = app.sheets.buttons["Remove"]
-        XCTAssertTrue(confirmRemove.waitForExistence(timeout: 10))
-        confirmRemove.click()
-
-        XCTAssertTrue(
-            waitUntil(timeout: 20) { (try? fixture.git(["remote"])) == "" },
-            "confirming Remove origin removes the remote"
-        )
     }
 
     // MARK: Helpers

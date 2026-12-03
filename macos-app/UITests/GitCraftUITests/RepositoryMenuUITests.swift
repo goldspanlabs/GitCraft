@@ -44,7 +44,7 @@ final class RepositoryMenuUITests: XCTestCase {
 
         repoMenu.click()
         repoMenu.menuItems["New Worktree…"].click()
-        XCTAssertTrue(app.staticTexts["Create Worktree"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["New Workspace"].waitForExistence(timeout: 10))
         app.buttons["Cancel"].click()
     }
 
@@ -128,6 +128,6 @@ final class RepositoryMenuUITests: XCTestCase {
         app = XCUIApplication(url: try GitCraftApp.bundleURL())
         app.launchArguments = ["-UITestOpenRepository", fixture.mainPath]
         app.launch()
-        XCTAssertTrue(app.staticTexts["LOCAL BRANCHES"].waitForExistence(timeout: 60))
+        XCTAssertTrue(app.staticTexts["WORKSPACES"].waitForExistence(timeout: 60))
     }
 }

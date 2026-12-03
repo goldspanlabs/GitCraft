@@ -48,16 +48,12 @@ final class RepositoryStateUITests: XCTestCase {
     func testDetachedHeadShowsTheHeadRowAndNoBranchActions() throws {
         // HEAD is detached at "initial", one commit behind main.
         try launch(
-            fixture: FixtureRepository.make(twoBranches: true, detachedHead: true),
-            extraArguments: ["-sidebar.localBranchesExpanded", "YES"]
+            fixture: FixtureRepository.make(twoBranches: true, detachedHead: true)
         )
-
-        XCTAssertTrue(app.staticTexts["DETACHED"].waitForExistence(timeout: 60), "the sidebar shows the detached HEAD")
-        XCTAssertTrue(element("branch-row:main").exists, "main is still listed as a branch")
 
         // With no branch checked out, there is nothing to merge into, rebase or reset.
         let row = app.staticTexts["initial"]
-        XCTAssertTrue(row.waitForExistence(timeout: 20))
+        XCTAssertTrue(row.waitForExistence(timeout: 60))
         rightClick(row)
         XCTAssertTrue(app.menuItems["Cherry Pick Commit"].waitForExistence(timeout: 10), "the commit menu is open")
         let branchActions = app.menuItems.matching(
@@ -169,34 +165,6 @@ final class RepositoryStateUITests: XCTestCase {
         app.launch()
 
         XCTAssertTrue(app.staticTexts["Welcome to GitCraft"].waitForExistence(timeout: 60), "the first window isn't blank")
-    }
-
-    // MARK: Unusual branch names
-
-    func testNonASCIIAndLongBranchNamesShowAndCanBeCheckedOut() throws {
-        let long = String(repeating: "long-name-", count: 8) + "end"
-        try launch(
-            fixture: FixtureRepository.make(extraBranches: ["日本語", "ветка", long]),
-            extraArguments: ["-sidebar.localBranchesExpanded", "YES"]
-        )
-
-        XCTAssertTrue(element("branch-row:日本語").waitForExistence(timeout: 60))
-        XCTAssertTrue(element("branch-row:ветка").exists)
-        XCTAssertTrue(element("branch-row:\(long)").exists, "a long name is listed")
-
-        let row = element("branch-row:ветка")
-        rightClick(row)
-        let checkout = app.menuItems["Checkout"]
-        XCTAssertTrue(checkout.waitForExistence(timeout: 10))
-        checkout.click()
-
-        XCTAssertTrue(
-            waitUntil(timeout: 30) {
-                (try? self.fixture.git(["symbolic-ref", "--short", "HEAD"]))?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) == "ветка"
-            },
-            "the Cyrillic branch is checked out"
-        )
     }
 
     // MARK: Helpers

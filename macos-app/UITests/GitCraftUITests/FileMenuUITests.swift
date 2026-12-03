@@ -11,7 +11,7 @@ final class FileMenuUITests: XCTestCase {
         app = XCUIApplication(url: try GitCraftApp.bundleURL())
         app.launchArguments = ["-UITestOpenRepository", fixture.mainPath]
         app.launch()
-        XCTAssertTrue(app.staticTexts["LOCAL BRANCHES"].waitForExistence(timeout: 60))
+        XCTAssertTrue(app.staticTexts["WORKSPACES"].waitForExistence(timeout: 60))
     }
 
     override func tearDownWithError() throws {

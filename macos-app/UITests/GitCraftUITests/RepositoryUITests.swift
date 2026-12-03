@@ -15,13 +15,11 @@ final class RepositoryUITests: XCTestCase {
         if let fixture { try? FileManager.default.removeItem(at: fixture.root) }
     }
 
-    func testSidebarShowsBranchesAndSections() throws {
+    func testSidebarShowsWorkspaces() throws {
         try launch(stagedChange: false)
 
-        XCTAssertTrue(app.staticTexts["LOCAL BRANCHES"].waitForExistence(timeout: 60))
-        XCTAssertTrue(app.staticTexts["REMOTES"].exists)
-        XCTAssertTrue(app.staticTexts["TAGS"].exists)
-        XCTAssertTrue(app.staticTexts["STASHES"].exists)
+        XCTAssertTrue(app.staticTexts["WORKSPACES"].waitForExistence(timeout: 60))
+        XCTAssertTrue(element("workspace-card-0").exists, "the default workspace card is listed")
         XCTAssertTrue(app.staticTexts["main"].exists, "the checked-out branch is listed")
     }
 

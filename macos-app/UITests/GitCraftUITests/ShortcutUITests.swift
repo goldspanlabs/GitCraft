@@ -62,7 +62,7 @@ final class ShortcutUITests: XCTestCase {
     func testControlCommandSTogglesTheSidebarAndShiftCommandSStashes() throws {
         try launch(fixture: FixtureRepository.make(unstagedFiles: ["README.md"]))
         XCTAssertTrue(app.element("unstaged-file:README.md").waitForExistence(timeout: 60))
-        let header = app.staticTexts["LOCAL BRANCHES"]
+        let header = app.staticTexts["WORKSPACES"]
         XCTAssertTrue(header.isHittable)
 
         app.typeKey("s", modifierFlags: [.command, .control])
@@ -179,7 +179,7 @@ final class ShortcutUITests: XCTestCase {
         try launch(fixture: FixtureRepository.make())
 
         app.typeKey("w", modifierFlags: .command)
-        XCTAssertTrue(app.staticTexts["LOCAL BRANCHES"].waitForNonExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["WORKSPACES"].waitForNonExistence(timeout: 10))
 
         app.typeKey(",", modifierFlags: .command)
         selectSettingsTab("General")
@@ -194,7 +194,7 @@ final class ShortcutUITests: XCTestCase {
         try launch(fixture: FixtureRepository.make())
 
         app.typeKey("w", modifierFlags: .command)
-        XCTAssertTrue(app.staticTexts["LOCAL BRANCHES"].waitForNonExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["WORKSPACES"].waitForNonExistence(timeout: 10))
 
         app.typeKey(",", modifierFlags: .command)
         selectSettingsTab("General")
@@ -388,6 +388,6 @@ final class ShortcutUITests: XCTestCase {
         app.launchArguments = ["-UITestOpenRepository", fixture.mainPath]
         app.launchEnvironment = GitCraftApp.isolatedGitEnvironment
         app.launch()
-        XCTAssertTrue(app.staticTexts["LOCAL BRANCHES"].waitForExistence(timeout: 60))
+        XCTAssertTrue(app.staticTexts["WORKSPACES"].waitForExistence(timeout: 60))
     }
 }
