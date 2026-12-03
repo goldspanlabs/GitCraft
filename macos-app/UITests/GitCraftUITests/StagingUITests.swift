@@ -78,7 +78,7 @@ final class StagingUITests: XCTestCase {
         try fixture.git(["add", "src"])
         try fixture.git(["commit", "-m", "add src"])
         for path in inside + ["README.md"] { try write("changed\n", to: path) }
-        try launch(fixture: fixture)
+        try launch(fixture: fixture, extraArguments: ["-bottomPanelMaximized", "YES"])
 
         let stageFolder = app.checkBoxes["unstaged-folder:src"]
         XCTAssertTrue(stageFolder.waitForExistence(timeout: 60))
@@ -166,10 +166,10 @@ final class StagingUITests: XCTestCase {
         ))
     }
 
-    private func launch(fixture: FixtureRepository) throws {
+    private func launch(fixture: FixtureRepository, extraArguments: [String] = []) throws {
         self.fixture = fixture
         app = XCUIApplication(url: try GitCraftApp.bundleURL())
-        app.launchArguments = ["-UITestOpenRepository", fixture.mainPath]
+        app.launchArguments = ["-UITestOpenRepository", fixture.mainPath] + extraArguments
         app.launchEnvironment = GitCraftApp.isolatedGitEnvironment
         app.launch()
     }

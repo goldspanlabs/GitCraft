@@ -12,6 +12,9 @@ final class ConfirmationUITests: XCTestCase {
         fixture = try FixtureRepository.make(twoBranches: true, unstagedFiles: ["README.md", "main.txt"])
         app = XCUIApplication(url: try GitCraftApp.bundleURL())
         app.launchArguments = ["-UITestOpenRepository", fixture.mainPath]
+        if name.contains("DiscardChanges") {
+            app.launchArguments += ["-bottomPanelMaximized", "YES"]
+        }
         app.launchEnvironment = GitCraftApp.isolatedGitEnvironment
         app.launch()
     }
