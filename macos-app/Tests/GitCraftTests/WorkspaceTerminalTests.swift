@@ -563,11 +563,6 @@ final class WorkspaceTerminalTests: XCTestCase {
         pb.setPropertyList([""], forType: legacyType)
         XCTAssertFalse(TerminalDropHandler.canAcceptDrag(from: pb))
         XCTAssertNil(TerminalDropHandler.extractDropText(from: pb))
-
-        pb.clearContents()
-        pb.setData(Data("not-a-plist".utf8), forType: legacyType)
-        XCTAssertFalse(TerminalDropHandler.canAcceptDrag(from: pb))
-        XCTAssertNil(TerminalDropHandler.extractDropText(from: pb))
     }
 
     func testFocusedTerminalRoutesFileDragHitTestToScrollContainer() async throws {

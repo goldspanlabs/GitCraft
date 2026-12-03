@@ -19,7 +19,7 @@ final class RepositoryUITests: XCTestCase {
         try launch(stagedChange: false)
 
         XCTAssertTrue(app.staticTexts["WORKSPACES"].waitForExistence(timeout: 60))
-        XCTAssertTrue(element("workspace-card-0").exists, "the default workspace card is listed")
+        XCTAssertTrue(app.element("workspace-card-0").exists, "the default workspace card is listed")
         XCTAssertTrue(app.staticTexts["main"].exists, "the checked-out branch is listed")
     }
 
